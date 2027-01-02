@@ -203,55 +203,11 @@ pub(super) enum ListenerWait {
     /// The listener published this generation's verified state.
     Ready(Box<HostLifecycleObservation>),
     /// Nothing verified was published, so only this listener's own route is
-    /// withheld. `budget_expired` says the enclosing activation's observation
-    /// budget ended the wait rather than the listener's own readiness.
+    /// withheld.
     Withheld {
         diagnostic: String,
         observed_status: Option<u16>,
-        budget_expired: bool,
     },
-}
-
-/// Wait until the listener's supervisor publishes this generation's declared
-/// state: `ready`, or the failure it observed.
-///
-/// The listener's own readiness is never the caller's deadline: a child that is
-/// still building has not opened its port, and the supervisor's readiness
-/// budget starts when it does. Container startup passes no `deadline`: its
-/// runtime-observation budget cannot settle a listener still building or
-/// waiting within its own readiness timeout. Explicitly bounded callers get
-/// `Withheld` when their deadline expires and must settle the generation before
-/// reporting it withheld. A supervisor that exited without publishing is
-/// still the failure this wait names.
-///
-/// `on_wait` runs about once a second while the wait continues, so the caller
-/// can publish what it waits for: the entry's own tab names the probe and its
-/// elapsed time instead of a generic spinner (effigy#458).
-pub(super) fn wait_for_listener_state(
-    source: Option<&kernel_run::HostLifecycleSource>,
-    path: &Path,
-    process_name: &str,
-    owner: &str,
-    route_home: &Path,
-    deadline: Option<Instant>,
-    mut on_wait: impl FnMut(Instant),
-) -> Result<ListenerWait, RunnerError> {
-    let mut observer = ListenerReadiness::new(Instant::now());
-    let mut next_wait_report = Instant::now();
-    loop {
-        let now = Instant::now();
-        if now >= next_wait_report {
-            next_wait_report = now + Duration::from_secs(1);
-            on_wait(now);
-        }
-        let state = kernel_run::read_lifecycle(source, path)?;
-        if let Some(outcome) =
-            observer.poll(state, path, process_name, owner, route_home, deadline)?
-        {
-            return Ok(outcome);
-        }
-        thread::sleep(LISTENER_OBSERVATION_INTERVAL);
-    }
 }
 
 /// Timing and progress for one listener observation, shared by individual
@@ -278,7 +234,6 @@ impl ListenerReadiness {
         process_name: &str,
         owner: &str,
         route_home: &Path,
-        deadline: Option<Instant>,
     ) -> Result<Option<ListenerWait>, RunnerError> {
         let now = Instant::now();
         if let Some(state) = state {
@@ -342,7 +297,6 @@ impl ListenerReadiness {
                     return Ok(Some(ListenerWait::Withheld {
                         diagnostic: state.diagnostic.clone().unwrap_or_default(),
                         observed_status: state.observed_status,
-                        budget_expired: false,
                     }));
                 }
                 _ => {
@@ -360,17 +314,6 @@ impl ListenerReadiness {
                     }
                 }
             }
-        }
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            return Ok(Some(ListenerWait::Withheld {
-                diagnostic: format!(
-                    "managed host listener `{process_name}` had not published verified readiness after {}s, when the activation's observation budget expired; {}",
-                    self.started.elapsed().as_secs(),
-                    listener_probe_detail(self.last_probe)
-                ),
-                observed_status: None,
-                budget_expired: true,
-            }));
         }
         Ok(None)
     }

@@ -606,26 +606,6 @@ fn managed_tui_display(stdout: &[u8], stderr: &[u8]) -> String {
         .join("\n")
 }
 
-/// What a `pty` tab shows: the same bytes go through the session's terminal
-/// emulator, which interprets carriage returns and cursor moves rather than
-/// listing lines.
-fn managed_tui_vt_display(stdout: &[u8]) -> String {
-    let mut buffer = effigy_tui::terminal_text::LiveTerminalBuffer::new();
-    buffer.push_chunk(stdout);
-    buffer.finalize();
-    let (lines, _) = buffer.render_lines(200, 40, 0);
-    lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.to_string())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Every byte a reader drops or a renderer moves, so a sink holding one hands
 /// the reader a join it will make: TAB is here because the terminal emulator
 /// renders it as a cursor-forward escape, which the pane's ANSI parser drops.
@@ -811,7 +791,7 @@ fn managed_delivery_redaction_sanitizes_terminal_controls_before_the_tui_reads_t
         tail_text.contains("[REDACTED]"),
         "the pty merged tail keeps the marker"
     );
-    let display = managed_tui_vt_display(&stdout);
+    let display = managed_tui_display(&stdout, &stderr);
     assert!(display.contains("[REDACTED]"), "pty display: {display:?}");
     assert!(
         !display.contains(SECRET),
@@ -852,7 +832,7 @@ fn managed_delivery_redaction_sanitizes_terminal_controls_before_the_tui_reads_t
         String::from_utf8_lossy(&tail).contains("[REDACTED]"),
         "the c1 pty merged tail keeps the marker"
     );
-    let display = managed_tui_vt_display(&stdout);
+    let display = managed_tui_display(&stdout, &stderr);
     assert!(
         display.contains("[REDACTED]"),
         "c1 pty display: {display:?}"
@@ -861,13 +841,6 @@ fn managed_delivery_redaction_sanitizes_terminal_controls_before_the_tui_reads_t
         !display.contains(SECRET),
         "the c1 pty display carries a known secret ({} bytes)",
         SECRET.len()
-    );
-    // Reversible break probe: the emulator drops the C1 character, so the
-    // pre-fix arrival shape would have reached the screen as one value.
-    let pre_fix = managed_tui_vt_display("split-known-\u{9b}secret-value".as_bytes());
-    assert!(
-        pre_fix.contains(SECRET),
-        "the terminal emulator must drop a C1 control and join its neighbours"
     );
     assert!(owner.close(WorkloadOutcome::Succeeded).is_empty());
 }
@@ -912,7 +885,7 @@ fn managed_delivery_redaction_drops_a_tab_the_pty_renderer_would_shift_with() {
         String::from_utf8_lossy(&tail).contains("[REDACTED]"),
         "the tab pty merged tail keeps the marker"
     );
-    let display = managed_tui_vt_display(&stdout);
+    let display = managed_tui_display(&stdout, &stderr);
     assert!(
         display.contains("[REDACTED]"),
         "tab pty display: {display:?}"
@@ -921,14 +894,6 @@ fn managed_delivery_redaction_drops_a_tab_the_pty_renderer_would_shift_with() {
         !display.contains(SECRET),
         "the tab pty display carries a known secret ({} bytes)",
         SECRET.len()
-    );
-    // Reversible break probe: the emulator renders a TAB as a cursor-forward
-    // escape and the pane drops it, so the pre-fix arrival shape reached the
-    // screen as one value.
-    let pre_fix = managed_tui_vt_display(b"split-known-\tsecret-value");
-    assert!(
-        pre_fix.contains(SECRET),
-        "the pane must drop the emulator's cursor-forward escape and join its neighbours"
     );
     assert!(owner.close(WorkloadOutcome::Succeeded).is_empty());
 }

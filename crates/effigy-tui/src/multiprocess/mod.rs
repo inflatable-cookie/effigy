@@ -7,7 +7,6 @@ use effigy_process::{
 use effigy_ui::UiError;
 
 mod config;
-mod diagnostics;
 mod events;
 mod lifecycle;
 mod render;
@@ -18,7 +17,6 @@ mod state;
 pub(crate) mod terminal_text;
 mod view_model;
 
-use diagnostics::RuntimeDiagnostics;
 use lifecycle::{shutdown_and_render_summary, TuiTerminal};
 pub(super) use state::OptionsAction;
 use state::SessionState;
@@ -225,8 +223,6 @@ struct SessionRuntime<'a> {
     supervisor: Box<dyn SessionProcesses + 'a>,
     terminal: TuiTerminal,
     state: SessionState,
-    diagnostics: RuntimeDiagnostics,
-    vt_emulator_enabled: bool,
     /// The terminal hung up: nothing can be restored or written to it.
     terminal_lost: bool,
 }
@@ -321,8 +317,6 @@ fn run_session(
         &mut runtime.terminal,
         runtime.supervisor.as_ref(),
         &mut runtime.state,
-        &mut runtime.diagnostics,
-        runtime.vt_emulator_enabled,
     );
 
     let after_shutdown =

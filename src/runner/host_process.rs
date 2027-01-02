@@ -483,17 +483,16 @@ mod tests {
     fn listener_wait_reports_a_stopped_generation_while_its_supervisor_still_exists() {
         let dir = tempfile::tempdir().expect("listener fixture");
         let path = dir.path().join("app.listener.json");
-        write_private_json(&path, &published_listener_state("activation", "stopped"))
-            .expect("terminal listener state");
+        let state: HostLifecycleObservation =
+            serde_json::from_value(published_listener_state("activation", "stopped"))
+                .expect("terminal listener state");
         let started = Instant::now();
-        let result = wait_for_listener_state(
-            None,
+        let result = super::listener_wait::ListenerReadiness::new(started).poll(
+            Some(state),
             &path,
             "app",
             "fixture|web|app",
             &dir.path().join("routes.json"),
-            Some(started + Duration::from_secs(1)),
-            |_| {},
         );
         let error = match result {
             Err(error) => error.to_string(),
@@ -548,15 +547,14 @@ mod tests {
         state["diagnostic"] = serde_json::json!(
             "the supervisor stopped because its stop requests could not be read: database is locked"
         );
-        write_private_json(&path, &state).expect("terminal listener state");
-        let error = match wait_for_listener_state(
-            None,
+        let state: HostLifecycleObservation =
+            serde_json::from_value(state).expect("terminal listener state");
+        let error = match super::listener_wait::ListenerReadiness::new(Instant::now()).poll(
+            Some(state),
             &path,
             "app",
             "fixture|web|app",
             &dir.path().join("routes.json"),
-            Some(Instant::now() + Duration::from_secs(1)),
-            |_| {},
         ) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("a terminal stopped generation cannot become ready"),
@@ -678,16 +676,12 @@ mod tests {
     /// terminal record never satisfies the wait for this activation.
     #[test]
     fn listener_activation_barrier_waits_for_this_activation_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.listener.json");
-        write_private_json(
-            &path,
-            &published_listener_state("previous-activation", "failed"),
-        )
-        .unwrap();
+        let previous: HostLifecycleObservation =
+            serde_json::from_value(published_listener_state("previous-activation", "failed"))
+                .unwrap();
         assert!(
             listener_activation_published(
-                kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
+                Some(&previous),
                 "app",
                 "current-activation",
                 Instant::now(),
@@ -696,13 +690,11 @@ mod tests {
             .is_err(),
             "a previous activation's state must not satisfy this activation's barrier"
         );
-        write_private_json(
-            &path,
-            &published_listener_state("current-activation", "starting"),
-        )
-        .unwrap();
+        let current: HostLifecycleObservation =
+            serde_json::from_value(published_listener_state("current-activation", "starting"))
+                .unwrap();
         assert!(listener_activation_published(
-            kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
+            Some(&current),
             "app",
             "current-activation",
             Instant::now(),
@@ -1013,7 +1005,7 @@ mod tests {
         };
         let full = policy(&fixture.checkout, vec![sleep_in("app"), sleep_in("other")]);
         let app_only = policy(&fixture.checkout, vec![sleep_in("app")]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &full, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &full)
             .expect("both host processes start");
         let status = super::kernel_run::host_process_status(&fixture.checkout, &full);
         let run_of = |name: &str| {
@@ -1095,7 +1087,7 @@ mod tests {
         );
         app.background = true;
         let policy = policy(&fixture.checkout, vec![app]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
         let dir = host_process_dir_for_policy(&fixture.checkout, &policy);
         let log = dir.join("app.log");
@@ -1156,7 +1148,7 @@ mod tests {
         nested.shutdown_grace_secs = 1;
         let grace = Duration::from_secs(nested.shutdown_grace_secs);
         let policy = policy(&fixture.checkout, vec![nested]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("api.log");
         wait_until("the nested task's server to start", || {
@@ -1206,7 +1198,7 @@ mod tests {
         let mut crashing = host_process("crash", "exit 3", HostProcessRestart::Always);
         crashing.restart_delay_ms = 60_000;
         let policy = policy(&fixture.checkout, vec![crashing]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the crash-looping host process starts");
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("crash.log");
         wait_until("the first generation to exit into its backoff", || {
@@ -1250,7 +1242,7 @@ mod tests {
         );
         crashing.cwd = PathBuf::from("gone");
         let policy = policy(&fixture.checkout, vec![crashing]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the host process starts");
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("crash.log");
         let status = || super::kernel_run::host_process_status(&fixture.checkout, &policy);
@@ -1303,7 +1295,7 @@ mod tests {
                 HostProcessRestart::Never,
             )],
         );
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
         wait_until("the host process run to close", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -1334,7 +1326,7 @@ mod tests {
         let (sent, done) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let result =
-                super::kernel_run::start_host_processes_for_container(&checkout, &app_only, None);
+                super::kernel_run::start_host_processes_for_container(&checkout, &app_only);
             let _ = sent.send(result.map(|_| ()).map_err(|error| error.to_string()));
         });
         thread::sleep(Duration::from_secs(3));
@@ -1372,7 +1364,7 @@ mod tests {
         let started = Instant::now();
         thread::spawn(move || {
             let result =
-                super::kernel_run::start_host_processes_for_container(&checkout, &app_only, None);
+                super::kernel_run::start_host_processes_for_container(&checkout, &app_only);
             let _ = sent.send(result.map(|_| ()).map_err(|error| error.to_string()));
         });
         let result = done
@@ -1397,12 +1389,11 @@ mod tests {
         assert!(report.complete(), "cleanup stop: {report:?}");
     }
 
-    /// The stopping-gate wait itself: a `Phase::Stopping` holder that
-    /// releases within the bound reports `true`; the drain is real, so the
-    /// wait does not return before the predecessor's grace runs out
-    /// (effigy#1404).
+    /// The stopping-gate wait: a live holder is never waited on and returns
+    /// `Refused` immediately, while a `Phase::Stopping` holder that releases
+    /// within the bound reports `FreedAfterWait` (effigy#1404).
     #[test]
-    fn stopping_gate_wait_releases_when_a_stopping_holder_drains() {
+    fn stopping_gate_wait_refuses_a_live_holder_and_waits_for_a_stopping_holder() {
         let fixture = fixture();
         let mut app = host_process(
             "app",
@@ -1420,8 +1411,28 @@ mod tests {
         stop_app.shutdown_grace_secs = 2;
         let stop_policy = policy(&fixture.checkout, vec![stop_app]);
         let policy = policy(&fixture.checkout, vec![app]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
+        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
+            .expect("journal root");
+        let resource = super::kernel_run::host_process_resource(&policy, "app")
+            .expect("host process resource");
+        let live_started = Instant::now();
+        let live = kernel_run::wait_for_stopping_predecessor_gate(
+            &fixture.checkout,
+            root,
+            &resource,
+            Duration::from_secs(30),
+        );
+        assert!(
+            matches!(live, kernel_run::StoppingGateWait::Refused),
+            "a live holder must not be waited on"
+        );
+        assert!(
+            live_started.elapsed() < Duration::from_secs(2),
+            "the refusal is immediate, not the bound: {:?}",
+            live_started.elapsed()
+        );
         let predecessor = super::kernel_run::host_process_status(&fixture.checkout, &policy)[0]
             .run
             .clone()
@@ -1436,10 +1447,6 @@ mod tests {
                 .first()
                 .is_some_and(|status| status.phase == Some(effigy_kernel::run::Phase::Stopping))
         });
-        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
-            .expect("journal root");
-        let resource = super::kernel_run::host_process_resource(&policy, "app")
-            .expect("host process resource");
         let started = Instant::now();
         let drained = kernel_run::wait_for_stopping_predecessor_gate(
             &fixture.checkout,
@@ -1459,41 +1466,6 @@ mod tests {
         let _ = stopper.join();
     }
 
-    /// A live holder is never waited on: the wait returns `false` at once,
-    /// so admission keeps the existing immediate refusal (effigy#1404).
-    #[test]
-    fn stopping_gate_wait_refuses_a_live_holder_immediately() {
-        let fixture = fixture();
-        let mut app = host_process("app", "exec /bin/sleep 120", HostProcessRestart::Never);
-        app.background = true;
-        let policy = policy(&fixture.checkout, vec![app]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .expect("host process starts");
-        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
-            .expect("journal root");
-        let resource = super::kernel_run::host_process_resource(&policy, "app")
-            .expect("host process resource");
-        let started = Instant::now();
-        let drained = kernel_run::wait_for_stopping_predecessor_gate(
-            &fixture.checkout,
-            root,
-            &resource,
-            Duration::from_secs(30),
-        );
-        assert!(
-            matches!(drained, kernel_run::StoppingGateWait::Refused),
-            "a live holder must not be waited on"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the refusal is immediate, not the bound: {:?}",
-            started.elapsed()
-        );
-        let report =
-            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-        assert!(report.complete(), "cleanup stop: {report:?}");
-    }
-
     /// The drain window after journal closure: the predecessor's run is
     /// already `Closed` but its gate flock is still held. Admission is
     /// refused once, waits for the flock to drain and retried admission
@@ -1510,7 +1482,7 @@ mod tests {
             policy(checkout, vec![app])
         };
         let policy = make_policy(&fixture.checkout);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
         let report =
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
@@ -1553,7 +1525,6 @@ mod tests {
             let result = super::kernel_run::start_host_processes_for_container(
                 &checkout,
                 &activation_policy,
-                None,
             );
             let _ = sent.send(result.map(|_| ()));
         });
@@ -1663,8 +1634,7 @@ os.execv('/bin/sleep', ['sleep', '60'])
             fixture.checkout.join("holder.ready").exists()
         });
         let started = Instant::now();
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .unwrap();
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy).unwrap();
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("app.log");
         let deadline =
             Instant::now() + effigy_kernel::custody::STOP_MARGIN + Duration::from_secs(15);
@@ -1744,8 +1714,7 @@ os.execv('/bin/sleep', ['sleep', '60'])
             }
         }
         let guard = Stop(&fixture.checkout, &policy);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .unwrap();
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy).unwrap();
         let identity = HostPaneIdentity::new(&fixture.checkout, &policy, "app").unwrap();
         wait_until("typed owner observation", || {
             identity
@@ -1849,9 +1818,8 @@ os.execv('/bin/sleep', ['sleep', '60'])
             }
         }
         let _guard = Stop(&fixture.checkout, &policy);
-        let start = || {
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-        };
+        let start =
+            || super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy);
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("jobs.log");
         let text = || {
             effigy_kernel::custody::MergedLog::read_plain(&log, None, 0, 64 * 1024)
@@ -2071,12 +2039,12 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
         let old = fs::metadata(&path).unwrap();
         assert!(effigy_kernel::custody::MergedLog::read_plain(&path, None, 0, 4096).is_err());
         let refused =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect_err("an older writer's log is refused");
         assert!(refused.to_string().contains("move it aside"), "{refused}");
         assert_eq!(fs::read(&path).unwrap(), legacy);
         fs::rename(&path, directory.join("app.log.legacy")).unwrap();
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("custody producer starts");
         wait_until("new producer closes", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -2211,8 +2179,7 @@ print(json.dumps(out.getvalue()))
             }
         }
         let _cleanup = Stop(&fixture.checkout, &policy);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .unwrap();
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy).unwrap();
         let directory = host_process_dir_for_policy(&fixture.checkout, &policy);
         let log = directory.join("app.log");
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2622,7 +2589,7 @@ while True:
         let (_gateway_home, policy) =
             listener_policy_running(&fixture.checkout, domain, "slow-build", &slow_build, 1);
         let started = Instant::now();
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("a child that opens its port after its readiness budget still becomes ready");
         assert!(
             started.elapsed() >= Duration::from_secs(8),
@@ -2657,7 +2624,7 @@ while True:
         );
         let started = Instant::now();
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("a listener that never answers leaves one withheld route");
         let elapsed = started.elapsed();
         assert_eq!(report.failures.len(), 1, "{report:?}");
@@ -2694,7 +2661,7 @@ while True:
             listener_policy_running(&fixture.checkout, domain, "status-mismatch", &child, 300);
         let started = Instant::now();
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("one failing listener still reports a start");
         let elapsed = started.elapsed();
         assert!(
@@ -2770,7 +2737,7 @@ while True:
         publish_container_route("web.test", "127.0.0.1:18080");
 
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("a failed listener is reported, not raised as the whole start");
         assert_eq!(report.ready.len(), 1, "{report:?}");
         assert_eq!(report.ready[0].name, "api");
@@ -2834,7 +2801,7 @@ while True:
         publish_container_route("web.test", "127.0.0.1:18080");
 
         let failed =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("the failing listener is reported");
         assert_eq!(failed.failures.len(), 1, "{failed:?}");
         assert!(load_desired_routes(&route_home())
@@ -2847,7 +2814,7 @@ while True:
         let healthy = listener_host_process_running("app", domain, &bind, LISTENER_CHILD, 30);
         policy.host_processes = vec![healthy];
         let retried =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("the recovered listener publishes its own route");
         assert_eq!(retried.failures.len(), 0, "{retried:?}");
         assert_eq!(retried.ready.len(), 1);
@@ -2899,173 +2866,15 @@ while True:
         process.run = "printf '^' > refused-exec; exec /bin/sleep 120".to_owned();
         process.env = vec![("LISTENER_CREDENTIAL".into(), "^".into())];
         process.shutdown_grace_secs = 1;
-        struct Stop<'a>(&'a Path, &'a EffectiveContainerPolicy);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                let _ = super::kernel_run::stop_host_processes_for_container(self.0, self.1);
-            }
-        }
-        let _cleanup = Stop(&fixture.checkout, &policy);
-        let started = Instant::now();
-        let result = super::kernel_run::start_host_processes_for_container(
+        assert_listener_argv_refused(
             &fixture.checkout,
             &policy,
-            Some(started + Duration::from_secs(20)),
-        )
-        .expect("a refused listener reports its withheld route");
-        let elapsed = started.elapsed();
-        let stopped =
-            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-        assert!(stopped.complete(), "{stopped:?}");
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "a pre-exec refusal must not spend readiness or activation budgets: {elapsed:?}; {result:?}"
-        );
-        assert!(result.ready.is_empty(), "{result:?}");
-        assert_eq!(result.failures.len(), 1, "{result:?}");
-        let diagnostic = &result.failures[0].detail;
-        assert!(
-            diagnostic.contains("secret in argv")
-                && diagnostic.contains("LISTENER_CREDENTIAL")
-                && diagnostic.contains("declared secret: @sensitive in the env schema")
-                && !diagnostic.contains("observation budget expired"),
-            "the original classified-key refusal reaches the caller: {diagnostic}"
-        );
-        assert!(
-            !fixture.checkout.join("refused-exec").exists(),
-            "the kernel refusal prevents the workload from executing"
-        );
-        assert!(
-            load_desired_routes(&route_home())
-                .expect("route table")
-                .iter()
-                .find(|route| route.domain == domain)
-                .is_none(),
-            "a refused generation never publishes its listener route"
-        );
-        assert!(
-            super::kernel_run::host_process_status(&fixture.checkout, &policy)
-                .iter()
-                .all(|process| process.state.as_str() == "closed"),
-            "the refused supervisor is settled before reporting"
-        );
-    }
-
-    /// An explicitly bounded observation still settles its generation before
-    /// reporting a route withheld. Container startup does not impose this
-    /// bound on a listener's build or readiness (effigy#1019).
-    ///
-    /// The budget is measured from the listener's launch, so it always expires
-    /// while the activation waits on a launched listener. A budget named as an
-    /// absolute instant before the call can pass before the listener is
-    /// reached on a loaded machine, which is the other branch, covered by
-    /// `host_process_listener_budget_spent_before_launch_never_starts_it`.
-    #[test]
-    fn host_process_listener_activation_budget_bounds_a_closed_port_wait() {
-        let fixture = fixture();
-        let domain = "closed-port-budget.host.test";
-        let (_gateway_home, policy) = listener_policy_running(
-            &fixture.checkout,
             domain,
-            "closed-port-budget",
-            "import time\ntime.sleep(120)",
-            60,
+            "LISTENER_CREDENTIAL",
+            "^",
+            "refused-exec",
+            "declared secret: @sensitive in the env schema",
         );
-        let started = Instant::now();
-        let report = super::kernel_run::start_host_processes_with_budget_from_launch(
-            &fixture.checkout,
-            &policy,
-            Duration::from_secs(2),
-        )
-        .expect("a listener still starting at the budget is reported, not hung on");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "the command's wait is the activation budget, not the child's build: {elapsed:?}"
-        );
-        assert_eq!(report.failures.len(), 1, "{report:?}");
-        assert!(report.ready.is_empty(), "{report:?}");
-        let detail = &report.failures[0].detail;
-        assert!(
-            detail.contains("had not published verified readiness")
-                && detail.contains("observation budget expired"),
-            "the listener was launched and its wait ran out: {detail}"
-        );
-        assert!(
-            detail.contains("its generation was settled before this activation returned"),
-            "the failure says the timed-out generation was settled: {detail}"
-        );
-        assert!(
-            !detail.contains("before this listener was reached"),
-            "a launched listener's wait is not the never-reached branch: {detail}"
-        );
-        assert!(
-            load_desired_routes(&route_home())
-                .expect("route table")
-                .iter()
-                .find(|route| route.domain == domain)
-                .is_none(),
-            "a listener that never opened its port has no route"
-        );
-        // The generation is settled, not merely abandoned: it cannot publish a
-        // route after the activation reported that route withheld.
-        let state = read_json(&listener_state(&policy));
-        assert_eq!(state["status"], "stopped", "{state}");
-        let stopped =
-            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-        assert!(stopped.complete(), "{stopped:?}");
-    }
-
-    /// A budget that is already spent when the activation reaches a listener
-    /// never launches it: the report says so, and it names the settled
-    /// generation instead of claiming a launched one timed out.
-    #[test]
-    fn host_process_listener_budget_spent_before_launch_never_starts_it() {
-        let fixture = fixture();
-        let domain = "spent-budget.host.test";
-        let (_gateway_home, policy) = listener_policy_running(
-            &fixture.checkout,
-            domain,
-            "spent-budget",
-            "import time\ntime.sleep(120)",
-            60,
-        );
-        let spent = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .expect("a monotonic clock older than a second");
-        let report = super::kernel_run::start_host_processes_for_container(
-            &fixture.checkout,
-            &policy,
-            Some(spent),
-        )
-        .expect("a spent budget is reported, not an error");
-        assert_eq!(report.failures.len(), 1, "{report:?}");
-        assert!(report.ready.is_empty(), "{report:?}");
-        let detail = &report.failures[0].detail;
-        assert!(
-            detail.contains("observation budget expired before this listener was reached")
-                && detail.contains("that generation was settled"),
-            "{detail}"
-        );
-        assert!(
-            !detail.contains("settled before this activation returned"),
-            "a listener that was never launched has no launched wait to settle: {detail}"
-        );
-        assert!(
-            load_desired_routes(&route_home())
-                .expect("route table")
-                .iter()
-                .find(|route| route.domain == domain)
-                .is_none(),
-            "a listener that was never launched has no route"
-        );
-        assert!(
-            !listener_state(&policy).with_file_name("app.log").exists(),
-            "the spent budget never launched the child"
-        );
-        let stopped =
-            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-        assert!(stopped.complete(), "{stopped:?}");
     }
 
     /// A withheld listener propagates through a multi-level chain: B depends on
@@ -3105,7 +2914,7 @@ while True:
 
         let started = Instant::now();
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("a withheld chain settles instead of waiting on itself");
         assert!(
             started.elapsed() < Duration::from_secs(30),
@@ -3161,7 +2970,7 @@ while True:
         );
         let started = Instant::now();
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("a listener child that exits still reports its own withheld route");
         assert_eq!(report.failures.len(), 1, "{report:?}");
         assert!(
@@ -3202,7 +3011,7 @@ while True:
         );
         let started = Instant::now();
         let report =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
                 .expect("a child that exits its leader reports its own withheld route");
         assert_eq!(report.failures.len(), 1, "{report:?}");
         assert!(
@@ -3242,7 +3051,7 @@ while True:
             HostProcessRestart::Never,
         );
         let policy = policy(&fixture.checkout, vec![child]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("canonical producer starts");
         wait_until("canonical producer closes", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -3281,7 +3090,7 @@ while True:
         );
         child.env = vec![("DB_PASSWORD".into(), "hunter2".into())];
         let policy = policy(&fixture.checkout, vec![child]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("canonical producer starts");
         wait_until("canonical producer closes", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -3345,7 +3154,7 @@ while True:
             HostProcessRestart::Never);
         child.env = vec![("DB_PASSWORD".into(), "hunter2".into())];
         let policy = policy(&fixture.checkout, vec![child]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("canonical producer starts");
         wait_until("canonical producer closes", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -3408,7 +3217,7 @@ while True:
         let checkout = fixture.checkout.clone();
         let up_policy = policy.clone();
         let up = std::thread::spawn(move || {
-            super::kernel_run::start_host_processes_for_container(&checkout, &up_policy, None)
+            super::kernel_run::start_host_processes_for_container(&checkout, &up_policy)
         });
         wait_until("the listener to publish its starting generation", || {
             lifecycle_fixture::at_path(&state_path)
@@ -3462,7 +3271,7 @@ while True:
         let (done, result) = std::sync::mpsc::channel();
         let up = std::thread::spawn(move || {
             let _ = done.send(kernel_run::start_host_processes_for_container(
-                &checkout, &up_policy, None,
+                &checkout, &up_policy,
             ));
         });
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("app.log");
@@ -3526,7 +3335,7 @@ while True:
         let state_path = listener_state(&policy);
         let url_path = fixture.checkout.join("consumer-url.txt");
 
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the listener and its dependent start");
         let address = read_json(&state_path)["address"]
             .as_str()
@@ -3607,11 +3416,7 @@ while True:
         );
         let started = Instant::now();
         let report = super::super::environment::holding_environment(&policy, || {
-            super::kernel_run::start_host_processes_for_container(
-                &fixture.checkout,
-                &policy,
-                None,
-            )?;
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)?;
             super::kernel_run::restart_host_processes_for_container(
                 &fixture.checkout,
                 &policy,
@@ -3669,7 +3474,7 @@ while True:
         let fixture = fixture();
         let domain = "reclaim-down.host.test";
         let (_gateway_home, policy) = listener_policy(&fixture.checkout, domain, "down");
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts and publishes its route");
         assert!(published_owner(domain).address.starts_with("127.0.0.1:"));
         let leader = super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -3716,7 +3521,7 @@ while True:
         let fixture = fixture();
         let domain = "reclaim-live-down.host.test";
         let (_gateway_home, policy) = listener_policy(&fixture.checkout, domain, "live-down");
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts and publishes its route");
         let owner = published_owner(domain);
         assert_eq!(
@@ -3754,7 +3559,7 @@ while True:
         // Resume guards inside the pause loop unwind before this owner guard,
         // so a failed boundary observation cannot strand a paused/live fixture.
         let _cleanup = Stop(&fixture.checkout, &policy);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts and publishes its route");
         let first = published_owner(domain);
         let first_generation = first.generation.clone();
@@ -3812,7 +3617,7 @@ while True:
 
         // No `down`: the same checkout path replaces its own route on the next
         // start after a committed-boundary crash.
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("a successor run replaces the route its predecessor left");
         let successor = published_owner(domain);
         assert_ne!(
@@ -3842,7 +3647,7 @@ while True:
         let fixture = fixture();
         let domain = "reclaim-live.host.test";
         let (_gateway_home, policy) = listener_policy(&fixture.checkout, domain, "live");
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts and publishes its route");
         let live = published_owner(domain);
         let route = load_desired_routes(&route_home())
@@ -3938,7 +3743,7 @@ while True:
             target_host: None,
         }];
         configured.dns_base_domain = Some("acme.test".to_owned());
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &configured, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &configured)
             .expect("the host process starts with its resolved environment");
         wait_until("the child to write its resolved environment", || {
             out.exists()
@@ -3955,12 +3760,9 @@ while True:
             "${service.postgres.prot}".to_owned(),
         )];
         let typo_policy = policy(&fixture.checkout, vec![typo]);
-        let error = super::kernel_run::start_host_processes_for_container(
-            &fixture.checkout,
-            &typo_policy,
-            None,
-        )
-        .expect_err("a typo'd reference refuses to start");
+        let error =
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &typo_policy)
+                .expect_err("a typo'd reference refuses to start");
         let message = error.to_string();
         assert!(message.contains("DATABASE_URL"), "{message}");
         assert!(message.contains("service.postgres.prot"), "{message}");
@@ -3992,7 +3794,7 @@ while True:
                 .map(|text| PathBuf::from(text.trim()))
         };
 
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the host process starts");
         // The start returns here, as `dev:hybrid` does once its listeners are
         // ready. The directory stays for the process it started.
@@ -4199,55 +4001,126 @@ while True:
     /// its child generation; a probe miss on the dependency is not a change.
     #[test]
     fn dependency_transition_only_follows_a_changed_generation() {
-        let dir = tempfile::tempdir().expect("fixture dir");
-        let state_file = dir.path().join("app.listener.json");
+        let fixture = fixture();
+        let checkout = fixture.checkout.canonicalize().expect("checkout");
+        let policy = policy(
+            &checkout,
+            vec![host_process("app", "exit 0", HostProcessRestart::Never)],
+        );
+        let source = kernel_run::HostLifecycleSource::for_policy(&checkout, &policy, "app")
+            .expect("lifecycle source");
+        let resource = kernel_run::host_process_resource(&policy, "app").expect("resource");
+        let checkout_id = effigy_containers::environment::EnvRef::for_policy(&policy)
+            .expect("env ref")
+            .checkout;
+        let mut dep_spec = runtime_spec(&[]);
+        dep_spec.environment = policy.name.clone();
+        dep_spec.profile = policy.profile.clone();
+        dep_spec.process_name = "app".to_owned();
+        let invocation =
+            kernel_run::invocation(checkout_id, &resource, &dep_spec).expect("invocation");
+        let next = kernel_run::recovery_invocation(&policy.name).expect("recovery");
+        let cx =
+            crate::runner::task_engine::effect_context(effigy_kernel::ctx::OpenReason::DevServer);
+        let root =
+            crate::runner::task_engine::checkout_effects_root(&checkout).expect("journal root");
+        let mut adapter = kernel_run::HostProcessSettlement;
+        let executable =
+            crate::runner::task_engine::startup_executable().expect("startup executable");
+        let mut run = effigy_kernel::run::Run::begin(
+            &cx,
+            root,
+            &invocation,
+            effigy_kernel::run::BeginOpts {
+                id: kernel_run::fresh_run_id().expect("run id"),
+                wait: effigy_kernel::gate::Wait::FailFast,
+                acknowledge: Vec::new(),
+                next,
+                custody: Some(effigy_kernel::supervise::LifecyclePlan {
+                    executable,
+                    placement: effigy_kernel::supervise::Placement::Inline,
+                }),
+            },
+            &supervision::cleanup_budget(),
+            &mut adapter,
+        )
+        .expect("begin run");
+        let mut child = effigy_kernel::custody::Custody::spawn(
+            &mut run,
+            effigy_kernel::custody::ProcessSpec {
+                argv: vec!["/bin/sleep".into(), "30".into()],
+                cwd: checkout.clone(),
+                env: std::collections::BTreeMap::new(),
+                grace: Duration::from_secs(1),
+                lifetime: effigy_kernel::custody::Lifetime::Open(
+                    effigy_kernel::ctx::OpenReason::DevServer,
+                ),
+                terminal: effigy_kernel::custody::Terminal::None,
+                label: "dependency-transition-fixture".to_owned(),
+            },
+            &cx,
+        )
+        .expect("spawn custody fixture");
+        let nonce = child.identity().nonce.clone();
+        let run_id = run.id().to_string();
+        let write = |run: &mut effigy_kernel::run::Run<'_>, generation: &str, status: &str| {
+            let state: HostLifecycleObservation = serde_json::from_value(serde_json::json!({
+                "schema": HOST_LISTENER_STATE_SCHEMA,
+                "run": run_id,
+                "custody_nonce": nonce,
+                "owner": "fixture|web|app",
+                "runtime_generation": "runtime",
+                "generation": generation,
+                "status": status,
+                "address": null,
+                "internal_url": null,
+                "public_url": null,
+                "route_domain": null,
+                "supervisor_pid": std::process::id(),
+                "child_pid": null,
+                "child_boot_identity": null,
+                "child_start_identity": null,
+                "route_owner": null,
+            }))
+            .expect("dependency state");
+            kernel_run::publish_lifecycle(run, &state).expect("publish lifecycle");
+        };
+        let state_file = checkout.join("app.listener.json");
         let spec = HostProcessRuntimeSpec {
             dependencies: vec![HostProcessDependency {
-                source: None,
+                source: Some(source.clone()),
                 name: "app".to_owned(),
                 owner: "fixture|web|app".to_owned(),
                 state_file: state_file.clone(),
             }],
             ..runtime_spec(&[])
         };
-        let write = |generation: &str, status: &str| {
-            write_private_json(
-                &state_file,
-                &serde_json::json!({
-                    "schema": HOST_LISTENER_STATE_SCHEMA,
-                    "owner": "fixture|web|app",
-                    "runtime_generation": "runtime",
-                    "generation": generation,
-                    "status": status,
-                    "address": null,
-                    "internal_url": null,
-                    "public_url": null,
-                    "route_domain": null,
-                    "supervisor_pid": std::process::id(),
-                    "child_pid": null,
-                    "child_boot_identity": null,
-                    "child_start_identity": null,
-                    "route_owner": null,
-                }),
-            )
-            .expect("dependency state");
-        };
-        write("child-1", "ready");
+        write(&mut run, "child-1", "ready");
         let expected = dependency_generations(&spec).expect("dependency generations");
         assert!(!dependency_transition(&spec, &expected).expect("no transition"));
         // The dependency's liveness probe misses and its route is withdrawn:
         // the child generation is unchanged, so the dependent keeps running.
-        write("child-1", "unavailable");
+        write(&mut run, "child-1", "unavailable");
         assert!(
             !dependency_transition(&spec, &expected).expect("no transition"),
             "a probe miss is not a generation change"
         );
-        // An unreadable record is never a change either.
-        fs::write(&state_file, b"{not json").expect("corrupt dependency state");
-        assert!(!dependency_transition(&spec, &expected).expect("no transition"));
+        // An unavailable source is never a change either.
+        let missing_source = HostProcessRuntimeSpec {
+            dependencies: vec![HostProcessDependency {
+                source: None,
+                name: "app".to_owned(),
+                owner: "fixture|web|app".to_owned(),
+                state_file,
+            }],
+            ..runtime_spec(&[])
+        };
+        assert!(!dependency_transition(&missing_source, &expected).expect("no transition"));
         // A replaced child generation is.
-        write("child-2", "ready");
+        write(&mut run, "child-2", "ready");
         assert!(dependency_transition(&spec, &expected).expect("transition"));
+        let _ = child.stop(&supervision::cleanup_budget());
+        let _ = run.settle(&supervision::cleanup_budget(), &mut adapter);
     }
 
     #[test]
@@ -4592,7 +4465,7 @@ while True:
                 HostProcessRestart::Never,
             )],
         );
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
         wait_until("the host process leader to be recorded", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
@@ -4698,7 +4571,7 @@ while True:
         let app = listener_host_process_running("app", domain, &bind, LISTENER_CHILD, 30);
         let (_guard, policy) =
             restart_policy(&fixture.checkout, "named", vec![app, named_worker()]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the listener and the worker start");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         let (app_run, app_pid) = running_process(&before, "app");
@@ -4766,7 +4639,7 @@ while True:
         let app = listener_host_process_running("app", domain, &bind, LISTENER_CHILD, 30);
         let (_guard, policy) =
             restart_policy(&fixture.checkout, "stopped", vec![app, named_worker()]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the listener and the worker start");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         let (app_run, app_pid) = running_process(&before, "app");
@@ -4815,7 +4688,7 @@ while True:
         let bind = fixture_listener_bind("restart-listener|app");
         let app = listener_host_process_running("app", domain, &bind, LISTENER_CHILD, 30);
         let (_guard, policy) = restart_policy(&fixture.checkout, "listener", vec![app]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts and publishes its route");
         let before = read_json(&listener_state(&policy));
         assert_eq!(before["status"], "ready", "{before}");
@@ -4891,7 +4764,7 @@ while True:
         let worker = named_worker();
         let (_guard, policy) =
             restart_policy(&fixture.checkout, "dependent", vec![app, consumer, worker]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the listener, its dependent and the worker start");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         let (_app_run, app_pid) = running_process(&before, "app");
@@ -4953,7 +4826,7 @@ while True:
         let api = host_process("api", "exec /bin/sleep 120", HostProcessRestart::Never);
         let (_guard, policy) =
             restart_policy(&fixture.checkout, "detach-failure", vec![front, api]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the listener and the worker start");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         let (front_run, front_pid) = running_process(&before, "front");
@@ -5019,7 +4892,7 @@ while True:
             "restart-failure",
             vec![app, named_worker()],
         );
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &up_policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &up_policy)
             .expect("the listener and the worker start");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &up_policy);
         let (app_run, app_pid) = running_process(&before, "app");
@@ -5081,7 +4954,7 @@ while True:
         let bind = fixture_listener_bind("restart-unknown|app");
         let app = listener_host_process_running("app", domain, &bind, LISTENER_CHILD, 30);
         let (_guard, policy) = restart_policy(&fixture.checkout, "unknown", vec![app]);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("the managed listener starts");
         let before = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         let (app_run, app_pid) = running_process(&before, "app");
@@ -5181,9 +5054,8 @@ os.chmod(gateway_root, 0o755)
             upsert_desired_routes(&route_home(), &[route])
                 .expect("publish a live route owned by another checkout");
         }
-        let report =
-            kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-                .expect("route failure is reported per listener");
+        let report = kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
+            .expect("route failure is reported per listener");
         assert!(report.ready.is_empty(), "{case}: {report:?}");
         assert_eq!(report.failures.len(), 1, "{case}: {report:?}");
         let detail = &report.failures[0].detail;
@@ -5279,12 +5151,8 @@ os.chmod(gateway_root, 0o755)
     ) {
         let _cleanup = StopHostProcesses(checkout, policy);
         let started = Instant::now();
-        let result = super::kernel_run::start_host_processes_for_container(
-            checkout,
-            policy,
-            Some(started + Duration::from_secs(20)),
-        )
-        .expect("a refused listener reports its withheld route");
+        let result = super::kernel_run::start_host_processes_for_container(checkout, policy)
+            .expect("a refused listener reports its withheld route");
         let elapsed = started.elapsed();
         let stopped = super::kernel_run::stop_host_processes_for_container(checkout, policy);
         assert!(stopped.complete(), "{stopped:?}");
@@ -5345,9 +5213,8 @@ os.chmod(gateway_root, 0o755)
         );
         policy.host_processes[0].run = format!("exec python3 {}", script.display());
         let _cleanup = StopHostProcesses(&checkout, &policy);
-        let report =
-            super::kernel_run::start_host_processes_for_container(&checkout, &policy, None)
-                .expect("listener starts");
+        let report = super::kernel_run::start_host_processes_for_container(&checkout, &policy)
+            .expect("listener starts");
         assert!(report.failures.is_empty(), "{report:?}");
         assert_eq!(report.ready.len(), 1, "{report:?}");
         let stopped = super::kernel_run::stop_host_processes_for_container(&checkout, &policy);
@@ -5401,9 +5268,8 @@ os.chmod(gateway_root, 0o755)
         policy.host_processes[0].run = format!("exec python3 {}", script.display());
         let _cleanup = StopHostProcesses(&checkout, &policy);
 
-        let report =
-            super::kernel_run::start_host_processes_for_container(&checkout, &policy, None)
-                .expect("a checkout under OXIDE_SCRATCH_ROOT starts its managed listener");
+        let report = super::kernel_run::start_host_processes_for_container(&checkout, &policy)
+            .expect("a checkout under OXIDE_SCRATCH_ROOT starts its managed listener");
         assert!(report.failures.is_empty(), "{report:?}");
         assert_eq!(report.ready.len(), 1, "{report:?}");
         assert!(
@@ -5541,12 +5407,9 @@ os.chmod(gateway_root, 0o755)
                 30,
             );
             let _cleanup = StopHostProcesses(&checkout, &policy_redacted);
-            let started = super::kernel_run::start_host_processes_for_container(
-                &checkout,
-                &policy_redacted,
-                None,
-            )
-            .expect("listener without secret in argv starts");
+            let started =
+                super::kernel_run::start_host_processes_for_container(&checkout, &policy_redacted)
+                    .expect("listener without secret in argv starts");
             assert!(started.failures.is_empty(), "{started:?}");
             let log = host_process_dir_for_policy(&checkout, &policy_redacted).join("app.log");
             let text = wait_for_canonical_log_containing(&log, "cred=");
@@ -5645,9 +5508,8 @@ os.chmod(gateway_root, 0o755)
         declared.host_processes[0].run =
             format!("{} # {path_value}", declared.host_processes[0].run);
         let _cleanup = StopHostProcesses(&checkout, &declared);
-        let started =
-            super::kernel_run::start_host_processes_for_container(&checkout, &declared, None)
-                .expect("a declared non-sensitive path in argv starts");
+        let started = super::kernel_run::start_host_processes_for_container(&checkout, &declared)
+            .expect("a declared non-sensitive path in argv starts");
         assert!(started.failures.is_empty(), "{started:?}");
         assert!(!started.ready.is_empty(), "{started:?}");
     }

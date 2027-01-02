@@ -58,7 +58,7 @@ fn command_key_end_enables_follow_and_jumps_to_max_offset() {
 fn command_key_page_down_to_bottom_reenables_follow() {
     let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
     seed_scrollable_output(&mut state);
-    let initial_max = build_active_view_model(&mut state, 5, 80, false).max_offset;
+    let initial_max = build_active_view_model(&mut state, 5, 80).max_offset;
     assert!(initial_max > 10);
     handle_command_key(
         &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
@@ -79,7 +79,7 @@ fn command_key_page_down_to_bottom_reenables_follow() {
     assert_eq!(state.scroll_offset_for("api"), initial_max);
     assert!(state.follow_for("api"));
     append_output(&mut state, "page-down head", 12);
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.render_scroll_offset, 0);
@@ -91,7 +91,7 @@ fn command_key_page_down_to_bottom_reenables_follow() {
 fn command_key_down_to_bottom_reenables_follow_for_incoming_output() {
     let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
     seed_scrollable_output(&mut state);
-    let initial = build_active_view_model(&mut state, 5, 80, false);
+    let initial = build_active_view_model(&mut state, 5, 80);
     let initial_max = initial.max_offset;
     assert!(initial_max > 0);
     handle_command_key(
@@ -113,7 +113,7 @@ fn command_key_down_to_bottom_reenables_follow_for_incoming_output() {
     assert!(state.follow_for("api"));
 
     append_output(&mut state, "down head", 12);
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.render_scroll_offset, 0);
@@ -131,7 +131,7 @@ fn command_key_up_from_wrapped_follow_position_moves_one_visual_line() {
         line: "a long output line that wraps several times".to_owned(),
     });
     state.set_follow_for("api", true);
-    let view = build_active_view_model(&mut state, 3, 10, false);
+    let view = build_active_view_model(&mut state, 3, 10);
     assert!(view.max_offset > 0);
     assert_eq!(view.scroll_offset, view.max_offset);
 

@@ -43,11 +43,10 @@ pub(super) fn build_scroll_view(
     snapshot: &ActiveSnapshot,
     output_height: usize,
     output_width: usize,
-    vt_emulator_enabled: bool,
     active_elapsed: Duration,
     active_restart_count: usize,
 ) -> ViewScroll {
-    if vt_emulator_enabled && snapshot.vt_has_chunks {
+    if snapshot.vt_has_chunks {
         return build_vt_scroll_view(
             state,
             snapshot,

@@ -50,8 +50,6 @@ mod stopping;
 pub(in crate::runner) use activation::start_host_processes_for_container;
 #[cfg(test)]
 pub(super) use activation::start_host_processes_owning;
-#[cfg(test)]
-pub(in crate::runner) use activation::start_host_processes_with_budget_from_launch;
 pub(super) use activation::start_plain_host_process;
 #[cfg(test)]
 pub(super) use activation::{
@@ -582,8 +580,7 @@ mod tests {
         );
 
         let mut facts = HostProcessEnvFacts::for_policy(&policy).expect("facts");
-        let dir = tempfile::tempdir().expect("runtime dir");
-        let binds = reserve_listener_binds(dir.path(), &policy, &mut facts).expect("allocate");
+        let binds = reserve_listener_binds(&policy, &mut facts).expect("allocate");
         let bind = binds["api"].parse::<SocketAddr>().expect("concrete bind");
         assert_ne!(bind.port(), 0, "a dynamic bind receives a concrete port");
         assert_eq!(
@@ -612,8 +609,7 @@ mod tests {
             )],
         );
         let mut facts = HostProcessEnvFacts::for_policy(&policy).expect("facts");
-        let dir = tempfile::tempdir().expect("runtime dir");
-        let binds = reserve_listener_binds(dir.path(), &policy, &mut facts).expect("no allocation");
+        let binds = reserve_listener_binds(&policy, &mut facts).expect("no allocation");
         assert!(binds.is_empty());
         assert_eq!(
             resolved_host_process_listener(&policy.host_processes[0], &binds)
@@ -660,8 +656,7 @@ mod tests {
         policy.dns_base_domain = Some("acme.test".to_owned());
 
         let mut facts = HostProcessEnvFacts::for_policy(&policy).expect("facts");
-        let dir = tempfile::tempdir().expect("runtime dir");
-        let binds = reserve_listener_binds(dir.path(), &policy, &mut facts).expect("reservation");
+        let binds = reserve_listener_binds(&policy, &mut facts).expect("reservation");
         let bind = binds["api"].parse::<SocketAddr>().expect("concrete bind");
         let env = resolved_host_process_environment(&policy.host_processes[1], &facts)
             .expect("references resolve");

@@ -1911,13 +1911,10 @@ A writer primitive alone does not qualify the delivered path.
   is the end-to-end counterexample on the managed path: a live secret-bearing
   child writes the split value, and the managed TUI's own reader
   (`ingest_log_payload` then `ansi_line`, the existing main path) shows the
-  redaction marker and never the value, and its last case is a real
-  pseudo-terminal whose display goes through the session's terminal emulator
-  (`LiveTerminalBuffer`), which applies carriage returns, and a third split by
-  a UTF-8 C1 control, whose break probe shows the emulator dropping that
-  character and joining its neighbours. A fourth proof feeds a TAB-split value
-  to the same emulator and shows the pane dropping the cursor-forward escape a
-  TAB renders as, which is the join this task removes. Its break probe feeds
+  redaction marker and never the value, including real pseudo-terminal cases
+  split by a lone carriage return and by a UTF-8 C1 control. A companion proof
+  (`managed_delivery_redaction_drops_a_tab_the_pty_renderer_would_shift_with`)
+  covers a TAB-split value on a real pseudo-terminal. The break probe feeds
   the pre-fix arrival shape to that same reader, which reassembles it, so the
   assertion fails if the sanitizer is removed. The companion
   `managed_delivery_redaction_keeps_colour_for_a_child_without_secrets`

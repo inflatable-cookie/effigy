@@ -542,8 +542,6 @@ a handover asks the run to stop and waits for its settle. Use the task's
 - `EFFIGY_MANAGED_TUI=1|true`
   - forces TUI launch on an interactive terminal; without one, a run refuses
     like any other run with no `--headless` or `--detach`
-- `EFFIGY_TUI_DIAGNOSTICS=1|true`
-  - enables post-run TUI diagnostics summary for emulator/runtime debugging
 
 ### One vault question per session
 

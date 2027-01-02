@@ -13,7 +13,7 @@ fn vt_mode_clamps_scroll_offset_safely() {
     state.scroll_offsets.insert("api".to_owned(), usize::MAX);
     state.follow_mode.insert("api".to_owned(), false);
 
-    let view = build_active_view_model(&mut state, 3, 80, true);
+    let view = build_active_view_model(&mut state, 3, 80);
     assert!(view.scroll_offset <= view.max_offset);
     assert!(view.scrollbar_total >= view.max_offset);
     assert!(view.active_elapsed >= Duration::from_millis(0));
@@ -35,7 +35,7 @@ fn vt_follow_includes_appended_exit_rows_in_the_rendered_bottom() {
     });
     state.follow_mode.insert("api".to_owned(), true);
 
-    let view = build_active_view_model(&mut state, 3, 80, true);
+    let view = build_active_view_model(&mut state, 3, 80);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.scrollbar_total, view.max_offset + 1);
     assert!(view.render_scroll_offset <= u16::MAX as usize);

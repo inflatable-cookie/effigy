@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use effigy_process::{ProcessSpec, ProcessSupervisor};
 
-use super::diagnostics::RuntimeDiagnostics;
 use super::lifecycle::init_terminal;
 use super::render::main_areas;
 use super::state::SessionState;
@@ -75,15 +74,10 @@ pub(super) fn prepare_runtime_session(
     state.pending_startup = pending_startup;
     state.shutdown_on_exit_processes = shutdown_on_exit_processes;
     state.vt_enabled_processes = vt_enabled_processes;
-    let diagnostics = RuntimeDiagnostics::from_env();
-    let vt_emulator_enabled = vt_emulator_enabled_from_env();
-
     Ok(SessionRuntime {
         supervisor,
         terminal,
         state,
-        diagnostics,
-        vt_emulator_enabled,
         terminal_lost: false,
     })
 }
@@ -119,8 +113,6 @@ pub(super) fn prepare_source_session<'a>(
         supervisor,
         terminal,
         state,
-        diagnostics: RuntimeDiagnostics::from_env(),
-        vt_emulator_enabled: vt_emulator_enabled_from_env(),
         terminal_lost: false,
     })
 }
@@ -131,14 +123,6 @@ fn select_process_tabs(default_tabs: Vec<String>, tab_order: Vec<String>) -> Vec
     } else {
         tab_order
     }
-}
-
-fn vt_emulator_enabled_from_env() -> bool {
-    parse_vt_emulator_flag(std::env::var("EFFIGY_TUI_VT100").ok().as_deref())
-}
-
-fn parse_vt_emulator_flag(value: Option<&str>) -> bool {
-    value.is_none_or(|raw| raw != "0" && !raw.eq_ignore_ascii_case("false"))
 }
 
 #[cfg(test)]

@@ -78,7 +78,10 @@ enum DependencyRecord {
 }
 
 fn read_dependency_record(dependency: &HostProcessDependency) -> DependencyRecord {
-    match kernel_run::read_lifecycle(dependency.source.as_ref(), &dependency.state_file) {
+    let Some(source) = dependency.source.as_ref() else {
+        return DependencyRecord::Unreadable;
+    };
+    match kernel_run::read_lifecycle(source) {
         Ok(Some(state)) if state.owner == dependency.owner => {
             DependencyRecord::Present(Box::new(state))
         }

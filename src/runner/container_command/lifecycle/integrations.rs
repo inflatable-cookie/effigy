@@ -225,7 +225,6 @@ impl RuntimeIntegrationContext<'_> {
                     root,
                     policy,
                     self.host_process_secrets,
-                    None,
                     self.publisher,
                 )?;
                 state.report.managed_host_listeners = report.ready;

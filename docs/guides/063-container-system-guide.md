@@ -540,8 +540,7 @@ keeps the declared name. A listener result looks like this:
   "public_url": "https://frontend.example.test",
   "declared_route_domain": "frontend.example.test",
   "route_domain": "frontend.example.test",
-  "route_tls": true,
-  "state_file": "/checkout/.effigy/runtime/host-processes/web/dev/frontend.listener.json"
+  "route_tls": true
 }
 ```
 
@@ -587,11 +586,10 @@ three consecutive misses withdraw the route until it answers again. A miss
 never restarts the child, and a dependency change replaces a dependent only
 when the dependency's supervisor generation changed.
 
-The versioned state file remains the current status source after startup.
-Use `depends_on = ["frontend"]` on another host process to wait for readiness
-and receive `EFFIGY_MANAGED_HOST_FRONTEND_INTERNAL_URL`,
-`EFFIGY_MANAGED_HOST_FRONTEND_PUBLIC_URL`,
-`EFFIGY_MANAGED_HOST_FRONTEND_STATE_FILE`, and
+The host process run's checkout journal remains the current status source after
+startup. Use `depends_on = ["frontend"]` on another host process to wait for
+readiness and receive `EFFIGY_MANAGED_HOST_FRONTEND_INTERNAL_URL`,
+`EFFIGY_MANAGED_HOST_FRONTEND_PUBLIC_URL`, and
 `EFFIGY_MANAGED_HOST_FRONTEND_GENERATION`. When the listener's supervisor
 replaces its child generation, the dependent process restarts with its new
 endpoint environment. Effigy withdraws the route before stopping or replacing a

@@ -8,7 +8,7 @@ fn non_vt_view_clamps_scroll_offset() {
     state.scroll_offsets.insert("api".to_owned(), 999);
     state.follow_mode.insert("api".to_owned(), false);
 
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert_eq!(view.max_offset, 16);
     assert_eq!(view.scroll_offset, 16);
     assert_eq!(view.render_scroll_offset, 0);
@@ -39,7 +39,7 @@ fn producer_colour_wins_and_only_plain_lines_are_highlighted() {
                 ],
             },
         );
-        let view = build_active_view_model(&mut state, 10, 80, false);
+        let view = build_active_view_model(&mut state, 10, 80);
         let lines = view.active_output_lines.unwrap();
         let [.., styled, plain] = lines.as_slice() else {
             panic!("two log lines");
@@ -62,7 +62,7 @@ fn non_vt_follow_mode_tracks_end() {
     state.scroll_offsets.insert("api".to_owned(), 0);
     state.follow_mode.insert("api".to_owned(), true);
 
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert_eq!(view.max_offset, 8);
     assert_eq!(view.render_scroll_offset, 0);
     assert_eq!(view.scroll_offset, 8);
@@ -78,7 +78,7 @@ fn plain_follow_counts_wrapping_and_runtime_meta_and_keeps_up_one_line_from_bott
         "a long output line that wraps several times".to_owned();
     state.follow_mode.insert("api".to_owned(), true);
 
-    let view = build_active_view_model(&mut state, 3, 10, false);
+    let view = build_active_view_model(&mut state, 3, 10);
     assert!(view.max_offset > 0);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert!(view.render_scroll_offset < view.max_offset);
@@ -95,7 +95,7 @@ fn a_pinned_wait_banner_takes_one_row_from_the_scroll_window() {
     let mut state = state_with_logs(20);
     state.output_seen.insert("api".to_owned(), true);
     state.follow_mode.insert("api".to_owned(), true);
-    let without = build_active_view_model(&mut state, 5, 80, false);
+    let without = build_active_view_model(&mut state, 5, 80);
     assert_eq!(without.max_offset, 16);
 
     state.entry_waits.insert(
@@ -111,13 +111,13 @@ fn a_pinned_wait_banner_takes_one_row_from_the_scroll_window() {
             elapsed_ms: 4_000,
         },
     );
-    let with_banner = build_active_view_model(&mut state, 5, 80, false);
+    let with_banner = build_active_view_model(&mut state, 5, 80);
     assert_eq!(with_banner.max_offset, 17);
     assert_eq!(with_banner.scroll_offset, 17);
     assert_eq!(state.scroll_offset_for("api"), 17);
     assert_eq!(with_banner.scrollbar_total, 18);
 
     state.entry_waits.remove("api");
-    let cleared = build_active_view_model(&mut state, 5, 80, false);
+    let cleared = build_active_view_model(&mut state, 5, 80);
     assert_eq!(cleared.max_offset, 16);
 }

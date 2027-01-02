@@ -1,5 +1,3 @@
-use std::num::NonZeroU16;
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -13,47 +11,6 @@ use crate::terminal_text::config::VT_PARSER_SCROLLBACK;
 fn screen_size(screen: &Screen) -> (u16, u16) {
     let (rows, cols) = screen.size();
     (rows.get(), cols.get())
-}
-
-/// A screen dimension for `set_size`, which rejects zero. Panel sizes are
-/// clamped to at least one row or column before they reach here.
-fn screen_dimension(value: usize) -> NonZeroU16 {
-    let clamped = u16::try_from(value.max(1)).unwrap_or(u16::MAX);
-    NonZeroU16::new(clamped).unwrap_or(NonZeroU16::MIN)
-}
-
-pub fn vt_logs(
-    parser: &mut VtParser,
-    panel_rows: usize,
-    panel_cols: usize,
-    ui_scroll_offset: usize,
-    follow: bool,
-) -> (Vec<LogEntry>, usize, usize) {
-    let safe_rows = panel_rows.max(1);
-    let (_, current_cols) = screen_size(parser.screen());
-    parser.screen_mut().set_size(
-        screen_dimension(safe_rows),
-        screen_dimension(usize::from(current_cols)),
-    );
-    let max_offset = vt_max_scrollback(parser);
-    let clamped = if follow {
-        max_offset
-    } else {
-        ui_scroll_offset.min(max_offset)
-    };
-    let vt_scrollback = max_offset.saturating_sub(clamped);
-    parser.screen_mut().set_scrollback(vt_scrollback);
-    let render_cols = current_cols.max(panel_cols.max(1) as u16);
-    let rows = parser
-        .screen()
-        .rows_formatted(0, render_cols)
-        .map(|row| LogEntry {
-            styles: None,
-            kind: LogEntryKind::Stdout,
-            line: row,
-        })
-        .collect();
-    (rows, clamped, max_offset)
 }
 
 /// Cached VT rows and width-specific wrapping measurements for one parser size.
@@ -709,16 +666,6 @@ fn chunk_may_scroll_full_history(screen: &Screen, bytes: &[u8], history_is_full:
         && bytes.iter().any(|byte| matches!(*byte, 0x0b | 0x0c));
 
     could_scroll_by_wrap || could_scroll_by_line_feed
-}
-
-/// Returns the complete VT history as logical terminal rows, oldest first.
-/// Only the newly exposed row is read at each scrollback position.
-pub fn vt_history_logs(parser: &mut VtParser, _panel_rows: usize) -> Vec<LogEntry> {
-    collect_vt_history_rows(parser)
-        .0
-        .into_iter()
-        .map(|row| row.entry)
-        .collect()
 }
 
 pub(crate) fn vt_screen_row_line(

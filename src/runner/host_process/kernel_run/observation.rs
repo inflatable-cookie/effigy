@@ -15,7 +15,7 @@ pub(in crate::runner::host_process) struct HostLifecycleSource {
 }
 
 impl HostLifecycleSource {
-    pub(super) fn for_policy(
+    pub(in crate::runner::host_process) fn for_policy(
         repo: &Path,
         policy: &EffectiveContainerPolicy,
         name: &str,
@@ -53,13 +53,9 @@ pub(in crate::runner::host_process) fn lifecycle_from_effects(
 
 fn lifecycle_snapshot(
     effects: &[Effect],
-    legacy_path: &Path,
     run: RunId,
 ) -> Result<Option<HostLifecycleObservation>, RunnerError> {
-    let state = match lifecycle_from_effects(effects)? {
-        Some(state) => Some(state),
-        None => read_lifecycle(None, legacy_path)?,
-    };
+    let state = lifecycle_from_effects(effects)?;
     Ok(state.and_then(|state| bind_lifecycle(state, run, custody_nonce(effects))))
 }
 
@@ -84,35 +80,10 @@ pub(in crate::runner::host_process) fn publish_lifecycle(
     })
 }
 
-/// All readers use the run's latest observation. A run without lifecycle
-/// effects belongs to an older supervisor and retains its existing file reader
-/// until stopped; new supervisors never write that file.
+/// All readers use the run's latest typed observation in the checkout journal.
 pub(in crate::runner::host_process) fn read_lifecycle(
-    source: Option<&HostLifecycleSource>,
-    legacy_path: &Path,
+    source: &HostLifecycleSource,
 ) -> Result<Option<HostLifecycleObservation>, RunnerError> {
-    let Some(source) = source else {
-        let Some(mut state): Option<HostLifecycleObservation> = optional_private_json(legacy_path)?
-        else {
-            return Ok(None);
-        };
-        if state.schema != HOST_LISTENER_STATE_SCHEMA {
-            return Err(RunnerError::task_invocation(
-                "unsupported legacy host listener schema",
-            ));
-        }
-        if matches!(
-            state.status,
-            host::HostLifecycleStatus::Starting | host::HostLifecycleStatus::Unavailable
-        ) && matches!(
-            effigy_kernel::ident::process_state(state.supervisor_pid),
-            Observed::Absent(_)
-        ) {
-            // Preserve a final publication that raced the vanished owner.
-            state = owner_observation(read_private_json(legacy_path)?, false);
-        }
-        return Ok(Some(state));
-    };
     let unavailable =
         || RunnerError::task_invocation("host lifecycle journal observation is unavailable");
     let Some((root, reader)) = observed_journal(observe_root_in(&source.state_home, &source.repo))?
@@ -132,7 +103,7 @@ pub(in crate::runner::host_process) fn read_lifecycle(
         "host lifecycle effects",
     )?
     .ok_or_else(unavailable)?;
-    let Some(mut state) = lifecycle_snapshot(&effects, legacy_path, run.id)? else {
+    let Some(mut state) = lifecycle_snapshot(&effects, run.id)? else {
         return Ok(None);
     };
     if matches!(
@@ -154,7 +125,7 @@ pub(in crate::runner::host_process) fn read_lifecycle(
                 "host lifecycle final effects",
             )?
             .ok_or_else(unavailable)?;
-            let Some(final_state) = lifecycle_snapshot(&final_effects, legacy_path, run.id)? else {
+            let Some(final_state) = lifecycle_snapshot(&final_effects, run.id)? else {
                 return Ok(None);
             };
             state = owner_observation(final_state, false);
@@ -222,14 +193,14 @@ impl HostPaneIdentity {
             resource: host_process_resource(policy, name).ok()?,
         })
     }
-    pub(in crate::runner) fn read(&self, listener: Option<&Path>) -> Option<HostPaneObservation> {
-        self.observe(listener)
+    pub(in crate::runner) fn read(&self, _listener: Option<&Path>) -> Option<HostPaneObservation> {
+        self.observe()
             .ok()
             .flatten()
             .map(|observation| observation.pane)
     }
 
-    fn observe(&self, listener: Option<&Path>) -> Result<Option<HostRunObservation>, String> {
+    fn observe(&self) -> Result<Option<HostRunObservation>, String> {
         let Some((root, reader)) =
             observed_journal(observe_root(&self.repo)).map_err(|error| error.to_string())?
         else {
@@ -291,12 +262,7 @@ impl HostPaneIdentity {
                         .ok_or("host lifecycle snapshot has a stale custody generation")?,
                 )
             }
-            None => match listener {
-                Some(path) => read_lifecycle(None, path)
-                    .map_err(|_| "legacy host lifecycle snapshot is unreadable")?
-                    .and_then(|state| pane_listener(state, run.id, nonce)),
-                None => None,
-            },
+            None => None,
         };
         let exit = if matches!(
             run.workload,
@@ -503,7 +469,6 @@ pub(in crate::runner) fn host_process_status(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Vec<HostProcessStatus> {
-    let dir = host_process_dir_for_policy(repo_root, policy);
     policy
         .host_processes
         .iter()
@@ -535,7 +500,7 @@ pub(in crate::runner) fn host_process_status(
                 repo: repo_root.to_owned(),
                 resource,
             };
-            match identity.observe(Some(&host_process_state_path(&dir, &hp.name))) {
+            match identity.observe() {
                 Ok(None) => row.state = HostProcessState::Absent,
                 Err(error) => row.diagnostic = Some(error),
                 Ok(Some(observed)) => {
