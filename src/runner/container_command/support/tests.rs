@@ -15,7 +15,7 @@ use super::{
 use crate::runner::container_command::gateway_registration::RegisteredGatewayRoute;
 use crate::runner::container_command::RunnerError;
 use effigy_containers::exec::RunningComposeContainer;
-use effigy_containers::{ContainerAction, EffectiveComposeSource, EffectiveContainerPolicy};
+use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
 use effigy_core::shell::shell_quote;
 use effigy_ui::steps::{ProgressFrame, ProgressSource};
 use std::ffi::OsString;
@@ -134,7 +134,7 @@ fn a_hung_shared_compose_call_hits_its_deadline_and_takes_its_process_group() {
         let call = scope.spawn(move || {
             let _clock = clock.enter();
             run_shared_compose_bounded(
-                &root, &policy, &args, ContainerAction::Activate,
+                &root, &policy, &args,
                 "shared deadline proof", None, std::time::Duration::from_millis(300),
             )
         });

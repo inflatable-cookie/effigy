@@ -109,6 +109,7 @@ pub(super) fn selection() -> BackendSelection {
         engine: crate::BackendId::colima_nerdctl(),
         context: "fixture".to_owned(),
         reason: BackendReason::ManifestDriver("colima".to_owned()),
+        unknown: None,
     }
 }
 
@@ -283,11 +284,19 @@ pub(super) fn bring_up(
 pub(super) fn take_down(
     ctx: &EnvContext<'_>,
     env: &EnvRef,
-    op: Operation,
+    mode: StopMode,
     fake: &Fake,
-    exempt: Option<RunId>,
 ) -> Result<(), EnvError> {
-    down(ctx, env, op, &selection(), PROJECT, exempt, |_| fake.stop())
+    stop(
+        ctx,
+        env,
+        StopOptions {
+            mode,
+            backend: &selection(),
+            project: PROJECT,
+        },
+        |_| fake.stop(),
+    )
 }
 
 pub(super) fn record(ctx: &EnvContext<'_>, env: &EnvRef) -> EnvRecord {
@@ -538,9 +547,9 @@ fn transitions_refuse_against_live_interrupted_and_unknown_holders() {
                             other => panic!("recreate against a {liveness} holder: {other:?}"),
                         }
                     }),
-                "down" => take_down(&ctx, &stack, Operation::Down, &fake, None),
-                "handover" => take_down(&ctx, &stack, Operation::Handover, &fake, None),
-                "reset" => reset(&ctx, &stack, &selection(), PROJECT, |_| fake.stop()),
+                "down" => take_down(&ctx, &stack, StopMode::Down { settling: None }, &fake),
+                "handover" => take_down(&ctx, &stack, StopMode::Handover, &fake),
+                "reset" => take_down(&ctx, &stack, StopMode::Reset, &fake),
                 _ => reap_if_idle(&ctx, &stack, |run| {
                     run.stop_with(&selection(), PROJECT, None, |_| fake.stop())
                 })
@@ -631,12 +640,27 @@ fn a_holder_s_own_stop_is_exempt_only_once_it_is_settling() {
     .unwrap();
     assert!(record(&ctx, &stack).protected());
     assert!(matches!(
-        take_down(&ctx, &stack, Operation::Down, &fake, Some(task.id())),
+        take_down(
+            &ctx,
+            &stack,
+            StopMode::Down {
+                settling: Some(task.id())
+            },
+            &fake
+        ),
         Err(EnvError::HeldBy { .. })
     ));
     assert_eq!(fake.calls(), ["apply"]);
     task.finish(WorkloadOutcome::Succeeded).unwrap();
-    take_down(&ctx, &stack, Operation::Down, &fake, Some(task.id())).unwrap();
+    take_down(
+        &ctx,
+        &stack,
+        StopMode::Down {
+            settling: Some(task.id()),
+        },
+        &fake,
+    )
+    .unwrap();
     assert_eq!(fake.calls(), ["apply", "stop"]);
     assert_eq!(record(&ctx, &stack).state, EnvState::Stopped);
     assert_eq!(
@@ -763,13 +787,14 @@ fn idle_timer_arms_without_changing_the_active_generation() {
         IdleArm::Skipped("idle interval changed")
     );
 
-    down(
+    stop(
         &ctx,
         &stack,
-        Operation::Down,
-        &selection(),
-        PROJECT,
-        None,
+        StopOptions {
+            mode: StopMode::Down { settling: None },
+            backend: &selection(),
+            project: PROJECT,
+        },
         |_| fake.stop(),
     )
     .unwrap();
@@ -909,7 +934,7 @@ fn inactive_holds_refuse_without_claiming_activity() {
         &[],
     )
     .unwrap();
-    take_down(&ctx1, &stack1, Operation::Down, &fake1, None).unwrap();
+    take_down(&ctx1, &stack1, StopMode::Down { settling: None }, &fake1).unwrap();
     assert!(matches!(
         hold(&mut task1, &ctx1, &stack1, Wait::FailFast, true),
         Err(HoldError::NotActive)
@@ -972,7 +997,7 @@ fn reset_drops_only_its_own_render_references() {
     let fake = Fake::new();
     bring_up(&ctx, &stack, &fake, &closure("one"), Retention::Held, &[]).unwrap();
     bring_up(&ctx, &sibling, &fake, &closure("two"), Retention::Held, &[]).unwrap();
-    reset(&ctx, &stack, &selection(), PROJECT, |_| fake.stop()).unwrap();
+    take_down(&ctx, &stack, StopMode::Reset, &fake).unwrap();
     let reset_record = record(&ctx, &stack);
     assert_eq!(reset_record.desired, None);
     assert_eq!(reset_record.state, EnvState::Stopped);
@@ -1014,13 +1039,14 @@ fn a_stalled_transition_excludes_a_concurrent_attach() {
         assert!(matches!(waited, Err(HoldError::NotActive)), "{waited:?}");
         task.settle(&settlement(&ctx), &mut EnvSettlement).unwrap();
     });
-    down(
+    stop(
         &ctx,
         &stack,
-        Operation::Down,
-        &selection(),
-        PROJECT,
-        None,
+        StopOptions {
+            mode: StopMode::Down { settling: None },
+            backend: &selection(),
+            project: PROJECT,
+        },
         |_| {
             inside_tx.send(()).unwrap();
             release_rx.recv().unwrap();
@@ -1057,14 +1083,14 @@ fn a_transition_settles_an_interrupted_holder_before_acting() {
     let mut session = Session::begin(&ctx, &stack, "exec").unwrap();
     hold(session.run_mut(), &ctx, &stack, Wait::FailFast, true).unwrap();
     assert!(matches!(
-        take_down(&ctx, &stack, Operation::Down, &fake, None),
+        take_down(&ctx, &stack, StopMode::Down { settling: None }, &fake),
         Err(EnvError::HeldBy { .. })
     ));
     std::mem::forget(session);
     // `forget` leaves the session's gate descriptor open in this process,
     // so it still reads live: the down keeps refusing.
     assert!(matches!(
-        take_down(&ctx, &stack, Operation::Down, &fake, None),
+        take_down(&ctx, &stack, StopMode::Down { settling: None }, &fake),
         Err(EnvError::HeldBy { .. })
     ));
     assert_eq!(fake.calls(), ["apply"]);
@@ -1085,7 +1111,7 @@ fn a_session_holds_for_a_command_without_a_task_run() {
     hold(first.run_mut(), &ctx, &stack, Wait::FailFast, true).unwrap();
     hold(second.run_mut(), &ctx, &stack, Wait::FailFast, true).unwrap();
     assert!(matches!(
-        take_down(&ctx, &stack, Operation::Down, &fake, None),
+        take_down(&ctx, &stack, StopMode::Down { settling: None }, &fake),
         Err(EnvError::HeldBy { .. })
     ));
     assert_eq!(first.close(), CleanupOutcome::Complete);
@@ -1159,7 +1185,7 @@ fn bring_ups_after_inactive_states_reconcile_and_settle() {
         &[],
     )
     .unwrap();
-    take_down(&ctx2, &stack2, Operation::Down, &fake2, None).unwrap();
+    take_down(&ctx2, &stack2, StopMode::Down { settling: None }, &fake2).unwrap();
     assert_eq!(record(&ctx2, &stack2).state, EnvState::Stopped);
     // Only a stop during this bring-up's integrations refuses activation.
     assert_eq!(
@@ -1218,13 +1244,14 @@ fn a_stop_is_one_step_with_moving_sub_steps() {
     bring_up(&ctx, &stack, &fake, &closure("one"), Retention::Held, &[]).unwrap();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (result, lines) = effigy_ui::steps::capture_lines(|| {
-        down(
+        stop(
             &ctx,
             &stack,
-            Operation::Down,
-            &selection(),
-            PROJECT,
-            None,
+            StopOptions {
+                mode: StopMode::Down { settling: None },
+                backend: &selection(),
+                project: PROJECT,
+            },
             |progress| {
                 for sub in ["stopping web", "removing web"] {
                     progress.update(|_| effigy_ui::steps::ProgressFrame::new(sub));
@@ -1258,13 +1285,14 @@ fn a_failed_stop_keeps_the_backend_cause() {
     let stack = env("stack");
     let fake = Fake::new();
     bring_up(&ctx, &stack, &fake, &closure("one"), Retention::Held, &[]).unwrap();
-    let error = down(
+    let error = stop(
         &ctx,
         &stack,
-        Operation::Down,
-        &selection(),
-        PROJECT,
-        None,
+        StopOptions {
+            mode: StopMode::Down { settling: None },
+            backend: &selection(),
+            project: PROJECT,
+        },
         |_| {
             Err(BackendError::Uncertain(
                 "docker compose down exited 1".to_owned(),

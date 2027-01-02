@@ -29,8 +29,9 @@ use super::process::{
 };
 
 use crate::{
-    compose::compose_invocation_for_repo, BackendId, ContainerBackendDetection, ContainerManager,
-    ContainerManagerError, EffectiveContainerPolicy,
+    compose::compose_invocation_for_repo,
+    environment::{BackendError, BackendSelection},
+    BackendId, EffectiveContainerPolicy,
 };
 
 const DOCKER_PS_FORMAT: &str = "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.oneoff\"}}";
@@ -93,7 +94,7 @@ impl ContainerExecError {
     }
 }
 
-fn container_manager_error(error: ContainerManagerError) -> ContainerExecError {
+fn runtime_backend_error(error: BackendError) -> ContainerExecError {
     ContainerExecError::Failure {
         command: "container manager backend selection".to_owned(),
         code: None,

@@ -10,7 +10,7 @@ use crate::runner::container_command::{
 };
 use crate::runner::environment;
 use crate::runner::fs_relay::RelayInvocation;
-use effigy_containers::environment::{EnvironmentView, Operation};
+use effigy_containers::environment::EnvironmentView;
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::{
     annotate_workspace_extra_mount_decisions, up_detached_report,
@@ -402,7 +402,7 @@ pub(super) fn render_container_up_result(
     ));
     // The session's configured shutdown is one stop transition: it refuses
     // while other runs hold the environment.
-    let stop = environment::stop_hook(Operation::Down);
+    let stop = environment::shutdown_hook(environment::Stop::DOWN, false);
     let mut session = run_attached_container_session_with_hook(
         repo_root,
         &plan.policy,
@@ -418,6 +418,9 @@ pub(super) fn render_container_up_result(
             stop(repo_root, policy, &|progress| {
                 drop(relay.borrow_mut().take());
                 effect(progress)
+            })
+            .and_then(|lease| {
+                environment::require_lease_return(lease).map_err(runtime_error_from_runner)
             })
         },
     )

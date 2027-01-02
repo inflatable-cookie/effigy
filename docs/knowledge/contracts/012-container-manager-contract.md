@@ -4,72 +4,27 @@ Owner: Platform
 Created: 2026-05-05
 Last Updated: 2026-12-03
 
-## Purpose
+## Backend authority
 
-Effigy container work must route through one manager facade instead of
-caller-local Docker, Colima, or nerdctl branching.
+`effigy_containers::environment::BackendSelection` resolves the engine,
+context and source for an environment. Docker Compose uses
+`docker-compose`. Colima with nerdctl uses `colima-nerdctl`.
+[Contract 053](053-environment-reconciler-contract.md) defines precedence,
+recorded context and holder authority.
 
-The manager owns backend selection, backend capability reporting, operation
-shape, and interrupt-aware closeout. Runner code may describe the operation it
-needs, but it must not know the process details for Docker Compose or
-Colima/nerdctl.
+Runner code uses the `effigy-containers` or `effigy-runtime` adapters for
+Compose, runtime commands and attached-session closeout. Compatibility
+command lines use `ContainerInvocation`; verified targets retain their
+exact context. The backend adapters own Compose argv, Colima repair,
+health-check compatibility and target verification. Attached sessions
+retain their interrupt and closeout policy.
 
-## Manager Owner
-
-The canonical facade crate is `effigy_containers`.
-
-It owns:
-
-- `BackendId` (re-exported from `barge_containers::BackendId`)
-- `ContainerBackend`
-- `ContainerBackendRegistry`
-- `EngineCapabilities` / `ContainerBackendCapabilities`
-- typed runtime state
-- typed operation reports
-- interrupt policy for attached sessions
-
-Static registration is enough for this round. Dynamic plugin loading is out of
-scope.
-
-Backend work routes through `effigy-containers` and, where compatibility still
-requires it, `effigy-runtime` adapter helpers. The cross-pipeline boundary is
-defined in `015-runtime-operation-pipeline-contract.md`.
-
-## Backend Rules
-
-Supported first backends:
-
-- Docker Compose: `docker-compose`
-- Colima with nerdctl: `colima-nerdctl`
-
-Backend-specific behavior must stay behind `ContainerBackend`.
-
-Backend-owned details include:
-
-- compose invocation construction
-- container/service id and name resolution
-- exec, copy, logs, status, stats, up, and down command shape
-- Colima repair and retry hooks
-- attached-session signal handling and closeout
-
-## Runner Rules
-
-Runner code must call `ContainerManager` or an approved
-`effigy-containers`/`effigy-runtime` adapter for container operations.
-
-Runner code must not:
-
-- call `resolve_compose_backend_for_repo` outside the adapters the drift guard lists
-- construct local `docker`, `colima`, or `nerdctl` commands
-- duplicate backend selection with env or manifest matches
-- own Ctrl+C shutdown policy for attached container sessions
-
-Temporary wrappers are allowed only while a card is actively migrating callers
-or when they are named adapter boundaries in the package map and drift guard.
+The runtime/container drift guard allows direct selection and raw argv
+only at the named adapter boundaries. It also covers private fixtures.
 
 ## Hybrid startup observation
 
-The manager's container observation budget does not limit managed host
+The container observation budget does not limit managed host
 listener builds or readiness. Hybrid `up --detach` retains supervisor custody
 and waits for verified listeners before reporting success and starting their
 dependents. Actual listener failure is settled before reporting withheld
@@ -77,25 +32,11 @@ exposure, so a failed activation cannot publish a route late. The listener's
 two startup phases and per-route reporting are owned by
 [contract 005](005-container-runtime-contract.md#managed-host-listener-routes).
 
-## Shipped Migration State
+## Barge adapter boundaries
 
-`g03.031` shipped the manager facade and moved runner-level backend selection
-behind it. `g04` added manager-backed runtime adapters.
-
-Shipped manager-owned surfaces:
-
-- backend detection and explicit override parsing
-- Docker Compose and Colima/nerdctl backend ids
-- compose process invocation wrapping
-- raw runtime process invocation wrapping for copy, volume, and image commands
-- internal lifecycle operation reports
-- runner-level exec/copy/data/lifecycle backend selection
-
-Remaining compatibility and Barge adapter boundaries:
-
-- `effigy-containers::backend` re-exports `barge_containers::backend::{BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind}` and `barge_containers::{Docker, Nerdctl}`, while keeping Effigy's store-backed `exact_backend`, `runtime_endpoint`, and `global_endpoint` policy resolution
+- `effigy-containers::backend` re-exports Barge's engine identifiers, capabilities and handle types. Effigy resolves per-environment and profile-wide inventory endpoints.
 - `effigy-containers::mount_spec`, `exec::engine`, and `exec::parse` delegate mount parsing/canonicalization, `EngineAbsence`, and `ps`/`stats`/`inspect` decoding to `barge_containers::{mount_spec, backend, parse}` while keeping Effigy's error mapping and `RunningComposeContainer` / `InspectedContainerIdentity` adapter surface
-- `effigy-containers::compose` re-exports `barge_containers::compose` (`ComposeTarget`, `Compose`, `ComposeSpec`, `ProgressEvent`, `parse_progress`, `ComposeContainer`, `PsScope`) and provides `compose_target_for_repo`, `compose_spec_for_repo`, `compose_for_repo`, and `compose_fileless_for_repo`. Compose execution (`up`, `kill`, `down`, `ps`, captured `logs`, attached-session `logs_invocation`, `exec`, and `stop_exec_group`) across `effigy-containers::exec`, `effigy-runtime`, and runner lifecycle/teardown paths delegates to `barge_containers::compose::Compose`, keeping `ComposeBackend`, `resolve_compose_backend_for_repo`, and `compose_args()`/`compose_invocation_for_repo()` only for interactive transport/shell and remaining compatibility callers
+- `effigy-containers::compose` builds Barge `Compose` handles for most Compose operations. Its compatibility command plans use the same engine selection.
 - `effigy-containers::exec::compose_progress` and `exec::compose_steps` delegate progress parsing to `barge_containers::compose::parse_progress` while keeping Effigy's `effigy_ui::steps` live progress formatting
 - `effigy-containers::exec::managed_stop` delegates exec-group teardown (`stop_exec_group`) to `barge_containers::compose::Compose` after Effigy `OwnershipContext` verification (whole-project container-preserving `Compose::stop_managed` is not invoked in Phase 5A because Effigy teardown removes containers via `kill`/`down` and peer data handover targets service subsets)
 - `effigy-containers::health` delegates TCP/HTTP probes and budgeted waits to `barge_containers::health` (`run_probe`, `wait_until_ready`, `wait_until_ready_with`), preserving HTTP virtual-host `Host` headers (`with_host_header`), supplying all resolved address candidates (`with_fallback_host`), and re-resolving hostnames per attempt while `health::readiness` retains Compose-inspect per-service readiness diagnostics
@@ -106,11 +47,6 @@ Remaining compatibility and Barge adapter boundaries:
   maintenance live in `barge_containers::colima`, not here. Colima command
   failures preserve a terminating signal in the runner diagnostic, and launch
   failures distinguish a missing program from a missing working directory
-- those wrappers must not leak back into runner command code
-- runner command code takes backend correlation from compose invocation plans
-  (`detect_backend` with policy/env detection). `operation_report` /
-  `selected_backend` name the first registered backend when the request has
-  no override; they are not the compose-backend surface
 - drift allowances for named adapter boundaries and private fixtures stay
   path-scoped in `scripts/check-runtime-container-drift.rhai` and are owned by
   the [package map](../architecture/010-package-map.md) and
@@ -133,28 +69,12 @@ TTY streams and carries one absolute deadline through target verification and
 execution, so that path remains in Effigy. The kernel remote adapter retains
 its secret-free relay and sentinel recovery.
 
-## Operation Reports
+## Lifecycle reports
 
-Internal operation reports must include at least:
-
-- backend id
-- policy name
-- repo root
-- action
-- cleanup result, when cleanup ran or was considered
-
-Reports are internal first. Public CLI JSON shape is unchanged unless a later
-card deliberately promotes a report schema.
-
-## Drift Triggers
-
-Update this contract when Effigy changes:
-
-- supported backend ids
-- backend capability boundaries
-- interrupt or shutdown policy
-- container operation report fields
-- public CLI exposure of manager reports
+Commands render their public reports from observed runtime and lifecycle
+outcomes. Down, reset and handover use a single gated stop transition.
+Reset drops its render references after successful teardown. A managed
+settle can exempt only the settling run's own hold.
 
 ## Validation Direction
 
@@ -163,8 +83,8 @@ Minimum proof:
 - backend selection honors an explicit override
 - Docker Compose invocation shape is stable
 - Colima/nerdctl invocation shape is stable
-- attached interrupt path runs manager-owned cleanup
-- copy, exec, status, logs, and stats route through the manager
+- attached interrupt path runs lifecycle cleanup
+- copy, exec, status, logs, and stats route through the selected backend
 - runner drift guards reject caller-local backend branching
 
 Lightweight drift check:

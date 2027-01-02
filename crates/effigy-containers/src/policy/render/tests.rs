@@ -440,7 +440,7 @@ fn a_nerdctl_render_quotes_exec_form_health_checks_and_docker_keeps_them() {
     ]);
     crate::with_test_effigy_home(&home, || {
         let nerdctl = crate::compose::with_test_compose_backend(
-            crate::compose::ComposeBackend::ColimaNerdctl,
+            crate::environment::BackendKind::Colima,
             || crate::prepare_container_policy(&checkout, Some("one")).unwrap(),
         );
         let rendered = healthcheck_tests(&nerdctl.read_compose(&nerdctl.compose_files[0]).unwrap());
@@ -461,7 +461,7 @@ fn a_nerdctl_render_quotes_exec_form_health_checks_and_docker_keeps_them() {
         );
 
         let docker = crate::compose::with_test_compose_backend(
-            crate::compose::ComposeBackend::Docker,
+            crate::environment::BackendKind::docker(),
             || crate::load_container_policy(&checkout, Some("one")).unwrap(),
         );
         let docker_rendered =
@@ -487,8 +487,8 @@ fn a_mariadb_render_runs_under_an_init_process_on_both_backends() {
     .unwrap();
     crate::with_test_effigy_home(&home, || {
         for backend in [
-            crate::compose::ComposeBackend::ColimaNerdctl,
-            crate::compose::ComposeBackend::Docker,
+            crate::environment::BackendKind::Colima,
+            crate::environment::BackendKind::docker(),
         ] {
             let policy = crate::compose::with_test_compose_backend(backend, || {
                 crate::prepare_container_policy(&checkout, Some("web")).unwrap()
@@ -504,7 +504,7 @@ fn a_mariadb_render_runs_under_an_init_process_on_both_backends() {
             );
             assert_eq!(
                 healthcheck_tests(&policy.read_compose(&policy.compose_files[0]).unwrap())["db"][0],
-                if backend == crate::compose::ComposeBackend::ColimaNerdctl {
+                if backend == crate::environment::BackendKind::Colima {
                     "CMD-SHELL"
                 } else {
                     "CMD"
@@ -972,9 +972,12 @@ fn frozen_backend_keeps_the_recorded_context_when_the_current_context_changes() 
     let (_fixture, checkout, home) = fixture();
     let _context = effigy_test_support::env::ScopedEnv::set("DOCKER_CONTEXT", "remote-A");
     crate::with_test_effigy_home(&home, || {
-        crate::compose::with_test_compose_backend(crate::compose::ComposeBackend::Docker, || {
-            crate::prepare_container_policy(&checkout, None).unwrap();
-        });
+        crate::compose::with_test_compose_backend(
+            crate::environment::BackendKind::docker(),
+            || {
+                crate::prepare_container_policy(&checkout, None).unwrap();
+            },
+        );
         std::env::set_var("DOCKER_CONTEXT", "default");
         let policy = crate::load_container_policy(&checkout, None).unwrap();
         let bytes = &policy.render.as_ref().unwrap().closure.files()["inputs/environment.json"];
@@ -1059,7 +1062,7 @@ fn shared_render_relocates_path_components_only() {
     let old_digest =
         effigy_core::git_source::sha256_hex(serde_yaml::to_string(&original).unwrap().as_bytes());
     let (render, digest, _) =
-        finish_shared_render(pending, crate::compose::ComposeBackend::Docker).unwrap();
+        finish_shared_render(pending, crate::environment::BackendKind::docker()).unwrap();
     let document: serde_yaml::Value =
         serde_yaml::from_slice(&render.files[Path::new("shared.generated.compose.yml")]).unwrap();
     assert_ne!(

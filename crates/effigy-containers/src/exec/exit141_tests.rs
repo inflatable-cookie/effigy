@@ -829,7 +829,7 @@ fn inventory_and_ownership_child() {
         crate::load_container_policy(&root, None)
     })
     .expect("private container policy");
-    crate::with_test_compose_backend(crate::compose::ComposeBackend::Docker, || {
+    crate::with_test_compose_backend(crate::environment::BackendKind::docker(), || {
         // Warm the private runtime first. Its first spawn pays interpreter
         // startup and the first read of a script on whichever volume `TMPDIR`
         // points at (a configured scratch root may be a separate drive), and
@@ -981,6 +981,7 @@ fn inventory_and_ownership_child() {
             engine: crate::BackendId::docker_compose(),
             context: "decision-fixture".into(),
             reason: crate::environment::BackendReason::EnvironmentVariable("docker".into()),
+            unknown: None,
         };
         for mode in ["empty", "sibling", "stopped", "malformed", "unavailable"] {
             fixture.control(

@@ -127,6 +127,7 @@ fn each_adapter_targets_only_its_own_cli() {
         engine: crate::BackendId::docker_compose(),
         context: "default".into(),
         reason: BackendReason::UserPreference,
+        unknown: None,
     };
     let docker_rows = exercise(docker_selection, &tools);
     assert_eq!(
@@ -208,6 +209,7 @@ fn docker_selection() -> BackendSelection {
         engine: crate::BackendId::docker_compose(),
         context: "default".into(),
         reason: BackendReason::UserPreference,
+        unknown: None,
     }
 }
 

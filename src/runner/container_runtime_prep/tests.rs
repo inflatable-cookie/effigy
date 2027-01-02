@@ -1230,6 +1230,7 @@ exit 0
         engine: effigy_containers::BackendId::docker_compose(),
         context: "fixture".into(),
         reason: BackendReason::ManifestDriver("docker".into()),
+        unknown: None,
     };
     let up = Up {
         render: prepared.render.as_ref().map(|r| &r.closure),
@@ -1497,6 +1498,7 @@ exit 0
             engine: effigy_containers::BackendId::docker_compose(),
             context: "fixture".into(),
             reason: BackendReason::ManifestDriver("docker".into()),
+            unknown: None,
         };
         let up = Up {
             render: prepared.render.as_ref().map(|r| &r.closure),

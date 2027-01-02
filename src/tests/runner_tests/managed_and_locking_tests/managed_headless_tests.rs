@@ -515,15 +515,15 @@ catalog = "web-app"
             "printf '%s' \"$DATABASE_URL\" > received",
         ],
     );
-    let plan = effigy_runtime::container_manager::compose_invocation_plan_from_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         &root,
         &policy,
-        args,
-        effigy_containers::ContainerAction::Shell,
+        &args,
         "named secret proof",
-    )
-    .unwrap();
-    assert!(!plan.command_line().contains(value));
+    );
+    assert!(std::iter::once(&plan.program)
+        .chain(&plan.args)
+        .all(|arg| !arg.to_string_lossy().contains(value)));
     let result =
         crate::runner::exec_command::run_managed_compose_exec_plan(&policy, &plan, true, false)
             .unwrap();

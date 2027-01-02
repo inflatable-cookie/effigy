@@ -23,9 +23,7 @@ use effigy_containers::{
     stats_global_report, status_global_report, ContainerServiceHealth, ContainerStatsAllEntry,
     ContainerStatsService, ContainerStatusService, EffectiveContainerPolicy,
 };
-use effigy_containers::{ContainerAction, ContainerRuntimeState};
 
-use crate::container_manager::{lifecycle_operation_report, runtime_invocation_plan};
 use crate::signals::{run_runtime_plan_capture, spawn_runtime_plan_inherit};
 use crate::{Capability, EffigyRuntimeError};
 pub(crate) use discovery::{
@@ -34,6 +32,7 @@ pub(crate) use discovery::{
     DiscoveredRunningEnvironment,
 };
 pub use discovery::{resolve_effigy_repo_root, working_dir_belongs_to_repo, MAX_REPO_ROOT_WALKUP};
+use effigy_containers::compose::runtime_invocation_plan;
 use report::{annotate_warning_lines, environment_status_entry, render_container_report};
 
 pub fn run_container_status(
@@ -68,17 +67,6 @@ pub fn run_container_status(
             ));
         }
     };
-    let _manager_report = lifecycle_operation_report(
-        repo_root,
-        &policy,
-        ContainerAction::Status,
-        if runtime_running {
-            ContainerRuntimeState::Running
-        } else {
-            ContainerRuntimeState::Stopped
-        },
-        None,
-    )?;
     let (mut services, stack_running) = if runtime_running {
         discover_running_services_for_policy(repo_root, &policy)?
     } else {
@@ -144,8 +132,13 @@ fn annotate_backend_source(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) {
-    let exact = effigy_containers::backend::exact_backend(repo_root, &policy.name, policy.driver);
-    let source = exact.source.label();
+    let exact = effigy_containers::environment::select_backend(repo_root, policy);
+    let source = match &exact.reason {
+        effigy_containers::environment::BackendReason::Recorded(source) => {
+            format!("recorded ({source})")
+        }
+        reason => reason.source_label(),
+    };
     if let Some(json) = report.json.as_object_mut() {
         json.insert("backend_source".to_owned(), source.clone().into());
         if let Some(reason) = &exact.unknown {
@@ -191,13 +184,6 @@ pub fn run_container_logs(
         )));
     }
     let service = service.unwrap_or(policy.primary_service.as_str());
-    let _manager_report = lifecycle_operation_report(
-        repo_root,
-        &policy,
-        ContainerAction::Logs,
-        ContainerRuntimeState::Running,
-        None,
-    )?;
 
     // Log discovery is label-based on the selected backend. It must not open
     // the prospective render, which may never have been published.
@@ -228,14 +214,7 @@ pub fn run_container_logs(
         .iter()
         .map(std::ffi::OsString::from)
         .collect::<Vec<_>>();
-    let plan = runtime_invocation_plan(
-        repo_root,
-        &policy,
-        "docker",
-        &args,
-        ContainerAction::Logs,
-        "container logs",
-    )?;
+    let plan = runtime_invocation_plan(repo_root, &policy, "docker", &args, "container logs");
     if follow {
         let (mut child, _terminal) = spawn_runtime_plan_inherit(&plan)?;
         let status = child
@@ -297,15 +276,6 @@ pub fn run_container_status_under_path(
 
 pub fn run_container_stats_all(output_json: bool) -> Result<String, EffigyRuntimeError> {
     let environments = discover_running_environments()?;
-    for environment in &environments {
-        let _manager_report = lifecycle_operation_report(
-            Path::new(&environment.repo_root),
-            &environment.policy,
-            ContainerAction::Stats,
-            ContainerRuntimeState::Running,
-            None,
-        )?;
-    }
     let mut stats_warning_lines = Vec::new();
     let mut stats_by_container = BTreeMap::new();
     let grouped_names = environments.iter().fold(

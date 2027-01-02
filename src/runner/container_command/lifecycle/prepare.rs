@@ -6,7 +6,7 @@ use crate::runner::container_command::secret_env::{
 use crate::runner::container_command::steps::{ProgressSource, TimedStep};
 use crate::runner::container_command::support::ensure_shared_services_observed;
 use crate::runner::container_command::{secret_env, steps, RunnerError};
-use effigy_containers::compose::{resolve_compose_backend_for_repo, ComposeBackend};
+use effigy_containers::environment::select_backend;
 use effigy_containers::exec::{
     colima_advice_mode, colima_profile_warnings, ensure_runtime_backend_running_for_bringup,
     inspect_colima_ssh_agent_socket, policy_mounts_host_ssh_agent, repair_colima_ssh_agent_symlink,
@@ -14,8 +14,8 @@ use effigy_containers::exec::{
 };
 use effigy_containers::{
     effective_attach_mode, load_container_policy_for_creation_observed,
-    validate_compose_backend_runtime, validate_container_policy, ContainerAction,
-    EffectiveContainerPolicy, WorkspaceExtraMountDecision,
+    validate_compose_backend_runtime, validate_container_policy, EffectiveContainerPolicy,
+    WorkspaceExtraMountDecision,
 };
 use effigy_runtime::signals::install_stop_requested_flag;
 use effigy_ui::steps::ProgressFrame;
@@ -174,13 +174,12 @@ fn prepare_container_up_with_loader(
             ensure_shared_services_observed(&policy, progress)
         })?;
     operation.preparation_step = Some("dispatch");
-    let up_plan = effigy_runtime::container_manager::compose_up_invocation_plan(
+    let up_plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         &policy,
-        ContainerAction::Activate,
+        effigy_containers::compose::compose_up_args(&policy),
         "docker compose up",
-    )
-    .map_err(RunnerError::from)?;
+    );
     Ok(ContainerUpPlan {
         stop_flag,
         policy,
@@ -225,7 +224,7 @@ fn emit_ssh_agent_socket_warning(
 ) -> Result<(), RunnerError> {
     // The probe and the repair run inside the VM via `colima ssh`; only
     // meaningful for the colima backend.
-    if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::ColimaNerdctl {
+    if !select_backend(repo_root, policy).is_colima() {
         return Ok(());
     }
     let outcome = ssh_agent_bring_up_decision(

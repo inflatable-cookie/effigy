@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use effigy_manifest::ManifestContainerDriver;
 
-use crate::compose;
 use crate::policy_support::validate_media_mounts;
 use crate::{driver_label, CONTAINERD_LABEL_MAX_BYTES, NERDCTL_MOUNTS_LABEL_BUDGET_BYTES};
 
@@ -99,9 +98,7 @@ fn validate_compose_backend_host_paths(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerPolicyError> {
-    if compose::resolve_compose_backend_for_repo(repo_root, policy)
-        != compose::ComposeBackend::ColimaNerdctl
-    {
+    if !crate::environment::select_backend(repo_root, policy).is_colima() {
         return Ok(());
     }
     // A fake runtime exercises the Compose grammar, never a VM's mounts, and
@@ -239,9 +236,7 @@ fn expand_colima_mount_location(location: &str, home: &Path) -> PathBuf {
 fn validate_compose_backend_mount_budget(
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerPolicyError> {
-    if compose::resolve_compose_backend_for_repo(Path::new("."), policy)
-        != compose::ComposeBackend::ColimaNerdctl
-    {
+    if !crate::environment::select_backend(Path::new("."), policy).is_colima() {
         return Ok(());
     }
     let Some(estimate) = estimate_primary_service_mount_label_size(policy)? else {
@@ -1028,7 +1023,7 @@ mod tests {
         std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_TEMP_ROOT_CHECK", "1");
         let policy = crate::policy::model::test_policy(repo_root);
         let result =
-            crate::with_test_compose_backend(crate::compose::ComposeBackend::ColimaNerdctl, || {
+            crate::with_test_compose_backend(crate::environment::BackendKind::Colima, || {
                 validate_compose_backend_host_paths(repo_root, &policy)
             });
         std::env::remove_var("EFFIGY_TEST_SKIP_COLIMA_TEMP_ROOT_CHECK");

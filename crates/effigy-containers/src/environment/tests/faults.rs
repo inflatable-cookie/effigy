@@ -119,8 +119,8 @@ fn operate(scenario: Scenario, home: &Path) -> Result<(), EnvError> {
             &[],
         )
         .map(|_| ()),
-        Scenario::Down => take_down(&ctx, &stack, Operation::Down, &fake, None),
-        Scenario::Reset => reset(&ctx, &stack, &selection(), PROJECT, |_| fake.stop()),
+        Scenario::Down => take_down(&ctx, &stack, StopMode::Down { settling: None }, &fake),
+        Scenario::Reset => take_down(&ctx, &stack, StopMode::Reset, &fake),
     }
 }
 

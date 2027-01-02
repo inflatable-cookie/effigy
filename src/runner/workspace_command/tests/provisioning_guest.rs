@@ -243,6 +243,7 @@ fn guest_identity_exec_uses_the_selected_backend_and_full_id() {
         engine: effigy_containers::BackendId::docker_compose(),
         context: "pinned-context".into(),
         reason: effigy_containers::environment::BackendReason::EnvironmentVariable("docker".into()),
+        unknown: None,
     };
     let identity = crate::runner::workspace_command::guest_io::observed_identity_on_backend(
         &root,
@@ -1226,6 +1227,7 @@ fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments(
             engine: effigy_containers::BackendId::docker_compose(),
             context: "fixture".into(),
             reason: BackendReason::ManifestDriver("docker".into()),
+            unknown: None,
         };
         let up = || Up {
             render: policy.render.as_ref().map(|render| &render.closure),
@@ -1500,6 +1502,7 @@ exit 0
         engine: effigy_containers::BackendId::docker_compose(),
         context: "fixture".into(),
         reason: BackendReason::ManifestDriver("docker".into()),
+        unknown: None,
     };
     let up = || Up {
         render: policy.render.as_ref().map(|render| &render.closure),

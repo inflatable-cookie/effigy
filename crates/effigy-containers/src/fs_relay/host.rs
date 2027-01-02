@@ -12,13 +12,13 @@ use super::{
 };
 use crate::record_file;
 use crate::{
-    compose::{resolve_compose_backend_for_repo, ComposeBackend},
+    environment::select_backend,
     exec::{
         inspect_containers_for_policy, list_running_compose_containers_for_policy,
         run_runtime_command_capture_for_policy_with_timeout,
         verify_owned_running_compose_identities,
     },
-    BackendId, ContainerBackendDetection, ContainerManager, EffectiveContainerPolicy,
+    EffectiveContainerPolicy,
 };
 use nix::fcntl::{Flock, FlockArg};
 use std::{
@@ -122,8 +122,7 @@ pub fn start_fs_relay(
     };
     if !targets.is_empty() {
         session.handle = Some(FsEventRelayHandle::start(
-            &ContainerManager::defaults(),
-            &runtime_detection(repo_root, policy),
+            &select_backend(repo_root, policy).engine,
             &policy.profile,
             "docker",
             targets,
@@ -133,21 +132,6 @@ pub fn start_fs_relay(
     }
     write_record(repo_root, &record)?;
     Ok(FsRelayStart::Started(session))
-}
-
-fn runtime_detection(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> ContainerBackendDetection {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    if detection.backend_override.is_none() {
-        detection.backend_override =
-            Some(match resolve_compose_backend_for_repo(repo_root, policy) {
-                ComposeBackend::Docker => BackendId::docker_compose(),
-                ComposeBackend::ColimaNerdctl => BackendId::colima_nerdctl(),
-            });
-    }
-    detection
 }
 
 /// The bind mounts of this checkout's running service containers, as the
@@ -242,7 +226,7 @@ fn workspace_destination(
 /// Observe whether this environment's containers already receive host file
 /// events. Only a Docker endpoint can; Colima's containerd never does.
 pub fn observe_fs_relay_backend(repo_root: &Path, policy: &EffectiveContainerPolicy) -> Backend {
-    if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::Docker {
+    if select_backend(repo_root, policy).is_colima() {
         return Backend::Other;
     }
     let read = |args: &[&str]| {

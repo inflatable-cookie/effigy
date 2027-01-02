@@ -12,10 +12,8 @@ use effigy_containers::{
     load_container_policy, reset_report, validate_compose_backend_runtime,
     validate_container_policy, EffectiveComposeSource, EffectiveContainerPolicy,
 };
-use effigy_containers::{ContainerAction, ContainerCleanupResult, ContainerRuntimeState};
 use effigy_ui::steps::{ContainerPhase, ProgressFrame, ProgressSource};
 
-use crate::container_manager::lifecycle_operation_report;
 use crate::read::{discover_running_environments, filter_running_environments_for_scope};
 use crate::EffigyRuntimeError;
 pub use planning::select_generated_service_image_refs;
@@ -164,21 +162,6 @@ where
         Ok(())
     })?;
     let inventory = inventory.into_inner();
-    let _manager_report = lifecycle_operation_report(
-        repo_root,
-        &policy,
-        ContainerAction::Shutdown,
-        if runtime_running {
-            ContainerRuntimeState::Stopped
-        } else {
-            ContainerRuntimeState::Unknown
-        },
-        Some(if runtime_running {
-            ContainerCleanupResult::Completed
-        } else {
-            ContainerCleanupResult::NotRequested
-        }),
-    )?;
     let mut report = down_report(&policy, runtime_running);
     report.json["backend_stop"] = serde_json::json!(if prepared {
         match &inventory {
@@ -290,21 +273,6 @@ where
             gateway.set(deregister_gateway_routes(&policy).map(Into::into));
             Ok(())
         })?;
-        let _manager_report = lifecycle_operation_report(
-            repo_root,
-            &policy,
-            ContainerAction::Shutdown,
-            if runtime_running {
-                ContainerRuntimeState::Stopped
-            } else {
-                ContainerRuntimeState::Unknown
-            },
-            Some(if runtime_running {
-                ContainerCleanupResult::Completed
-            } else {
-                ContainerCleanupResult::NotRequested
-            }),
-        )?;
         stopped.push(StoppedContainerEnvironment {
             repo_root: environment.repo_root,
             container: policy.name.clone(),

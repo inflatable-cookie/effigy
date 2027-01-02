@@ -654,14 +654,12 @@ pub(in crate::runner) fn render_container_suite_command(
         &target.service,
         None,
     )?;
-    let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         &target.root,
         &policy,
-        exec_args,
-        effigy_containers::ContainerAction::Exec,
+        &exec_args,
         "container suite exec",
-    )
-    .map_err(RunnerError::from)?;
+    );
     let (program, compose_args) =
         transport::verified_native_exec_invocation(&policy, &plan, &binding, false, None)?;
     let mut rendered = format!("cd {}", shell_quote(&target.root.display().to_string()));

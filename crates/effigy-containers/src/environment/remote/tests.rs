@@ -77,10 +77,11 @@ fn operation(budget: Duration) -> OperationContext {
 
 fn selection() -> BackendSelection {
     BackendSelection {
-        kind: super::super::backend::docker_kind(),
+        kind: BackendKind::docker(),
         engine: BackendId::docker_compose(),
         context: "ctx".into(),
         reason: super::super::BackendReason::UserPreference,
+        unknown: None,
     }
 }
 
@@ -90,6 +91,7 @@ fn colima() -> BackendSelection {
         engine: BackendId::colima_nerdctl(),
         context: "effigy".into(),
         reason: super::super::BackendReason::UserPreference,
+        unknown: None,
     }
 }
 

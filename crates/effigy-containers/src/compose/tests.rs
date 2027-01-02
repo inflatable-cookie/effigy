@@ -5,14 +5,14 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 thread_local! {
-    static TEST_COMPOSE_BACKEND_OVERRIDE: Cell<Option<ComposeBackend>> = const { Cell::new(None) };
+    static TEST_COMPOSE_BACKEND_OVERRIDE: Cell<Option<BackendKind>> = const { Cell::new(None) };
 }
 
-pub(super) fn test_compose_backend_override() -> Option<ComposeBackend> {
+pub(super) fn test_compose_backend_override() -> Option<BackendKind> {
     TEST_COMPOSE_BACKEND_OVERRIDE.with(Cell::get)
 }
 
-pub(super) fn with_test_compose_backend<T>(backend: ComposeBackend, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_test_compose_backend<T>(backend: BackendKind, run: impl FnOnce() -> T) -> T {
     TEST_COMPOSE_BACKEND_OVERRIDE.with(|slot| {
         let previous = slot.replace(Some(backend));
         let result = run();
@@ -40,36 +40,36 @@ fn compose_backend_resolution_cases() {
     std::fs::create_dir_all(&repo).expect("mkdir checkout");
     let policy = test_policy(EffectiveComposeSource::Direct);
 
-    let cases: [(&str, Option<&str>, Option<&str>, ComposeBackend); 5] = [
+    let cases: [(&str, Option<&str>, Option<&str>, BackendKind); 5] = [
         (
             "EFFIGY_COMPOSE_BACKEND=containerd",
             Some("containerd"),
             None,
-            ComposeBackend::ColimaNerdctl,
+            BackendKind::Colima,
         ),
         (
             "EFFIGY_COMPOSE_BACKEND=docker",
             Some("docker"),
             None,
-            ComposeBackend::Docker,
+            BackendKind::docker(),
         ),
         (
             "the policy declares the Colima driver",
             None,
             None,
-            ComposeBackend::ColimaNerdctl,
+            BackendKind::Colima,
         ),
         (
             "the user config prefers containerd",
             None,
             Some("[containers]\nbackend = \"containerd\"\n"),
-            ComposeBackend::ColimaNerdctl,
+            BackendKind::Colima,
         ),
         (
             "the user config prefers docker over the Colima driver",
             None,
             Some("[containers]\nbackend = \"docker\"\n"),
-            ComposeBackend::Docker,
+            BackendKind::docker(),
         ),
     ];
     for (label, backend_env, user_config, expected) in cases {
@@ -89,8 +89,7 @@ fn compose_backend_resolution_cases() {
                 None => std::env::remove_var("EFFIGY_COMPOSE_BACKEND"),
             }
         }
-        let backend =
-            with_test_user_config_home(&home, || resolve_compose_backend_for_repo(&repo, &policy));
+        let backend = with_test_user_config_home(&home, || select_backend(&repo, &policy).kind);
         unsafe {
             match previous_path {
                 Some(value) => std::env::set_var("PATH", value),
@@ -200,7 +199,7 @@ fn compose_for_repo_selects_barge_target_and_keeps_exec_env_out_of_argv() {
     std::fs::create_dir_all(&colima_home).expect("mkdir colima_home");
     let policy = test_policy(EffectiveComposeSource::Direct);
 
-    with_test_compose_backend(ComposeBackend::Docker, || {
+    with_test_compose_backend(BackendKind::docker(), || {
         effigy_manifest::with_test_user_config_home(&home, || {
             crate::with_test_effigy_home(&home, || {
                 let _env = effigy_test_support::env::ScopedEnv::set_many(&[(

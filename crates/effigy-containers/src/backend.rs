@@ -5,136 +5,29 @@
 //! preference, then the driver default. An unreadable record is `Unknown`:
 //! ordinary activation may fall through, but volume and data actions refuse
 //! until the backend is named.
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
-use effigy_kernel::observe::Observed;
 use effigy_kernel::store::BackendMetadata;
-use effigy_manifest::ManifestContainerDriver;
 
 pub use barge_containers::backend::{
     BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind,
 };
 pub use barge_containers::{Docker, Nerdctl};
 
+use crate::environment::{select_backend, BackendReason};
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 /// The runtime endpoint volume commands use for the Docker engine. Every
 /// other endpoint names a Colima profile.
 pub const DOCKER_RUNTIME_ENDPOINT: &str = "docker";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendSource {
-    /// `EFFIGY_COMPOSE_BACKEND` for this invocation.
-    Environment,
-    /// The environment's `resources` row, with the source that chose it.
-    Recorded(String),
-    UserPreference,
-    DriverDefault,
-}
-
-impl BackendSource {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Environment => "environment".into(),
-            Self::Recorded(source) => format!("recorded ({source})"),
-            Self::UserPreference => "user-preference".into(),
-            Self::DriverDefault => "driver-default".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExactBackend {
-    pub id: BackendId,
-    pub source: BackendSource,
-    /// Why a recorded backend could not be read. Grants nothing (R3).
-    pub unknown: Option<String>,
-}
-
-impl ExactBackend {
-    /// The backend a volume or data action may target.
-    pub fn require(&self, environment: &str) -> Result<&BackendId, ContainerPolicyError> {
-        match &self.unknown {
-            None => Ok(&self.id),
-            Some(reason) => Err(ContainerPolicyError::TaskInvocation(format!(
-                "container `{environment}` has an unknown recorded backend ({reason}); volume and data actions refuse until it is named, for example `EFFIGY_COMPOSE_BACKEND=docker` or `EFFIGY_COMPOSE_BACKEND=colima`"
-            ))),
-        }
-    }
-}
-
-fn from_engine(engine: &str) -> Result<BackendId, String> {
-    let id = BackendId::new(engine);
-    if id == BackendId::docker_compose() || id == BackendId::colima_nerdctl() {
-        Ok(id)
-    } else {
-        Err(format!("recorded backend `{engine}` is not a known engine"))
-    }
-}
-
-/// Resolve the exact backend. Observe-safe: reads the store, writes nothing.
-pub fn exact_backend(
-    repo_root: &Path,
-    name: &str,
-    driver: ManifestContainerDriver,
-) -> ExactBackend {
-    let mut unknown = None;
-    let mut chosen =
-        crate::compose::environment_backend_override().map(|id| (id, BackendSource::Environment));
-    if chosen.is_none() {
-        match crate::policy::render::recorded_backend(repo_root, name) {
-            Observed::Verified(Some(record), _) => match from_engine(&record.engine) {
-                Ok(id) => chosen = Some((id, BackendSource::Recorded(record.source))),
-                Err(reason) => unknown = Some(reason),
-            },
-            Observed::Verified(None, _) | Observed::Absent(_) => {}
-            Observed::Unknown(reason) => unknown = Some(format!("{reason}")),
-        }
-    }
-    let (id, source) = chosen
-        .or_else(|| {
-            crate::user_global_backend_preference().map(|id| (id, BackendSource::UserPreference))
-        })
-        .unwrap_or_else(|| {
-            let id = match driver {
-                ManifestContainerDriver::Colima => BackendId::colima_nerdctl(),
-            };
-            (id, BackendSource::DriverDefault)
-        });
-    ExactBackend {
-        id,
-        source,
-        unknown,
-    }
-}
-
-/// Apply invocation override and user preference before ambient detection.
-pub(crate) fn ambient_detection(
-    mut detection: crate::ContainerBackendDetection,
-) -> crate::ContainerBackendDetection {
-    if detection.backend_override.is_none() {
-        detection.backend_override = crate::user_global_backend_preference();
-    }
-    detection
-}
-
-/// Select the ambient engine without changing an explicitly named ID.
-pub(crate) fn detected_backend(detection: &crate::ContainerBackendDetection) -> BackendId {
-    detection.backend_override.clone().unwrap_or_else(|| {
-        if detection.docker_cli_available {
-            BackendId::docker_compose()
-        } else {
-            BackendId::colima_nerdctl()
-        }
-    })
-}
-
 /// The runtime endpoint for this environment's volume and data actions.
 pub fn runtime_endpoint(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<String, ContainerPolicyError> {
-    let exact = exact_backend(repo_root, &policy.name, policy.driver);
+    let exact = select_backend(repo_root, policy);
     Ok(
         if *exact.require(&policy.name)? == BackendId::docker_compose() {
             DOCKER_RUNTIME_ENDPOINT.to_owned()
@@ -171,19 +64,65 @@ pub fn endpoint_backend(endpoint: &str) -> BackendId {
 /// The metadata Prepare records, or `None` when the record already holds it
 /// or the backend is unknown (nothing is recorded from a guess).
 pub(crate) fn metadata_to_record(policy: &EffectiveContainerPolicy) -> Option<BackendMetadata> {
-    let exact = exact_backend(&policy.repo_root, &policy.name, policy.driver);
-    if exact.unknown.is_some() || matches!(exact.source, BackendSource::Recorded(_)) {
+    let selected = select_backend(&policy.repo_root, policy);
+    if selected.unknown.is_some()
+        || matches!(selected.reason, BackendReason::Recorded(_))
+        || selected.context.trim().is_empty()
+    {
         return None;
     }
-    let selected = crate::environment::select_backend(&policy.repo_root, policy);
-    if selected.engine != exact.id || selected.context.trim().is_empty() {
-        return None;
+    Some(selected.metadata())
+}
+
+pub fn backend_override_from_env_value(value: &str) -> Option<BackendId> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => None,
+        "docker" | "docker-compose" => Some(BackendId::docker_compose()),
+        "colima" | "colima-nerdctl" | "nerdctl" | "containerd" => Some(BackendId::colima_nerdctl()),
+        _ => None,
     }
-    Some(BackendMetadata {
-        engine: exact.id.as_str().to_owned(),
-        context: selected.context,
-        source: exact.source.label(),
-    })
+}
+
+pub fn resolve_host_cli_program(program: &str) -> OsString {
+    resolve_host_cli_program_path(program)
+        .map(|path| path.into_os_string())
+        .unwrap_or_else(|| OsString::from(program))
+}
+
+pub(crate) fn backend_override_from_env() -> Option<BackendId> {
+    std::env::var("EFFIGY_COMPOSE_BACKEND")
+        .ok()
+        .and_then(|value| backend_override_from_env_value(&value))
+}
+
+pub(crate) fn command_exists(program: &str) -> bool {
+    resolve_host_cli_program_path(program).is_some()
+}
+
+fn resolve_host_cli_program_path(program: &str) -> Option<PathBuf> {
+    if program.contains(std::path::MAIN_SEPARATOR) {
+        let path = PathBuf::from(program);
+        return path.is_file().then_some(path);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/Applications/Docker.app/Contents/Resources/bin"),
+            PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/bin"),
+        ]);
+    }
+
+    candidates
+        .into_iter()
+        .map(|entry| entry.join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]

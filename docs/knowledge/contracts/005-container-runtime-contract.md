@@ -2307,7 +2307,7 @@ is required for existing consumers.
 
 ## Container manager contract
 
-Runner-facing container operations must route through `ContainerManager`.
+Runner-facing container operations use the container adapters and their shared `BackendSelection`.
 
 This covers:
 
@@ -2742,7 +2742,7 @@ The minimum proof set should cover:
   guarantees
 - runtime prep repairing backend-sensitive gaps before the user command runs
 - compatibility behavior on the supported Colima + `nerdctl compose` path
-- runner container commands routing through `ContainerManager`
+- runner container commands routing through the container adapters
 - container-targeted execution plans consuming captured runtime context instead
   of caller-local cwd/env probes
 - runtime activation plans preserving repo root, repo override, policy name,

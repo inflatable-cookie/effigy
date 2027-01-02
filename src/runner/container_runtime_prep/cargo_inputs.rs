@@ -20,14 +20,7 @@ pub(super) fn run_verified_prep_capture(
     tail: &[OsString],
     label: &str,
 ) -> Result<std::process::Output, RunnerError> {
-    let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
-        repo_root,
-        policy,
-        tail.to_vec(),
-        effigy_containers::ContainerAction::Exec,
-        label,
-    )
-    .map_err(RunnerError::from)?;
+    let plan = effigy_containers::compose::compose_invocation_plan(repo_root, policy, tail, label);
     crate::runner::exec_command::run_verified_compose_exec_plan(
         policy, &plan, binding, true, None, None,
     )
@@ -258,14 +251,12 @@ mod tests {
             std::path::Path::new("/workspace"),
             &[PathBuf::from("lib.rs")],
         );
-        let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
+        let plan = effigy_containers::compose::compose_invocation_plan(
             &root,
             &policy,
-            tail,
-            effigy_containers::ContainerAction::Exec,
+            &tail,
             "refresh changed Cargo inputs",
-        )
-        .expect("preparation plan");
+        );
 
         // The plan is what the executor is handed: it must carry the Compose
         // prefix once, never twice.

@@ -233,13 +233,14 @@ fn guest_publication_serializes_two_prepares_with_down_and_replacement() {
         ["prepare-1", "receipt-1", "prepare-2"]
     );
     let ctx = EnvContext::new(&root, CancelToken::default()).unwrap();
-    down(
+    stop(
         &ctx,
         &stack,
-        Operation::Down,
-        &selection(),
-        PROJECT,
-        None,
+        StopOptions {
+            mode: StopMode::Down { settling: None },
+            backend: &selection(),
+            project: PROJECT,
+        },
         |_| {
             events.lock().unwrap().push("down");
             Ok(())

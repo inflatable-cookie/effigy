@@ -244,7 +244,7 @@ through the host `docker` CLI (Docker Desktop on macOS, Docker Engine on
 Linux). Process-level CLI fixtures exercise targeting for both engines (§10).
 The native Apple Containers backend remains deferred (Q-022).
 
-`effigy_containers::backend::exact_backend` resolves the engine (effigy#230).
+`BackendSelection` resolves the engine (effigy#230).
 Highest first:
 
 1. `EFFIGY_COMPOSE_BACKEND` for this invocation

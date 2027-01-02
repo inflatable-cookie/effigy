@@ -28,7 +28,7 @@ use effigy_containers::exec::{
     verify_compose_volume_reuse_with_policy, UpVolumeDisposition, VolumeReusePolicy,
 };
 use effigy_containers::{
-    load_container_policy, plan_volume_data_handover, ContainerAction, EffectiveContainerPolicy,
+    load_container_policy, plan_volume_data_handover, EffectiveContainerPolicy,
 };
 
 use super::gateway_registration::{
@@ -36,7 +36,6 @@ use super::gateway_registration::{
 };
 use crate::runner::environment;
 use crate::runner::error::RunnerError;
-use effigy_containers::environment::Operation;
 
 const ENVIRONMENT_INSPECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -381,22 +380,23 @@ pub(super) fn stop_peer_data_services(
         let services = active.into_iter().collect::<Vec<_>>();
         let mut tail = vec![std::ffi::OsString::from("stop")];
         tail.extend(services.iter().map(std::ffi::OsString::from));
-        let stop_plan = effigy_runtime::container_manager::compose_invocation_plan_for_project(
+        let args =
+            effigy_containers::compose::compose_project_args(policy, &handover.project_name, tail);
+        let stop_plan = effigy_containers::compose::compose_invocation_plan(
             repo_root,
             policy,
-            &handover.project_name,
-            tail,
-            ContainerAction::Shutdown,
+            args,
             "docker compose stop",
-        )
-        .map_err(RunnerError::from)?;
+        );
         // The narrow stop is still the peer's transition: it refuses while
         // any run holds the peer (R4).
-        environment::stop_peer(
+        environment::stop(
             repo_root,
             policy,
-            &handover.environment,
-            &handover.project_name,
+            environment::Stop::Peer {
+                name: &handover.environment,
+                project: &handover.project_name,
+            },
             |_| {
                 effigy_runtime::signals::run_compose_plan_capture(&stop_plan)
                     .map(|_| ())
@@ -497,7 +497,7 @@ where
             false,
             false,
             deregister_gateway_routes,
-            environment::down_hook(Operation::Handover, None),
+            environment::shutdown_hook(environment::Stop::Handover, false),
         )
         .map(|_| ())
     };

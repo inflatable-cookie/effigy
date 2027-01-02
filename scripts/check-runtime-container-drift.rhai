@@ -79,9 +79,9 @@ failure_count += check_no_unlisted_matches(
 failure_count += check_no_unlisted_matches(
     "runner compose backend branching",
     ["src/runner", "crates/effigy-runtime/src"],
-    `resolve_compose_backend|ComposeBackend`,
+    `select_backend\(|resolve_compose_backend|ComposeBackend`,
     #{ glob: "*.rs" },
-    `^(src/runner/doctor_ports\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`,
+    `^(crates/effigy-runtime/src/read\.rs|src/runner/doctor_ports\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`,
 );
 
 failure_count += check_no_unlisted_matches(
@@ -93,11 +93,11 @@ failure_count += check_no_unlisted_matches(
 );
 
 failure_count += check_no_unlisted_matches(
-    "compose_args callers outside manager adapters",
+    "Compose argv builders outside container adapters and fixtures",
     ["src/runner", "crates/effigy-runtime/src"],
-    `compose_args\(`,
+    `compose_(project_)?args\(`,
     #{ glob: "*.rs" },
-    `^(crates/effigy-runtime/src/container_manager\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`,
+    `^(src/runner/container_command/(handover|lifecycle/barge_tests)\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`,
 );
 
 failure_count += check_no_unlisted_matches(
@@ -126,7 +126,7 @@ failure_count += check_no_unlisted_matches(
 
 if failure_count > 0 {
     throw "Runtime/container drift guard failed.\n"
-        + "Either route the call through the current request/plan/manager surface, or add\n"
+        + "Either route the call through the current container adapter surface, or add\n"
         + "a deliberate temporary path-scoped allowance in scripts/check-runtime-container-drift.rhai\n"
         + "and document the boundary in docs/knowledge/architecture/010-package-map.md\n"
         + "plus contracts 011, 012, 013, 015, and 052-runtime-kernel-contract.md.\n"

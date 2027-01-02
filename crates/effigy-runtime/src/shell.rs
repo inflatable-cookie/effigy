@@ -6,12 +6,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use effigy_containers::ContainerInvocation;
 use effigy_containers::{
     exec::{runtime_backend_is_running, selected_backend_label},
     load_container_exec_working_dir, load_container_policy, validate_container_policy,
     EffectiveContainerPolicy,
 };
-use effigy_containers::{ContainerAction, ContainerComposeInvocationPlan};
 use effigy_core::shell::shell_quote;
 use effigy_ui::theme::{resolve_color_enabled, Theme};
 use effigy_ui::{style_text, OutputMode};
@@ -53,7 +53,7 @@ where
     FProbeShell: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<String, EffigyRuntimeError>,
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -69,13 +69,12 @@ where
         &shell,
         workspace_identity.as_ref(),
     );
-    let plan = crate::container_manager::compose_invocation_plan_from_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         &policy,
-        args,
-        ContainerAction::Shell,
+        &args,
         "docker compose exec",
-    )?;
+    );
     let status = run_exec(&policy, &plan, false)?.status;
     if should_fail_container_shell_exit(initial_command.is_some(), status.success()) {
         return Err(EffigyRuntimeError::task_invocation(format!(
@@ -99,7 +98,7 @@ where
     FProbeShell: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<String, EffigyRuntimeError>,
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -129,7 +128,7 @@ where
     FProbeShell: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<String, EffigyRuntimeError>,
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -167,7 +166,7 @@ where
     FProbeShell: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<String, EffigyRuntimeError>,
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -182,13 +181,12 @@ where
                 "/bin/sh",
                 identity.as_ref(),
             );
-            let plan = crate::container_manager::compose_invocation_plan_from_args(
+            let plan = effigy_containers::compose::compose_invocation_plan(
                 repo_root,
                 policy,
-                args,
-                ContainerAction::Shell,
+                &args,
                 "docker compose exec",
-            )?;
+            );
             let output = run_exec(policy, &plan, false)?;
             if !output.status.success() {
                 return Err(EffigyRuntimeError::task_invocation(format!(
@@ -224,13 +222,12 @@ where
         &shell,
         workspace_identity.as_ref(),
     );
-    let plan = crate::container_manager::compose_invocation_plan_from_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
-        args,
-        ContainerAction::Shell,
+        &args,
         "docker compose exec",
-    )?;
+    );
     run_exec(policy, &plan, false)?;
     Ok(container_shell_completion(&policy.name, service))
 }
@@ -287,7 +284,7 @@ fn run_command_mode_container_shell<FRunExec>(
 where
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -360,7 +357,7 @@ fn execute_command_mode_shell<FRunExec>(
 where
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -378,13 +375,12 @@ where
         shell,
         workspace_identity,
     );
-    let plan = crate::container_manager::compose_invocation_plan_from_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
-        args,
-        ContainerAction::Shell,
+        &args,
         "docker compose exec",
-    )?;
+    );
     run_exec(policy, &plan, true)
 }
 
@@ -413,7 +409,7 @@ fn resolve_workspace_exec_identity<FRunExec>(
 where
     FRunExec: Fn(
         &EffectiveContainerPolicy,
-        &ContainerComposeInvocationPlan,
+        &ContainerInvocation,
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
@@ -432,13 +428,12 @@ where
         "id -u {} >/dev/null 2>&1",
         shell_quote(user)
     )));
-    let plan = crate::container_manager::compose_invocation_plan_from_args(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
-        args,
-        ContainerAction::Exec,
+        &args,
         "docker compose exec user probe",
-    )?;
+    );
     let output = run_exec(policy, &plan, true)?;
     if output.status.success() {
         return Ok(Some(ResolvedWorkspaceExecIdentity {

@@ -1,5 +1,9 @@
 use super::*;
-use crate::compose::{with_test_compose_backend, ComposeBackend};
+use crate::compose::with_test_compose_backend;
+use crate::environment::BackendKind;
+use crate::environment::BackendSelection;
+use effigy_kernel::observe::Observed;
+use effigy_manifest::ManifestContainerDriver;
 
 struct Fixture {
     _fixture: effigy_test_support::Fixture,
@@ -32,9 +36,14 @@ fn isolated<T>(fixture: &Fixture, run: impl FnOnce() -> T) -> T {
     })
 }
 
-fn exact(fixture: &Fixture) -> ExactBackend {
+fn exact(fixture: &Fixture) -> BackendSelection {
     isolated(fixture, || {
-        exact_backend(&fixture.checkout, "web", ManifestContainerDriver::Colima)
+        BackendSelection::resolve(
+            &fixture.checkout,
+            "web",
+            ManifestContainerDriver::Colima,
+            "effigy",
+        )
     })
 }
 
@@ -93,17 +102,17 @@ fn an_unreadable_backend_record_refuses_in_words() {
 fn an_explicit_backend_wins_and_is_recorded_by_prepare() {
     let _lock = crate::test_env_lock();
     let fixture = fixture();
-    assert_eq!(exact(&fixture).source, BackendSource::DriverDefault);
-    with_test_compose_backend(ComposeBackend::Docker, || {
+    assert_eq!(exact(&fixture).reason.source_label(), "driver-default");
+    with_test_compose_backend(BackendKind::docker(), || {
         isolated(&fixture, || {
             crate::prepare_container_policy(&fixture.checkout, None).unwrap();
         });
     });
     let recorded = exact(&fixture);
-    assert_eq!(recorded.id, BackendId::docker_compose());
+    assert_eq!(recorded.engine, BackendId::docker_compose());
     assert_eq!(
-        recorded.source,
-        BackendSource::Recorded("environment".into())
+        recorded.reason,
+        BackendReason::Recorded("environment".into())
     );
     assert_eq!(
         endpoint_backend(DOCKER_RUNTIME_ENDPOINT),
@@ -141,8 +150,14 @@ fn first_prepare_records_the_frozen_docker_endpoint_or_configured_context() {
         ]);
         isolated(&fixture, || {
             assert_eq!(
-                exact_backend(&fixture.checkout, "web", ManifestContainerDriver::Colima).source,
-                BackendSource::UserPreference
+                BackendSelection::resolve(
+                    &fixture.checkout,
+                    "web",
+                    ManifestContainerDriver::Colima,
+                    "effigy"
+                )
+                .reason,
+                BackendReason::UserPreference
             );
             let policy = crate::prepare_container_policy(&fixture.checkout, None).unwrap();
             let frozen: serde_json::Value = serde_json::from_slice(

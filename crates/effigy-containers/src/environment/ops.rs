@@ -184,63 +184,48 @@ fn live_holders(holders: Observed<Vec<Holder>>) -> Vec<RunId> {
     }
 }
 
-/// One stop. `exempt` is the holder whose own stop this is: it must already
-/// be settling. `stop` performs the backend effect and the caller's
-/// teardown of routes and host processes, reporting the runtime's own lines
-/// into the transition's progress so the stop is one line (effigy#974).
-pub fn down(
-    ctx: &EnvContext<'_>,
-    env: &EnvRef,
-    op: Operation,
-    backend: &BackendSelection,
-    project: &str,
-    exempt: Option<RunId>,
-    stop: impl FnOnce(&ProgressSource) -> Result<(), BackendError>,
-) -> Result<(), EnvError> {
-    // A handover runs before the incoming environment's own runs begin, so
-    // no environment gate is held while it waits (I-G3).
-    let mut run = EnvRun::begin(ctx, env, op, Wait::Until(Instant::now() + GATE_WAIT))?;
-    let result = (|| {
-        run.stop_with(backend, project, exempt, stop)?;
-        // Every stop ends persistent ownership; a later task-started stack is
-        // held and idle-stops again.
-        if let Some(mut record) = run.engine_record().cloned() {
-            record.retention = Retention::Held;
-            run.write_record(&record)?;
-        }
-        Ok(())
-    })();
-    let ok = result.is_ok();
-    run.finish(ok)?;
-    result
+/// Only a caller's settling run can ask to exempt its own hold. Reset and
+/// handover always require an environment with no live or unproven holders.
+#[derive(Clone, Copy)]
+pub enum StopMode {
+    Down { settling: Option<RunId> },
+    Handover,
+    Reset,
 }
 
-/// Per-environment reset: stops the environment, then drops only its own
-/// render references. Sibling environments' renders are untouched.
-pub fn reset(
+pub struct StopOptions<'a> {
+    pub mode: StopMode,
+    pub backend: &'a BackendSelection,
+    pub project: &'a str,
+}
+
+/// Journal one stop and end persistent ownership. Reset also discards this
+/// environment's render references while the gate is still held.
+pub fn stop(
     ctx: &EnvContext<'_>,
     env: &EnvRef,
-    backend: &BackendSelection,
-    project: &str,
-    stop: impl FnOnce(&ProgressSource) -> Result<(), BackendError>,
+    options: StopOptions<'_>,
+    effect: impl FnOnce(&ProgressSource) -> Result<(), BackendError>,
 ) -> Result<(), EnvError> {
-    let mut run = EnvRun::begin(
-        ctx,
-        env,
-        Operation::Reset,
-        Wait::Until(Instant::now() + GATE_WAIT),
-    )?;
+    let (op, exempt) = match options.mode {
+        StopMode::Down { settling } => (Operation::Down, settling),
+        StopMode::Handover => (Operation::Handover, None),
+        StopMode::Reset => (Operation::Reset, None),
+    };
+    // A handover waits before the incoming environment's own runs begin (I-G3).
+    let mut run = EnvRun::begin(ctx, env, op, Wait::Until(Instant::now() + GATE_WAIT))?;
     let result = (|| {
-        run.stop_with(backend, project, None, stop)?;
-        run.reset_objects()?;
+        run.stop_with(options.backend, options.project, exempt, effect)?;
+        if matches!(options.mode, StopMode::Reset) {
+            run.reset_objects()?;
+        }
         if let Some(mut record) = run.engine_record().cloned() {
             record.retention = Retention::Held;
             run.write_record(&record)?;
         }
         Ok(())
     })();
-    let ok = result.is_ok();
-    run.finish(ok)?;
+    run.finish(result.is_ok())?;
     result
 }
 

@@ -146,6 +146,31 @@ impl LeaseFixture {
         Self::new(r#"{"profiles":[{"name":"effigy","max":1}]}"#, lifecycle)
     }
 
+    fn enable_colima(&self) -> EnvGuard {
+        write_executable(
+            &self.bin.join("colima"),
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{state}/colima.log'
+case "$1" in
+ list) printf '%s\n' '{{"name":"effigy","status":"Running","runtime":"containerd"}}' ;;
+ status) printf '%s\n' 'colima is running (fake)' ;;
+ nerdctl) exec '{bin}/docker' "$@" ;;
+esac
+"#,
+                state = self.state.display(),
+                bin = self.bin.display(),
+            ),
+        );
+        EnvGuard::set_many(&[
+            ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
+            (
+                "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
+                Some("1".to_owned()),
+            ),
+        ])
+    }
+
     fn policy(&self) -> EffectiveContainerPolicy {
         effigy_containers::load_container_policy(&self.repo, None).expect("fixture policy")
     }
@@ -289,6 +314,158 @@ fn detached_up_takes_an_unheld_worker_lease_labels_it_and_down_returns_it() {
 
     fixture.down();
     assert_eq!(fixture.leases(), Vec::new());
+}
+
+/// The real down and reset callers and the narrow peer transition, with an
+/// owned runtime double and a temporary Barge account for each cell.
+#[test]
+fn container_stop_matrix_preserves_runtime_and_holder_authority() {
+    use crate::runner::environment::{self, Held, Stop};
+    use effigy_containers::environment::EnvState;
+
+    for backend in ["docker", "colima"] {
+        for action in ["down", "reset", "peer"] {
+            let fixture = LeaseFixture::managed("");
+            let _colima = (backend == "colima").then(|| fixture.enable_colima());
+            fixture.up(false, Retention::Persistent).expect("up");
+            let policy = fixture.policy();
+            let mut incoming = policy.clone();
+            incoming.name = "fixture-incoming".into();
+            incoming.project_name = incoming.name.clone();
+            let lease = fixture.only_lease();
+            let args_log = fixture.state.join(if backend == "colima" {
+                "colima.log"
+            } else {
+                "args.log"
+            });
+            let stop_calls = || {
+                fs::read_to_string(&args_log)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| {
+                        line.split_whitespace()
+                            .any(|arg| matches!(arg, "down" | "stop"))
+                    })
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let secret = fixture
+                .repo
+                .join(".effigy/runtime/secrets")
+                .join(if action == "peer" {
+                    &incoming.name
+                } else {
+                    &policy.name
+                });
+            effigy_test_support::write_private_fixture(&secret.join("runtime.env"), b"fixture")
+                .expect("private runtime secret");
+
+            let run_stop = || match action {
+                "down" => fixture.cli(&[
+                    "container",
+                    "dev",
+                    "down",
+                    "--expect-lease-id",
+                    &lease.id,
+                    "--no-vm-cache-drop",
+                    "--json",
+                ]),
+                "reset" => fixture.cli(&[
+                    "container",
+                    "dev",
+                    "reset",
+                    "--keep-data",
+                    "--no-vm-cache-drop",
+                    "--json",
+                ]),
+                "peer" => {
+                    let args = effigy_containers::compose::compose_project_args(
+                        &incoming,
+                        &policy.project_name,
+                        ["stop".into(), "app".into()],
+                    );
+                    let plan = effigy_containers::compose::compose_invocation_plan(
+                        &fixture.repo,
+                        &incoming,
+                        args,
+                        "fixture peer stop",
+                    );
+                    environment::stop(
+                        &fixture.repo,
+                        &incoming,
+                        Stop::Peer {
+                            name: &policy.name,
+                            project: &policy.project_name,
+                        },
+                        |_| {
+                            effigy_runtime::signals::run_compose_plan_capture(&plan)
+                                .map(|_| ())
+                                .map_err(RunnerError::from)
+                        },
+                    )
+                    .map(|_| String::new())
+                    .map_err(RunnerError::from)
+                }
+                _ => unreachable!(),
+            };
+
+            let mut hold = Held::begin(&fixture.repo, &policy, "stop matrix holder")
+                .unwrap()
+                .unwrap();
+            assert!(hold.attach_active().unwrap());
+            let error = run_stop().expect_err("a different live holder refuses the stop");
+            assert!(
+                error.to_string().contains("hold"),
+                "{backend}/{action}: {error}"
+            );
+            assert!(stop_calls().is_empty(), "{backend}/{action}");
+            assert_eq!(fixture.only_lease().id, lease.id);
+            assert!(secret.exists());
+            drop(hold);
+
+            let result = run_stop().unwrap_or_else(|error| panic!("{backend}/{action}: {error}"));
+            let calls = stop_calls();
+            assert_eq!(calls.len(), 1, "{backend}/{action}: {calls:?}");
+            let call = &calls[0];
+            assert!(call.contains(&policy.project_name), "{call}");
+            assert_eq!(
+                call.starts_with("nerdctl --profile effigy -- "),
+                backend == "colima",
+                "{call}"
+            );
+            assert!(
+                call.contains(if action == "peer" {
+                    "stop app"
+                } else {
+                    "down --remove-orphans"
+                }),
+                "{call}"
+            );
+            let record = environment::record(&policy).unwrap();
+            assert_eq!(record.state, EnvState::Stopped);
+            assert_eq!(record.engine().unwrap().retention, Retention::Held);
+            assert_eq!(record.desired.is_none(), action == "reset");
+            if action == "peer" {
+                assert!(
+                    secret.exists(),
+                    "narrow peer stop leaves the incoming policy alone"
+                );
+                assert_eq!(fixture.only_lease().id, lease.id);
+                fixture.down();
+            } else {
+                assert!(!secret.exists());
+                assert!(fixture.leases().is_empty());
+                if action == "down" {
+                    assert_eq!(
+                        json_report(result)["barge_lease"],
+                        serde_json::json!({
+                            "status": "returned", "lease_id": lease.id,
+                        })
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn json_report(rendered: String) -> serde_json::Value {
@@ -512,22 +689,8 @@ fn attached_up_cli_skips_colima_cache_drop_on_exit_and_startup_failure() {
         for no_vm_cache_drop in [false, true] {
             let fixture =
                 LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"stop\"");
-            let env = EnvGuard::set_many(&[
-                ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
-                ("EFFIGY_CONTAINER_STREAM", Some("1".to_owned())),
-                (
-                    "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
-                    Some("1".to_owned()),
-                ),
-            ]);
-            write_executable(
-                &fixture.bin.join("colima"),
-                &format!(
-                    "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{state}/colima.log'\ncase \"$1\" in\n list) printf '%s\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n nerdctl) exec '{bin}/docker' \"$@\" ;;\nesac\n",
-                    state = fixture.state.display(),
-                    bin = fixture.bin.display(),
-                ),
-            );
+            let _env = fixture.enable_colima();
+            let _stream = EnvGuard::set_many(&[("EFFIGY_CONTAINER_STREAM", Some("1".to_owned()))]);
             if failed_up {
                 fixture.fail_up();
             }
@@ -552,7 +715,6 @@ fn attached_up_cli_skips_colima_cache_drop_on_exit_and_startup_failure() {
                 "{calls}"
             );
             assert!(fixture.leases().is_empty());
-            drop(env);
         }
     }
 }
@@ -1124,21 +1286,7 @@ fn up_and_status_emit_revision_and_owner_and_down_fences_on_expected_lease() {
 fn release_managed_environment_propagates_no_vm_cache_drop() {
     for no_vm_cache_drop in [false, true] {
         let fixture = LeaseFixture::managed("");
-        let env = EnvGuard::set_many(&[
-            ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
-            (
-                "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
-                Some("1".to_owned()),
-            ),
-        ]);
-        write_executable(
-            &fixture.bin.join("colima"),
-            &format!(
-                "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{state}/colima.log'\ncase \"$1\" in\n list) printf '%s\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n status) printf '%s\n' 'colima is running (fake)' ;;\n nerdctl) exec '{bin}/docker' \"$@\" ;;\nesac\n",
-                state = fixture.state.display(),
-                bin = fixture.bin.display(),
-            ),
-        );
+        let env = fixture.enable_colima();
         fixture.up(false, Retention::Persistent).expect("up");
         let run_id = effigy_kernel::id::RunId::new(1, [0; 10]).expect("run id");
         with_cwd(&fixture.repo, || {

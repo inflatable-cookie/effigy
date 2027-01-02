@@ -4,8 +4,8 @@
 //! container-domain decisions about how to invoke Docker/Colima,
 //! not runner shell behavior.
 
-use std::ffi::OsString;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 pub use barge_containers::compose::{
     parse_progress, Compose, ComposeContainer, ComposePort, ComposeSpec, ComposeTarget,
@@ -14,49 +14,79 @@ pub use barge_containers::compose::{
 };
 use barge_containers::{Docker, DockerTarget, Nerdctl};
 use effigy_kernel::observe::Observed;
-use effigy_manifest::{
-    ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
-};
+use effigy_manifest::{ManifestContainerOnTaskExit, ManifestContainerShutdownMode};
 
+use crate::environment::select_backend;
+#[cfg(test)]
+use crate::environment::BackendKind;
+use crate::BackendId;
 use crate::EffectiveContainerPolicy;
-use crate::{
-    resolve_host_cli_program as manager_resolve_host_cli_program, BackendId,
-    ContainerBackendDetection, ContainerManager,
-};
 
-/// The backend used to run Docker Compose commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComposeBackend {
-    /// Docker CLI with compose plugin (`docker compose`).
-    Docker,
-    /// Colima nerdctl fallback (`colima nerdctl -- compose`).
-    ColimaNerdctl,
+pub use crate::backend::resolve_host_cli_program;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInvocation {
+    pub backend_id: BackendId,
+    pub repo_root: PathBuf,
+    pub profile: String,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub label: String,
 }
 
-/// Resolve which compose backend `policy` runs on, with the precedence of
-/// [`crate::backend::exact_backend`].
-pub fn resolve_compose_backend_for_repo(
+pub fn runtime_invocation_plan(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-) -> ComposeBackend {
-    resolve_declared_backend(repo_root, &policy.name, policy.driver)
+    docker_program: impl Into<OsString>,
+    args: &[OsString],
+    label: &str,
+) -> ContainerInvocation {
+    let backend = select_backend(repo_root, policy);
+    let (program, args) = backend.cli_invocation(docker_program, args);
+    ContainerInvocation {
+        backend_id: backend.engine,
+        repo_root: repo_root.to_owned(),
+        profile: policy.profile.clone(),
+        program,
+        args,
+        label: label.to_owned(),
+    }
 }
 
-pub(crate) fn resolve_declared_backend(
+pub fn compose_invocation_plan(
     repo_root: &Path,
-    name: &str,
-    driver: ManifestContainerDriver,
-) -> ComposeBackend {
-    ComposeBackend::from_backend_id(&crate::backend::exact_backend(repo_root, name, driver).id)
+    policy: &EffectiveContainerPolicy,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    label: &str,
+) -> ContainerInvocation {
+    let args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .collect::<Vec<_>>();
+    runtime_invocation_plan(
+        repo_root,
+        policy,
+        "docker",
+        &normalize_compose_command_args(policy, &args),
+        label,
+    )
 }
 
 /// The explicit per-invocation backend, if any.
 pub(crate) fn environment_backend_override() -> Option<BackendId> {
-    compose_backend_detection().backend_override
+    #[cfg(test)]
+    if let Some(backend) = tests::test_compose_backend_override() {
+        return Some(if backend == BackendKind::Colima {
+            BackendId::colima_nerdctl()
+        } else {
+            BackendId::docker_compose()
+        });
+    }
+    crate::backend::backend_override_from_env()
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_compose_backend<T>(backend: ComposeBackend, run: impl FnOnce() -> T) -> T {
+pub(crate) fn with_test_compose_backend<T>(backend: BackendKind, run: impl FnOnce() -> T) -> T {
     tests::with_test_compose_backend(backend, run)
 }
 
@@ -67,34 +97,37 @@ pub fn compose_args<'a>(
     policy: &EffectiveContainerPolicy,
     tail: impl IntoIterator<Item = &'a str>,
 ) -> Vec<OsString> {
+    compose_project_args(
+        policy,
+        &policy.project_name,
+        tail.into_iter().map(OsString::from),
+    )
+}
+
+pub fn compose_project_args(
+    policy: &EffectiveContainerPolicy,
+    project: &str,
+    tail: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("compose")];
     for compose_file in &policy.compose_files {
         args.push(OsString::from("-f"));
         args.push(compose_file.as_os_str().to_os_string());
     }
     args.push(OsString::from("-p"));
-    args.push(OsString::from(policy.project_name.as_str()));
-    args.extend(tail.into_iter().map(OsString::from));
+    args.push(OsString::from(project));
+    args.extend(tail);
     args
 }
 
-pub fn normalize_compose_command_args(
+fn normalize_compose_command_args(
     policy: &EffectiveContainerPolicy,
     args: &[OsString],
 ) -> Vec<OsString> {
-    match args.first().map(|value| value.to_string_lossy()) {
-        Some(first) if first == "compose" => args.to_vec(),
-        _ => {
-            let mut normalized = vec![OsString::from("compose")];
-            for compose_file in &policy.compose_files {
-                normalized.push(OsString::from("-f"));
-                normalized.push(compose_file.as_os_str().to_os_string());
-            }
-            normalized.push(OsString::from("-p"));
-            normalized.push(OsString::from(policy.project_name.as_str()));
-            normalized.extend(args.iter().cloned());
-            normalized
-        }
+    if args.first().is_some_and(|arg| arg == "compose") {
+        args.to_vec()
+    } else {
+        compose_project_args(policy, &policy.project_name, args.iter().cloned())
     }
 }
 
@@ -124,8 +157,8 @@ pub fn compose_up_args(policy: &EffectiveContainerPolicy) -> Vec<OsString> {
 
 /// Resolve the final program and arguments for a compose invocation.
 ///
-/// For `ComposeBackend::Docker`, returns `("docker", args)`.
-/// For `ComposeBackend::ColimaNerdctl`, wraps in `colima nerdctl --profile <p> -- <args>`.
+/// Docker uses the arguments directly. Colima wraps them in
+/// `colima nerdctl --profile <p> -- <args>`.
 pub fn compose_invocation(
     policy: &EffectiveContainerPolicy,
     args: &[OsString],
@@ -139,19 +172,12 @@ pub fn compose_invocation_for_repo(
     args: &[OsString],
 ) -> (&'static str, Vec<OsString>) {
     let normalized_args = normalize_compose_command_args(policy, args);
-    let detection = compose_backend_detection_for_policy(repo_root, policy);
-    let (program, resolved_args) = ContainerManager::defaults()
-        .compose_process_invocation(&detection, policy.profile.as_str(), &normalized_args)
-        .unwrap_or_else(|_| {
-            (
-                OsString::from("colima"),
-                colima_nerdctl_args(policy, &normalized_args),
-            )
-        });
-    let program = if program == "docker" {
-        "docker"
-    } else {
+    let backend = select_backend(repo_root, policy);
+    let (_, resolved_args) = backend.cli_invocation("docker", &normalized_args);
+    let program = if backend.is_colima() {
         "colima"
+    } else {
+        "docker"
     };
     (program, resolved_args)
 }
@@ -172,18 +198,13 @@ pub fn on_task_exit_label(mode: ManifestContainerOnTaskExit) -> &'static str {
     }
 }
 
-pub fn resolve_host_cli_program(program: &str) -> OsString {
-    manager_resolve_host_cli_program(program)
-}
-
 /// Build a Barge [`ComposeTarget`] for `policy` using Effigy's resolved backend
 /// and recorded Docker target or Colima handle.
 pub fn compose_target_for_repo(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<ComposeTarget, String> {
-    let backend_id = resolve_compose_backend_id(repo_root, policy);
-    if backend_id == BackendId::docker_compose() {
+    if !select_backend(repo_root, policy).is_colima() {
         let mut docker = Docker::new().with_program(resolve_host_cli_program("docker"));
         if let Observed::Verified(Some(record), _) =
             crate::policy::render::recorded_backend(repo_root, &policy.name)
@@ -252,69 +273,6 @@ pub fn compose_fileless_for_repo(
     let target = compose_target_for_repo(repo_root, policy)?;
     let spec = ComposeSpec::new(target, &policy.project_name, Vec::new());
     Compose::new(spec).map_err(|error| error.to_string())
-}
-
-fn resolve_compose_backend_id(repo_root: &Path, policy: &EffectiveContainerPolicy) -> BackendId {
-    #[cfg(test)]
-    if let Some(backend) = tests::test_compose_backend_override() {
-        if environment_backend_override().is_none() {
-            return backend.backend_id();
-        }
-    }
-    crate::backend::exact_backend(repo_root, &policy.name, policy.driver).id
-}
-
-fn colima_nerdctl_args(policy: &EffectiveContainerPolicy, args: &[OsString]) -> Vec<OsString> {
-    let mut resolved = vec![
-        OsString::from("nerdctl"),
-        OsString::from("--profile"),
-        OsString::from(policy.profile.as_str()),
-        OsString::from("--"),
-    ];
-    resolved.extend(args.iter().cloned());
-    resolved
-}
-
-#[cfg(not(test))]
-fn compose_backend_detection() -> ContainerBackendDetection {
-    ContainerBackendDetection::from_env_and_path()
-}
-
-#[cfg(test)]
-fn compose_backend_detection() -> ContainerBackendDetection {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    if let Some(backend) = tests::test_compose_backend_override() {
-        detection.backend_override = Some(backend.backend_id());
-    }
-    detection
-}
-
-fn compose_backend_detection_for_policy(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> ContainerBackendDetection {
-    let mut detection = compose_backend_detection();
-    detection.backend_override =
-        Some(crate::backend::exact_backend(repo_root, &policy.name, policy.driver).id);
-    detection
-}
-
-impl ComposeBackend {
-    #[cfg(test)]
-    fn backend_id(self) -> BackendId {
-        match self {
-            Self::Docker => BackendId::docker_compose(),
-            Self::ColimaNerdctl => BackendId::colima_nerdctl(),
-        }
-    }
-
-    fn from_backend_id(value: &BackendId) -> Self {
-        if *value == BackendId::docker_compose() {
-            Self::Docker
-        } else {
-            Self::ColimaNerdctl
-        }
-    }
 }
 
 #[cfg(test)]

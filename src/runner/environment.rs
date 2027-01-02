@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use effigy_containers::environment::{
     self as engine, Applied, BackendError, BackendSelection, EnvContext, EnvError, EnvRecord,
-    EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Operation, Retention, Session, Up,
+    EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Retention, Session, Up,
 };
 use effigy_containers::exec::ContainerExecError;
 use effigy_containers::EffectiveContainerPolicy;
@@ -644,28 +644,147 @@ pub(in crate::runner) fn requested_holder() -> Option<RunId> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-/// One stop transition. A run settling in this process exempts its own hold by
-/// id ([`stop_exempting`]); every other holder refuses it (R4). `effect` is the
-/// host teardown plus the backend stop, reporting the runtime's lines into the
-/// transition's progress so the stop is one line (effigy#974).
+#[derive(Clone, Copy)]
+pub(in crate::runner) enum Stop<'a> {
+    Down {
+        expected_lease: Option<&'a barge_lifecycle::ExpectedLease>,
+    },
+    Settling(RunId),
+    Handover,
+    Reset,
+    /// A peer whose full policy could not be resolved. Use the incoming
+    /// policy's backend and Compose files, but leave its secrets and lease alone.
+    Peer {
+        name: &'a str,
+        project: &'a str,
+    },
+}
+
+impl Stop<'_> {
+    pub(in crate::runner) const DOWN: Self = Self::Down {
+        expected_lease: None,
+    };
+}
+
+pub(in crate::runner) enum StopWithLeaseError {
+    Runner(RunnerError),
+    LeaseFence(barge_lifecycle::LeaseFenceRefusal),
+}
+
+impl From<RunnerError> for StopWithLeaseError {
+    fn from(error: RunnerError) -> Self {
+        Self::Runner(error)
+    }
+}
+
+impl From<StopWithLeaseError> for RunnerError {
+    fn from(failure: StopWithLeaseError) -> Self {
+        match failure {
+            StopWithLeaseError::Runner(error) => error,
+            StopWithLeaseError::LeaseFence(refusal) => RunnerError::task_invocation(refusal.reason),
+        }
+    }
+}
+
+/// The caller supplies teardown under the same permit on every path. A
+/// successful backend stop is recorded even if returning its lease fails.
 pub(in crate::runner) fn stop(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    op: Operation,
+    request: Stop<'_>,
     effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    stop_exempting(repo_root, policy, op, None, effect)
+) -> Result<effigy_runtime::write::BargeLeaseReturn, StopWithLeaseError> {
+    use effigy_runtime::write::BargeLeaseReturn;
+    use engine::StopMode;
+
+    let mut env = env_ref(policy)?;
+    let mut project = policy.project_name.as_str();
+    let mode = match request {
+        Stop::Down { .. } => StopMode::Down { settling: None },
+        Stop::Settling(run) => StopMode::Down {
+            settling: Some(run),
+        },
+        Stop::Handover => StopMode::Handover,
+        Stop::Reset => StopMode::Reset,
+        Stop::Peer {
+            name,
+            project: peer_project,
+        } => {
+            env = EnvRef::new(env.checkout, name).map_err(error)?;
+            project = peer_project;
+            StopMode::Handover
+        }
+    };
+    let ctx = context(&policy.repo_root)?;
+    let options = engine::StopOptions {
+        mode,
+        backend: &backend(repo_root, policy),
+        project,
+    };
+    let mut lease = BargeLeaseReturn::Unmanaged;
+    let closeout = |progress: &effigy_ui::steps::ProgressSource| -> Result<(), StopWithLeaseError> {
+        if matches!(request, Stop::Peer { .. }) {
+            return effect(progress).map_err(Into::into);
+        }
+        let observed = if !matches!(request, Stop::Reset)
+            && policy.compose_source == effigy_containers::EffectiveComposeSource::Generated
+        {
+            barge_lifecycle::observe_stack_lease(&policy.profile, project)
+        } else {
+            Ok(barge_lifecycle::LeaseObservation::Unmanaged)
+        };
+        let fence = match request {
+            Stop::Down {
+                expected_lease: Some(expected),
+            } => Some(
+                barge_lifecycle::verify_expected_lease(policy, &observed, expected)
+                    .map_err(StopWithLeaseError::LeaseFence)?,
+            ),
+            _ => None,
+        };
+        effect(progress)?;
+        cleanup_stopped_secrets(policy)?;
+        if matches!(request, Stop::Reset) {
+            barge_lifecycle::return_torn_down_stack(&policy.profile, project);
+        } else {
+            lease = barge_lifecycle::return_observed_lease_fenced(
+                &policy.profile,
+                project,
+                observed,
+                fence.as_ref(),
+            );
+        }
+        Ok(())
+    };
+    let mut failure = None;
+    let result = engine::stop(&ctx, &env, options, |progress| {
+        closeout(progress).map_err(|error| {
+            let message = match &error {
+                StopWithLeaseError::Runner(error) => error.to_string(),
+                StopWithLeaseError::LeaseFence(refusal) => refusal.reason.clone(),
+            };
+            failure = Some(error);
+            BackendError::Uncertain(message)
+        })
+    });
+    match (result, failure) {
+        (Ok(()), _) => Ok(lease),
+        (Err(_), Some(failure @ StopWithLeaseError::LeaseFence(_)))
+        | (Err(EnvError::Backend(_)), Some(failure)) => Err(failure),
+        (Err(error_value), _) => Err(error(error_value).into()),
+    }
 }
 
-/// [`stop`] for a run settling in this process: its own hold is exempt by id.
-fn stop_exempting(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    op: Operation,
-    exempt: Option<RunId>,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
+fn cleanup_stopped_secrets(policy: &EffectiveContainerPolicy) -> Result<(), RunnerError> {
+    crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
+        &policy.repo_root,
+        &policy.name,
+    )
+}
+
+pub(in crate::runner) fn require_lease_return(
+    lease: effigy_runtime::write::BargeLeaseReturn,
 ) -> Result<(), RunnerError> {
-    let lease = stop_with_lease_return(repo_root, policy, op, exempt, None, effect)?;
     match lease.error() {
         Some(error) => Err(RunnerError::task_invocation(format!(
             "backend stopped but its Barge reservation was not returned: {error}"
@@ -674,235 +793,22 @@ fn stop_exempting(
     }
 }
 
-fn stop_with_lease_return(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    op: Operation,
-    exempt: Option<RunId>,
-    expect_lease: Option<&barge_lifecycle::ExpectedLease>,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<effigy_runtime::write::BargeLeaseReturn, RunnerError> {
-    stop_with_lease_return_fenced(repo_root, policy, op, exempt, expect_lease, effect).map_err(
-        |failure| match failure {
-            StopWithLeaseError::Runner(error) => error,
-            StopWithLeaseError::LeaseFence(refusal) => RunnerError::task_invocation(refusal.reason),
-        },
-    )
-}
-
-enum StopWithLeaseError {
-    Runner(RunnerError),
-    LeaseFence(barge_lifecycle::LeaseFenceRefusal),
-}
-
-fn stop_with_lease_return_fenced(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    op: Operation,
-    exempt: Option<RunId>,
-    expect_lease: Option<&barge_lifecycle::ExpectedLease>,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<effigy_runtime::write::BargeLeaseReturn, StopWithLeaseError> {
-    let env = env_ref(policy).map_err(StopWithLeaseError::Runner)?;
-    let mut lease = effigy_runtime::write::BargeLeaseReturn::Unmanaged;
-    let mut fence_refusal: Option<barge_lifecycle::LeaseFenceRefusal> = None;
-    let stop_result = stop_env(
-        &policy.repo_root,
-        &env,
-        &backend(repo_root, policy),
-        &policy.project_name,
-        op,
-        exempt,
-        |progress| {
-            let observed =
-                if policy.compose_source == effigy_containers::EffectiveComposeSource::Generated {
-                    barge_lifecycle::observe_stack_lease(&policy.profile, &policy.project_name)
-                } else {
-                    Ok(barge_lifecycle::LeaseObservation::Unmanaged)
-                };
-            let verified_fence = if let Some(expected) = expect_lease {
-                match barge_lifecycle::verify_expected_lease(policy, &observed, expected) {
-                    Ok(fence) => Some(fence),
-                    Err(refusal) => {
-                        let reason = refusal.reason.clone();
-                        fence_refusal = Some(refusal);
-                        return Err(RunnerError::task_invocation(reason));
-                    }
-                }
-            } else {
-                None
-            };
-            effect(progress)?;
-            crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
-                &policy.repo_root,
-                &policy.name,
-            )?;
-            lease = barge_lifecycle::return_observed_lease_fenced(
-                &policy.profile,
-                &policy.project_name,
-                observed,
-                verified_fence.as_ref(),
-            );
-            Ok(())
-        },
-    );
-    match (stop_result, fence_refusal) {
-        (Ok(()), _) => Ok(lease),
-        (Err(_), Some(refusal)) => Err(StopWithLeaseError::LeaseFence(refusal)),
-        (Err(error), None) => Err(StopWithLeaseError::Runner(error)),
-    }
-}
-
-/// A stop of a same-checkout peer known only by name and project, such as a
-/// `data_from` peer whose own policy cannot be resolved for a whole handover.
-pub(in crate::runner) fn stop_peer(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    peer: &str,
-    project: &str,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    let env = EnvRef::new(env_ref(policy)?.checkout, peer).map_err(error)?;
-    stop_env(
-        &policy.repo_root,
-        &env,
-        &backend(repo_root, policy),
-        project,
-        Operation::Handover,
-        None,
-        effect,
-    )
-}
-
-fn stop_env(
-    repo_root: &Path,
-    env: &EnvRef,
-    backend: &BackendSelection,
-    project: &str,
-    op: Operation,
-    exempt: Option<RunId>,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    let ctx = context(repo_root)?;
-    let mut failure = None;
-    let result = engine::down(&ctx, env, op, backend, project, exempt, |progress| {
-        effect(progress).map_err(|error| {
-            let message = error.to_string();
-            failure = Some(error);
-            BackendError::Uncertain(message)
-        })
-    });
-    match (result, failure) {
-        (Ok(()), _) => Ok(()),
-        (Err(EnvError::Backend(_)), Some(failure)) => Err(failure),
-        (Err(error_value), _) => Err(error(error_value)),
-    }
-}
-
-/// One reset transition: the stop plus dropping this environment's render
-/// references.
-pub(in crate::runner) fn reset(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    let env = env_ref(policy)?;
-    let ctx = context(&policy.repo_root)?;
-    let backend = backend(repo_root, policy);
-    let mut failure = None;
-    let result = engine::reset(&ctx, &env, &backend, &policy.project_name, |progress| {
-        let torn_down = effect(progress).and_then(|()| {
-            crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
-                &policy.repo_root,
-                &policy.name,
-            )?;
-            barge_lifecycle::return_torn_down_stack(&policy.profile, &policy.project_name);
-            Ok(())
-        });
-        torn_down.map_err(|error| {
-            let message = error.to_string();
-            failure = Some(error);
-            BackendError::Uncertain(message)
-        })
-    });
-    match (result, failure) {
-        (Ok(()), _) => Ok(()),
-        (Err(EnvError::Backend(_)), Some(failure)) => Err(failure),
-        (Err(error_value), _) => Err(error(error_value)),
-    }
-}
-
-/// The runtime crate's shutdown hook as one stop transition, after the
-/// environment's host supervisors stop (they must not race the backend).
-pub(in crate::runner) fn stop_hook(
-    op: Operation,
-) -> impl Fn(
-    &Path,
-    &EffectiveContainerPolicy,
-    effigy_runtime::write::ShutdownEffect<'_>,
-) -> Result<(), effigy_runtime::EffigyRuntimeError> {
-    stop_hook_exempting(op, None)
-}
-
-/// [`stop_hook`] exempting `exempt`, a run settling in this process.
-pub(in crate::runner) fn stop_hook_exempting(
-    op: Operation,
-    exempt: Option<RunId>,
-) -> impl Fn(
-    &Path,
-    &EffectiveContainerPolicy,
-    effigy_runtime::write::ShutdownEffect<'_>,
-) -> Result<(), effigy_runtime::EffigyRuntimeError> {
-    let down = down_hook(op, exempt);
-    move |repo_root, policy, effect| {
-        let lease = down(repo_root, policy, effect)?;
-        match lease.error() {
-            Some(error) => Err(effigy_runtime::EffigyRuntimeError::task_invocation(
-                format!("backend stopped but its Barge reservation was not returned: {error}"),
-            )),
-            None => Ok(()),
-        }
-    }
-}
-
-/// Stop with the Barge result kept separate from the journaled backend stop.
-pub(in crate::runner) fn down_hook(
-    op: Operation,
-    exempt: Option<RunId>,
-) -> impl Fn(
-    &Path,
-    &EffectiveContainerPolicy,
-    effigy_runtime::write::ShutdownEffect<'_>,
-) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError> {
-    down_hook_with_fence(op, exempt, None, false)
-}
-
-/// Stop with an optional pre-teardown Barge lease fence (`--expect-lease-id` /
-/// `--expect-lease-revision`). A fence mismatch refuses before stopping
-/// containers or returning another owner's lease and returns structured JSON
-/// details when `output_json` is set.
-pub(in crate::runner) fn down_hook_with_fence(
-    op: Operation,
-    exempt: Option<RunId>,
-    expect_lease: Option<barge_lifecycle::ExpectedLease>,
+/// Adapt the same transition to the runtime commands. The optional JSON
+/// fence report retains its existing shape for explicit down.
+pub(in crate::runner) fn shutdown_hook(
+    request: Stop<'_>,
     output_json: bool,
 ) -> impl Fn(
     &Path,
     &EffectiveContainerPolicy,
     effigy_runtime::write::ShutdownEffect<'_>,
-) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError> {
+) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError>
+       + '_ {
     move |repo_root, policy, effect| {
-        stop_with_lease_return_fenced(
-            repo_root,
-            policy,
-            op,
-            exempt,
-            expect_lease.as_ref(),
-            |progress| {
-                stop_container_integrations(repo_root, policy);
-                effect(progress).map_err(RunnerError::from)
-            },
-        )
+        stop(repo_root, policy, request, |progress| {
+            stop_container_integrations(repo_root, policy);
+            effect(progress).map_err(RunnerError::from)
+        })
         .map_err(|failure| match failure {
             StopWithLeaseError::Runner(error) => runtime_error(error),
             StopWithLeaseError::LeaseFence(refusal) => {
@@ -912,7 +818,7 @@ pub(in crate::runner) fn down_hook_with_fence(
                     policy.name, refusal.reason
                 );
                 let lease = effigy_runtime::write::BargeLeaseReturn::Error {
-                    lease_id: refusal.observed_lease_id.clone(),
+                    lease_id: refusal.observed_lease_id,
                     error: refusal.reason.clone(),
                 };
                 effigy_runtime::write::DownReportFields::FenceRefusal {
@@ -931,21 +837,6 @@ pub(in crate::runner) fn down_hook_with_fence(
                 }
             }
         })
-    }
-}
-
-/// The runtime crate's reset hook as one reset transition.
-pub(in crate::runner) fn reset_hook() -> impl Fn(
-    &Path,
-    &EffectiveContainerPolicy,
-    effigy_runtime::write::ShutdownEffect<'_>,
-) -> Result<(), effigy_runtime::EffigyRuntimeError> {
-    move |repo_root, policy, effect| {
-        reset(repo_root, policy, |progress| {
-            stop_container_integrations(repo_root, policy);
-            effect(progress).map_err(RunnerError::from)
-        })
-        .map_err(runtime_error)
     }
 }
 
@@ -1285,11 +1176,8 @@ fn stop_idle(
         crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
         effigy_containers::exec::shutdown_container(repo_root, policy)
             .map_err(|error| BackendError::Uncertain(error.to_string()))?;
-        crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
-            &policy.repo_root,
-            &policy.name,
-        )
-        .map_err(|error| BackendError::Uncertain(error.to_string()))?;
+        cleanup_stopped_secrets(policy)
+            .map_err(|error| BackendError::Uncertain(error.to_string()))?;
         barge_lifecycle::return_torn_down_stack(&policy.profile, &policy.project_name);
         Ok(())
     })
@@ -1338,6 +1226,7 @@ pub(in crate::runner) fn emit_held_notice(container_name: &str) {
 mod tests {
     use super::*;
     use crate::contract_test_support::{lock_test, EnvGuard};
+    use effigy_containers::environment::Operation;
     use effigy_containers::environment::Retention;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1608,28 +1497,6 @@ mod tests {
     }
 
     #[test]
-    fn successful_stop_and_reset_remove_secret_runtime_files() {
-        let _lock = lock_test();
-        let fixture = EnvironmentFixture::new("secret-stop", "#!/bin/sh\nexit 0\n");
-        let _env = fixture.env();
-        let policy = fixture.policy();
-        let dir = fixture
-            .repo_root
-            .join(".effigy/runtime/secrets")
-            .join(&policy.name);
-        for operation in [Operation::Down, Operation::Reset] {
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("runtime.env"), "secret").unwrap();
-            if operation == Operation::Down {
-                stop(&fixture.repo_root, &policy, operation, |_| Ok(())).unwrap();
-            } else {
-                reset(&fixture.repo_root, &policy, |_| Ok(())).unwrap();
-            }
-            assert!(!dir.exists());
-        }
-    }
-
-    #[test]
     fn the_idle_reaper_retries_a_busy_gate_when_arming_or_stopping() {
         use effigy_containers::environment::{EngineRecord, EnvRun, EnvState};
         use effigy_kernel::gate::Gate;
@@ -1876,7 +1743,9 @@ mod tests {
         assert!(up_human.contains(&expected_hint), "{up_human}");
 
         // `container down` (`stop`) refuses with the same acknowledge hint.
-        let down_err = stop(&fixture.repo_root, &policy, Operation::Down, |_| Ok(()))
+        let down_err = stop(&fixture.repo_root, &policy, Stop::DOWN, |_| Ok(()))
+            .map_err(RunnerError::from)
+            .and_then(require_lease_return)
             .expect_err("residue run must block container down");
         assert!(
             matches!(down_err, RunnerError::PredecessorUnsettled { .. }),
@@ -1907,7 +1776,9 @@ mod tests {
         );
 
         // Both `container down` and subsequent `container up` are now unblocked.
-        stop(&fixture.repo_root, &policy, Operation::Down, |_| Ok(()))
+        stop(&fixture.repo_root, &policy, Stop::DOWN, |_| Ok(()))
+            .map_err(RunnerError::from)
+            .and_then(require_lease_return)
             .expect("acknowledged residue unblocks container down");
         let next_up = EnvRun::begin(&ctx, &env, Operation::Up, Wait::FailFast)
             .expect("acknowledged residue unblocks container up");

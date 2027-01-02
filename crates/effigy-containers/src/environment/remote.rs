@@ -76,7 +76,7 @@ impl RemoteContainer {
         let kind = if engine == BackendId::colima_nerdctl() {
             BackendKind::Colima
         } else if engine == BackendId::docker_compose() {
-            super::backend::docker_kind()
+            BackendKind::docker()
         } else {
             return None;
         };

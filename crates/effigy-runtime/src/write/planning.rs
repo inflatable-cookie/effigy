@@ -2,14 +2,12 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use effigy_containers::exec::{shutdown_container_with_progress, ProgressEvent};
-use effigy_containers::{
-    BackendId, ContainerAction, EffectiveComposeSource, EffectiveContainerPolicy,
-};
+use effigy_containers::{BackendId, EffectiveComposeSource, EffectiveContainerPolicy};
 use serde_yaml::{Mapping, Value};
 
-use crate::container_manager::runtime_invocation_plan;
 use crate::signals::run_runtime_plan_capture;
 use crate::EffigyRuntimeError;
+use effigy_containers::compose::runtime_invocation_plan;
 
 /// An uninitialized scoped checkout has nothing it may stop or reset.
 pub(super) fn can_prepare_shutdown(
@@ -143,9 +141,8 @@ fn remove_runtime_image_allow_missing(
         policy,
         "docker",
         &docker_args,
-        ContainerAction::Shutdown,
         &format!("remove generated image `{image_ref}`"),
-    )?;
+    );
 
     // Image deletion runs after reset's cache drop. It has no local inputs,
     // so don't let Colima reopen the worktree as the guest working directory.

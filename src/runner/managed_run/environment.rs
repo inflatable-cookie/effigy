@@ -1186,15 +1186,12 @@ fn probe_guest_port_in_container(
         return GuestPortState::Unavailable;
     };
     let script = guest_proc_net_tcp_filter_script(port, "/proc/net/tcp", "/proc/net/tcp6");
-    let Ok(plan) = effigy_runtime::container_manager::compose_invocation_plan(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo,
         &policy,
         ["exec", "-T", service, "sh", "-c", script.as_str()],
-        effigy_containers::ContainerAction::Exec,
         "managed run guest tcp probe",
-    ) else {
-        return GuestPortState::Unavailable;
-    };
+    );
     let resolved_program =
         effigy_containers::compose::resolve_host_cli_program(&plan.program.to_string_lossy());
     let mut argv = Vec::with_capacity(plan.args.len() + 1);

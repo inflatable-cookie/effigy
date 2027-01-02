@@ -8,12 +8,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Instant;
 
-use effigy_containers::compose::{
-    resolve_compose_backend_for_repo, resolve_host_cli_program, ComposeBackend,
-};
+use effigy_containers::compose::resolve_host_cli_program;
 use effigy_containers::{
-    BackendId, ContainerBackendDetection, ContainerComposeInvocationPlan, ContainerManager,
-    EffectiveContainerPolicy,
+    environment::{select_backend, BackendSelection},
+    ContainerInvocation, EffectiveContainerPolicy,
 };
 use effigy_env::secret::SecretString;
 
@@ -159,7 +157,7 @@ pub(in crate::runner) fn routed_task_exec(
 
 pub(in crate::runner) fn verified_native_exec_invocation(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     binding: &effigy_containers::exec::VerifiedComposeContainer,
     attach_stdin: bool,
     deadline: Option<Instant>,
@@ -176,12 +174,8 @@ pub(in crate::runner) fn verified_native_exec_invocation(
         deadline.unwrap_or_else(|| Instant::now() + OWNED_EXEC_VERIFICATION_TIMEOUT),
     )?;
     let args = native_exec_args(parsed, binding.id(), attach_stdin);
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(plan.backend_id.clone());
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, &plan.profile, "docker", &args)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    Ok((program, args))
+    BackendSelection::invocation_for_engine(&plan.backend_id, &plan.profile, "docker", &args)
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))
 }
 
 /// Runtime exec arguments that target an already-verified container ID.
@@ -193,7 +187,7 @@ pub(in crate::runner) fn verified_native_exec_invocation(
 /// command are preserved, so every effect targets the verified container
 /// instead of a mutable service name.
 pub(in crate::runner) fn verified_target_exec_args(
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     target_id: &str,
     attach_stdin: bool,
 ) -> Result<Vec<OsString>, RunnerError> {
@@ -236,13 +230,10 @@ pub(in crate::runner) fn copy_file_into_service_invocation(
     target_id: &str,
     host_source: &Path,
     container_dest: &str,
-) -> Result<
-    (OsString, Vec<OsString>, Option<std::path::PathBuf>),
-    effigy_containers::ContainerManagerError,
-> {
-    let backend = resolve_compose_backend_for_repo(repo_root, policy);
-    let (args, stdin_file) = match backend {
-        ComposeBackend::ColimaNerdctl => (
+) -> (OsString, Vec<OsString>, Option<std::path::PathBuf>) {
+    let backend = select_backend(repo_root, policy);
+    let (args, stdin_file) = if backend.is_colima() {
+        (
             [
                 "exec",
                 "-i",
@@ -258,27 +249,22 @@ pub(in crate::runner) fn copy_file_into_service_invocation(
             .map(OsString::from)
             .to_vec(),
             Some(host_source.to_path_buf()),
-        ),
-        ComposeBackend::Docker => (
+        )
+    } else {
+        (
             vec![
                 "cp".into(),
                 host_source.as_os_str().to_owned(),
                 format!("{target_id}:{container_dest}").into(),
             ],
             None,
-        ),
+        )
     };
     // Colima's cp reads VM paths, not arbitrary host paths. Stream into an
     // exclusive private staging file on the already verified exact target;
     // stdin remains inside the same caller deadline and process supervision.
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(match backend {
-        ComposeBackend::Docker => BackendId::docker_compose(),
-        ComposeBackend::ColimaNerdctl => BackendId::colima_nerdctl(),
-    });
-    ContainerManager::defaults()
-        .runtime_process_invocation(&detection, policy.profile.as_str(), "docker", &args)
-        .map(|(program, args)| (program, args, stdin_file))
+    let (program, args) = backend.cli_invocation("docker", &args);
+    (program, args, stdin_file)
 }
 
 pub(in crate::runner) fn parse_compose_exec_args(

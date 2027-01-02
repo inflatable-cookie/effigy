@@ -19,6 +19,7 @@ pub(in crate::runner) fn run_container_reset_adapter(
 ) -> Result<String, RunnerError> {
     let policy = load_container_policy(repo_root, name)?;
     maybe_confirm_container_reset_wipe_data(&policy, wipe_data, output_json, yes)?;
+    let shutdown = environment::shutdown_hook(environment::Stop::Reset, output_json);
     run_container_reset(
         repo_root,
         name,
@@ -31,7 +32,7 @@ pub(in crate::runner) fn run_container_reset_adapter(
             support::remove_reset_volumes(repo_root, policy, classification)
                 .map_err(runtime_error_from_runner)
         },
-        environment::reset_hook(),
+        |repo_root, policy, effect| shutdown(repo_root, policy, effect).map(|_| ()),
     )
     .map_err(Into::into)
 }

@@ -271,7 +271,7 @@ of owning every runtime/container decision locally.
 | Crate | Main types | Responsibility |
 | --- | --- | --- |
 | [`effigy-runtime-plan`](../../../crates/effigy-runtime-plan/src/lib.rs) | `RuntimeActivationRequest`, `RuntimeActivationPlan`, `RuntimeReadinessPlan`, `RuntimeAliasPlan`, `RuntimeLeasePlan`, `RuntimeActivationReport` | Pure runtime activation planning and report shape. Side effects remain in runner/runtime adapters. |
-| [`effigy-containers`](../../../crates/effigy-containers/src/lib.rs) | `ContainerManager`, `BackendId`, and captured exec requests | Canonical container-domain crate for backend selection, container lifecycle, read, exec, data, cache and volume operations, compose/runtime compatibility helpers, and workspace-aware container policy handling. |
+| [`effigy-containers`](../../../crates/effigy-containers/src/lib.rs) | `BackendSelection`, `ContainerInvocation`, and captured exec requests | Canonical container-domain crate for backend selection, container lifecycle, read, exec, data, cache and volume operations, compose/runtime compatibility helpers, and workspace-aware container policy handling. |
 | [`effigy-data`](../../../crates/effigy-data/src/lib.rs) | `DataTargetRef`, `ResolvedDataTarget`, `DataSeedPlan`, `DataDumpPlan`, `DatabaseCommandPlan`, `ArtifactDataHandoff` | Data seed/dump planning, logical target resolution, database command rendering, and artifact handoff normalization. |
 
 ## Artifact Substrate Ownership Map

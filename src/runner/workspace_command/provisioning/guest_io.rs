@@ -51,26 +51,14 @@ fn guest_exec_plan(
     args: Vec<OsString>,
     attach_stdin: bool,
     label: &str,
-) -> Result<effigy_containers::ContainerRuntimeInvocationPlan, RunnerError> {
-    let compose = effigy_runtime::container_manager::compose_invocation_plan_from_args(
-        repo_root,
-        policy,
-        args,
-        effigy_containers::ContainerAction::Exec,
-        label,
-    )
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+) -> Result<effigy_containers::ContainerInvocation, RunnerError> {
+    let compose =
+        effigy_containers::compose::compose_invocation_plan(repo_root, policy, &args, label);
     let args =
         crate::runner::exec_command::verified_target_exec_args(&compose, target_id, attach_stdin)?;
-    effigy_runtime::container_manager::runtime_invocation_plan(
-        repo_root,
-        policy,
-        "docker",
-        &args,
-        effigy_containers::ContainerAction::Exec,
-        label,
-    )
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))
+    Ok(effigy_containers::compose::runtime_invocation_plan(
+        repo_root, policy, "docker", &args, label,
+    ))
 }
 
 /// The container-mode guest filesystem, reached through Compose exec and copy.
