@@ -1018,11 +1018,8 @@ fn remote_workload_matches_the_v0_14_compose_exec_for_consumer_steps() {
 
 #[test]
 fn colima_file_copy_streams_an_unshared_host_file_and_refuses_existing_guest_paths() {
-    use crate::runner::exec_command::{
-        copy_file_into_service, copy_file_into_service_bounded, BoundedCommandBudget,
-    };
+    use crate::runner::exec_command::copy_file_into_service;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
     let _lock = crate::contract_test_support::lock_test();
     let root = temp_repo("colima-file-stream");
     let bin = root.join("bin");
@@ -1049,16 +1046,12 @@ exec "$@"
     let destination = root.join("guest staging ; literal");
     let bytes = vec![42; 1024 * 1024];
     fs::write(&source, &bytes).unwrap();
-    let now = Instant::now();
-    let mut budget = BoundedCommandBudget::new(now, now + Duration::from_secs(10), 4096, 4096);
-    copy_file_into_service_bounded(
+    copy_file_into_service(
         &root,
         &test_policy(),
-        "app",
         "exact-target",
         &source,
         destination.to_str().unwrap(),
-        &mut budget,
     )
     .unwrap();
     assert_eq!(fs::read(&destination).unwrap(), bytes);

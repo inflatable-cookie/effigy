@@ -174,12 +174,8 @@ This is the right surface for ambiguity and repo health, not a default greeting.
 For command modes that support JSON, append `--json` (or prefix with
 `effigy --json <command>`) to get an `effigy.command.v1` envelope.
 `container <NAME> logs --json` snapshots support JSON; their `--follow`
-modes reject it. `workspace` and interactive `container shell` have no JSON
-form. For a finite shell command, supply all required bounds:
-
-```bash
-effigy container <NAME> shell --command 'printf hello' --bounded --deadline-ms 30000 --stdout-limit-bytes 1048576 --stderr-limit-bytes 262144 --json
-```
+modes reject it. `workspace` and `container shell` have no JSON form; tasks
+support `timeout_ms` when a command needs a time limit.
 
 See `json-envelope.md`.
 

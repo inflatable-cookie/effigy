@@ -238,7 +238,6 @@ pub(super) fn fmt_runner_error(
         RunnerError::CommandJsonFailure(_) | RunnerError::TaskJsonFailure(_) | RunnerError::StructuredCommandFailure(_) => {
             write!(f, "command failed (json output available)")
         }
-        RunnerError::BoundedExecFailure { message, .. } => f.write_str(message),
         RunnerError::DepsOperationNonZero {
             command,
             outcome,

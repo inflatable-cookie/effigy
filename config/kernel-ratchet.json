@@ -751,14 +751,6 @@
       "std.fs.OpenOptions.write": 4,
       "std::fs::write": 1
     },
-    "src/runner/container_command/bounded_exec/tests.rs": {
-      "std.process.Command.new": 4,
-      "std.process.Command.output": 1,
-      "std.process.Command.spawn": 2,
-      "std::fs::File::create": 2,
-      "std::fs::remove_file": 2,
-      "std::fs::write": 10
-    },
     "src/runner/container_command/data.rs": {
       "std::fs::write": 3
     },
@@ -850,9 +842,7 @@
       "std::fs::write": 6
     },
     "src/runner/exec_command/bounded.rs": {
-      "nix::sys::signal::kill": 1,
-      "std.process.Command.new": 1,
-      "std.process.Command.spawn": 1
+      "nix::sys::signal::kill": 1
     },
     "src/runner/exec_command/tests.rs": {
       "std::fs::write": 13

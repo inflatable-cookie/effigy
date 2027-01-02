@@ -89,17 +89,6 @@ pub(in crate::runner) fn publish_workspace_guest_in(
     provisioning::publish_workspace_guest_in(repo_root, policy, run, artifact).map(|_| ())
 }
 
-pub(in crate::runner) fn ensure_workspace_effigy_available_for_policy_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    target_id: &str,
-    budget: &mut crate::runner::exec_command::BoundedCommandBudget,
-) -> Result<(), RunnerError> {
-    provisioning::ensure_workspace_effigy_available_for_policy_bounded(
-        repo_root, policy, target_id, budget,
-    )
-}
-
 pub(in crate::runner) fn ensure_workspace_permissions_ready(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,

@@ -3,293 +3,37 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use effigy_containers::{
-    exec::{
-        owned_service_listing_args, runtime_backend_is_running, selected_backend_label,
-        EngineAbsence, OwnershipContext,
-    },
+    exec::{runtime_backend_is_running, selected_backend_label},
     load_container_exec_working_dir, load_container_policy, validate_container_policy,
-    ContainerAction, EffectiveContainerPolicy,
+    EffectiveContainerPolicy,
 };
 use effigy_exec::CwdMapper;
 
 use crate::runner::container_command::support::validate_running_container_runtime_match;
-use crate::runner::container_command::{
-    bounded_failure_error, bounded_phase_error, bounded_runtime_phase_error,
-};
 use crate::runner::error::RunnerError;
-use crate::runner::exec_command::{
-    runtime_backend_is_running_bounded, BoundedCommandBudget, BoundedCommandPhase,
-};
 use crate::runner::workspace_command::ensure_workspace_effigy_available_for_policy;
-
-const DOCKER_PS_FORMAT: &str = "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.oneoff\"}}";
-
-/// Capture determines which discovery operations and target proof are used.
-pub(super) enum CapturePolicy<'a> {
-    Finite,
-    Bounded(&'a mut BoundedCommandBudget),
-}
-
-pub(super) struct ShellSession {
-    pub policy: EffectiveContainerPolicy,
-    pub service: String,
-    pub working_dir: Option<PathBuf>,
-    /// Bounded execution pins the exact owned target throughout preparation and launch.
-    pub target_id: Option<String>,
-}
-
-fn resolve_shell_session(
-    repo_root: &Path,
-    name: Option<&str>,
-    service: Option<&str>,
-    capture: CapturePolicy<'_>,
-) -> Result<ShellSession, RunnerError> {
-    let policy = load_container_policy(repo_root, name)?;
-    validate_container_policy(repo_root, &policy)?;
-    let service = service
-        .unwrap_or(policy.primary_service.as_str())
-        .to_owned();
-    let target_id = match capture {
-        CapturePolicy::Finite => {
-            if !runtime_backend_is_running(&policy, repo_root)? {
-                return Err(RunnerError::task_invocation(format!(
-                    "{} runtime is not available for container `{}`",
-                    selected_backend_label(&policy, repo_root),
-                    policy.name
-                )));
-            }
-            validate_running_container_runtime_match(repo_root, &policy)?;
-            None
-        }
-        CapturePolicy::Bounded(budget) => {
-            if !runtime_backend_is_running_bounded(repo_root, &policy, budget)? {
-                return Err(RunnerError::task_invocation(format!(
-                    "{} runtime is not available for container `{}`",
-                    selected_backend_label(&policy, repo_root),
-                    policy.name
-                )));
-            }
-            validate_running_container_runtime_match_bounded(repo_root, &policy, budget)?;
-            Some(verify_bounded_service_binding(
-                repo_root, &policy, &service, budget,
-            )?)
-        }
-    };
-    let working_dir =
-        resolve_container_exec_working_dir_for_service(repo_root, name, &policy, &service)?;
-    Ok(ShellSession {
-        policy,
-        service,
-        working_dir,
-        target_id,
-    })
-}
 
 pub(super) fn resolve_container_shell_session(
     repo_root: &Path,
     name: Option<&str>,
     service: Option<&str>,
 ) -> Result<(EffectiveContainerPolicy, String, Option<PathBuf>), RunnerError> {
-    let session = resolve_shell_session(repo_root, name, service, CapturePolicy::Finite)?;
-    Ok((session.policy, session.service, session.working_dir))
-}
-
-pub(super) fn resolve_container_shell_session_bounded(
-    repo_root: &Path,
-    name: Option<&str>,
-    service: Option<&str>,
-    budget: &mut BoundedCommandBudget,
-) -> Result<ShellSession, RunnerError> {
-    resolve_shell_session(repo_root, name, service, CapturePolicy::Bounded(budget))
-}
-
-/// Prove inside the budget that exactly one running container of `service`
-/// belongs to this checkout and scope, and return its full ID. A compact
-/// label listing keeps this inside small caller stream budgets, where a full
-/// `inspect` would not fit.
-fn verify_bounded_service_binding(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    budget: &mut BoundedCommandBudget,
-) -> Result<String, RunnerError> {
-    let discovery_error =
-        |budget: &BoundedCommandBudget, failure: &'static str, message: &'static str| {
-            bounded_phase_error(
-                policy,
-                service,
-                budget,
-                BoundedCommandPhase::RuntimeDiscovery,
-                failure,
-                message,
-                None,
-            )
-        };
-    let plan = effigy_runtime::container_manager::runtime_invocation_plan(
-        repo_root,
-        policy,
-        "docker",
-        &owned_service_listing_args(policy, service),
-        ContainerAction::Status,
-        "list owned service",
-    )
-    .map_err(|_| {
-        discovery_error(
-            budget,
-            "runtime_discovery_failed",
-            "bounded container command could not resolve the owned service listing",
-        )
-    })?;
-    let capture = budget
-        .run_command(
-            &plan.repo_root,
-            plan.program.as_os_str(),
-            &plan.args,
-            None,
-            &[],
-            BoundedCommandPhase::RuntimeDiscovery,
-        )
-        .map_err(|failure| bounded_failure_error(policy, service, budget, failure))?;
-    if !capture.status.success() {
-        let stdout = String::from_utf8_lossy(&capture.stdout);
-        let stderr = String::from_utf8_lossy(&capture.stderr);
-        return Err(bounded_runtime_phase_error(
-            policy,
-            service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_discovery_failed",
-            "list owned service",
-            &stdout,
-            &stderr,
-            "bounded container command could not list the selected service",
-            capture.status.code(),
-        ));
+    let policy = load_container_policy(repo_root, name)?;
+    validate_container_policy(repo_root, &policy)?;
+    let service = service
+        .unwrap_or(policy.primary_service.as_str())
+        .to_owned();
+    if !runtime_backend_is_running(&policy, repo_root)? {
+        return Err(RunnerError::task_invocation(format!(
+            "{} runtime is not available for container `{}`",
+            selected_backend_label(&policy, repo_root),
+            policy.name
+        )));
     }
-    OwnershipContext::resolve(repo_root, policy)
-        .and_then(|ownership| ownership.verify_listed_service(service, &capture.stdout))
-        .map_err(|_| {
-            discovery_error(
-                budget,
-                "runtime_identity_mismatch",
-                "bounded container command found no single running container of the selected service owned by this checkout",
-            )
-        })
-}
-
-fn validate_running_container_runtime_match_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    budget: &mut BoundedCommandBudget,
-) -> Result<(), RunnerError> {
-    let args = [
-        OsString::from("ps"),
-        OsString::from("--format"),
-        OsString::from(DOCKER_PS_FORMAT),
-    ];
-    let plan = effigy_runtime::container_manager::runtime_invocation_plan(
-        repo_root,
-        policy,
-        "docker",
-        &args,
-        ContainerAction::Status,
-        "runtime ps",
-    )
-    .map_err(|_| {
-        bounded_phase_error(
-            policy,
-            &policy.primary_service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_discovery_failed",
-            "bounded container command could not resolve runtime inspection",
-            None,
-        )
-    })?;
-    let capture = budget
-        .run_command(
-            &plan.repo_root,
-            plan.program.as_os_str(),
-            &plan.args,
-            None,
-            &[],
-            BoundedCommandPhase::RuntimeDiscovery,
-        )
-        .map_err(|failure| {
-            bounded_failure_error(policy, &policy.primary_service, budget, failure)
-        })?;
-    if !capture.status.success() {
-        let stdout = String::from_utf8_lossy(&capture.stdout);
-        let stderr = String::from_utf8_lossy(&capture.stderr);
-        // The engine's own answer, decoded by the crate that owns its
-        // vocabulary; this command never reads the engine's text (effigy#933).
-        if EngineAbsence::observed_in(&stdout, &stderr).is_some() {
-            return Ok(());
-        }
-        return Err(bounded_runtime_phase_error(
-            policy,
-            &policy.primary_service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_discovery_failed",
-            "runtime ps",
-            &stdout,
-            &stderr,
-            "bounded container command could not inspect running container identities",
-            capture.status.code(),
-        ));
-    }
-    let rows = effigy_containers::exec::parse_running_compose_containers(&String::from_utf8_lossy(
-        &capture.stdout,
-    ))
-    .map_err(|_| {
-        bounded_phase_error(
-            policy,
-            &policy.primary_service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_discovery_failed",
-            "bounded container command received invalid runtime identity data",
-            None,
-        )
-    })?;
-    if super::support::running_container_runtime_mismatch(repo_root, policy, &rows).is_some() {
-        return Err(bounded_phase_error(
-            policy,
-            &policy.primary_service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_identity_mismatch",
-            "bounded container command found a conflicting runtime identity",
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn refresh_workspace_for_shell(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    target_id: Option<&str>,
-    capture: CapturePolicy<'_>,
-) -> Result<(), RunnerError> {
-    if !service_requires_workspace_effigy_refresh(policy, service) {
-        return Ok(());
-    }
-    match capture {
-        CapturePolicy::Finite => {
-            ensure_workspace_effigy_available_for_policy(repo_root, policy, None)
-        }
-        CapturePolicy::Bounded(budget) => {
-            crate::runner::workspace_command::ensure_workspace_effigy_available_for_policy_bounded(
-                repo_root,
-                policy,
-                target_id.expect("bounded target"),
-                budget,
-            )
-        }
-    }
+    validate_running_container_runtime_match(repo_root, &policy)?;
+    let working_dir =
+        resolve_container_exec_working_dir_for_service(repo_root, name, &policy, &service)?;
+    Ok((policy, service, working_dir))
 }
 
 pub(super) fn maybe_refresh_workspace_effigy_for_shell(
@@ -297,23 +41,10 @@ pub(super) fn maybe_refresh_workspace_effigy_for_shell(
     policy: &EffectiveContainerPolicy,
     service: &str,
 ) -> Result<(), RunnerError> {
-    refresh_workspace_for_shell(repo_root, policy, service, None, CapturePolicy::Finite)
-}
-
-pub(super) fn maybe_refresh_workspace_effigy_for_shell_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    target_id: &str,
-    budget: &mut BoundedCommandBudget,
-) -> Result<(), RunnerError> {
-    refresh_workspace_for_shell(
-        repo_root,
-        policy,
-        service,
-        Some(target_id),
-        CapturePolicy::Bounded(budget),
-    )
+    if !service_requires_workspace_effigy_refresh(policy, service) {
+        return Ok(());
+    }
+    ensure_workspace_effigy_available_for_policy(repo_root, policy, None)
 }
 
 pub(super) fn service_requires_workspace_effigy_refresh(

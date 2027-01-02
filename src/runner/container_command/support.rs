@@ -51,10 +51,10 @@ pub(super) use runtime_commands::{
     remove_named_batch, remove_reset_volumes, run_inventory_volume_capture,
     run_runtime_volume_capture, stop_and_remove_containers_with_volumes, AnonymousVolumes,
 };
+pub(super) use runtime_identity::exec_error_means_runtime_not_running;
+#[cfg(test)]
+pub(super) use runtime_identity::running_container_runtime_mismatch;
 pub(in crate::runner) use runtime_identity::validate_running_container_runtime_match;
-pub(super) use runtime_identity::{
-    exec_error_means_runtime_not_running, running_container_runtime_mismatch,
-};
 pub(in crate::runner) use shared_compose::run_shared_service_exec_capture;
 pub(in crate::runner) use shared_services::{
     ensure_shared_services_observed, ensure_shared_services_running,

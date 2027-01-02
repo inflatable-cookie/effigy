@@ -204,17 +204,6 @@ pub(in crate::runner) fn verified_target_exec_args(
     ))
 }
 
-pub(in crate::runner) fn verified_target_exec_tail_args(
-    args: &[OsString],
-    target_id: &str,
-) -> Result<Vec<OsString>, RunnerError> {
-    Ok(native_exec_args(
-        parse_compose_exec_args(args)?,
-        target_id,
-        false,
-    ))
-}
-
 fn native_exec_args(
     parsed: ParsedComposeExec,
     target_id: &str,

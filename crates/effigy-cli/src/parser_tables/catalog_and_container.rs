@@ -315,7 +315,6 @@ fn container_argv_parses() {
                 name: Some("web".into()),
                 service: None,
                 command: Some("php artisan tinker".into()),
-                bounded: None,
             },
             Some("/tmp/repo"),
             false,

@@ -5,7 +5,6 @@ pub(in crate::runner) use super::artifact_acquisition::{
 };
 pub(super) use super::permission_prep::ensure_workspace_permissions_ready;
 pub(super) use super::publication::{
-    ensure_workspace_effigy_available_for_policy,
-    ensure_workspace_effigy_available_for_policy_bounded, ensure_workspace_provisioning_ready,
+    ensure_workspace_effigy_available_for_policy, ensure_workspace_provisioning_ready,
     publish_workspace_guest, publish_workspace_guest_in,
 };
