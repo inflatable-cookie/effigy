@@ -62,59 +62,26 @@ pub fn reconcile_observing(
     apply: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<Applied, EnvError> {
-    let mut run = EnvRun::begin(
-        ctx,
-        env,
-        Operation::Up,
-        Wait::Until(Instant::now() + GATE_WAIT),
-    )?;
-    let result = reconcile_in_owned(
-        &mut run,
-        request,
-        |_, _, _| apply(),
-        || Ok(()),
-        observe_holders,
-    );
-    let ok = result.is_ok();
-    run.finish(ok)?;
-    result
+    reconcile_using(ctx, env, request, |_| apply(), || Ok(()), observe_holders)
 }
 
-/// [`reconcile`] with the apply run's own `Run`, child effect and deadline
-/// handed to `apply`.
-///
-/// A backend effect that must spawn under retained kernel custody (a
-/// secret-bearing VM Compose launch, Tom's #534 ruling) needs the exact Env Run
-/// that already holds `Gate(Env)`: the spawned group belongs to that owner, and
-/// a second admitted run would wait on the gate this one holds. Every other
-/// apply keeps [`reconcile`] and never sees the owner.
-/// When live holders prevent the apply, `reuse` prepares the running
-/// environment under the same gate before the caller can attach to it.
-pub fn reconcile_owned(
+/// When live holders prevent applying the render, prepare reuse under the
+/// same environment gate before the caller attaches to the running stack.
+pub fn reconcile_with_reuse(
     ctx: &EnvContext<'_>,
     env: &EnvRef,
     request: Up<'_>,
-    apply: impl FnOnce(
-        &mut effigy_kernel::run::Run<'_>,
-        &effigy_kernel::ctx::EffectContext,
-        Instant,
-    ) -> Result<(), BackendError>,
+    apply: impl FnOnce(Instant) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<Applied, EnvError> {
-    reconcile_observing_owned(ctx, env, request, apply, reuse, |run| run.holders())
+    reconcile_using(ctx, env, request, apply, reuse, |run| run.holders())
 }
 
-/// [`reconcile_owned`] with the holder observation supplied, exactly as
-/// [`reconcile_observing`] does for [`reconcile`].
-pub fn reconcile_observing_owned(
+fn reconcile_using(
     ctx: &EnvContext<'_>,
     env: &EnvRef,
     request: Up<'_>,
-    apply: impl FnOnce(
-        &mut effigy_kernel::run::Run<'_>,
-        &effigy_kernel::ctx::EffectContext,
-        Instant,
-    ) -> Result<(), BackendError>,
+    apply: impl FnOnce(Instant) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<Applied, EnvError> {
@@ -124,20 +91,16 @@ pub fn reconcile_observing_owned(
         Operation::Up,
         Wait::Until(Instant::now() + GATE_WAIT),
     )?;
-    let result = reconcile_in_owned(&mut run, request, apply, reuse, observe_holders);
+    let result = reconcile_in(&mut run, request, apply, reuse, observe_holders);
     let ok = result.is_ok();
     run.finish(ok)?;
     result
 }
 
-fn reconcile_in_owned(
+fn reconcile_in(
     run: &mut EnvRun<'_>,
     request: Up<'_>,
-    apply: impl FnOnce(
-        &mut effigy_kernel::run::Run<'_>,
-        &effigy_kernel::ctx::EffectContext,
-        Instant,
-    ) -> Result<(), BackendError>,
+    apply: impl FnOnce(Instant) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<Applied, EnvError> {
@@ -170,7 +133,7 @@ fn reconcile_in_owned(
         reuse().map_err(EnvError::Backend)?;
         return Ok(Applied::HeldByRuns(holders));
     }
-    run.apply_owned(
+    run.apply_backend(
         request.backend,
         request.project,
         Instant::now() + super::reconcile::RUN_BUDGET,

@@ -803,7 +803,7 @@ pub(in crate::runner) fn signal_owner(record: &RunRecord) -> bool {
 }
 
 /// Acknowledge verified-dead `closed` + `incomplete` residue on a durable run
-/// through the kernel store, removing any orphaned temporary interpolation file.
+/// through the kernel store.
 pub(in crate::runner) fn acknowledge_run(
     record: &RunRecord,
 ) -> Result<effigy_kernel::run::AcknowledgeOutcome, RunnerError> {
@@ -821,14 +821,10 @@ pub(in crate::runner) fn acknowledge_run(
     }
     let root = effects_for_record(record)?;
     let cx = kernel::effects();
-    let effigy_home = effigy_containers::effigy_home()
-        .or_else(|| kernel::state_home_path().map(|home| home.join(".effigy")));
-    effigy_kernel::run::acknowledge_residue(&cx, &root, record.id, effigy_home.as_deref()).map_err(
-        |error| match error {
-            effigy_kernel::run::RunError::Refused(detail) => RunnerError::task_invocation(detail),
-            other => RunnerError::task_invocation(other.to_string()),
-        },
-    )
+    effigy_kernel::run::acknowledge_residue(&cx, &root, record.id).map_err(|error| match error {
+        effigy_kernel::run::RunError::Refused(detail) => RunnerError::task_invocation(detail),
+        other => RunnerError::task_invocation(other.to_string()),
+    })
 }
 
 /// Bound for one journal poll while following or stopping: one cheap read of

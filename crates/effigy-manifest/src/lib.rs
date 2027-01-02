@@ -77,6 +77,7 @@ pub use config_sections::{
     ManifestSecretsVaultConfig, ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount,
     ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
     ManifestTaskDefaultsConfig, ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
+    DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
 };
 pub use execution_binding::{
     resolve_task_execution_binding, resolve_task_execution_binding_from_parts,
@@ -413,6 +414,31 @@ impl TaskManifest {
                             path: manifest_path.to_path_buf(),
                             detail: format!(
                                 "[containers.{container_name}].workspace_source must be `checkout` or `staged`; got `{source}`"
+                            ),
+                        });
+                    }
+                }
+                if let Some(dir) = container
+                    .secrets
+                    .as_ref()
+                    .and_then(|secrets| secrets.runtime_dir.as_deref())
+                {
+                    let dir = dir.trim();
+                    if !dir.starts_with('/')
+                        || dir
+                            .chars()
+                            .any(|ch| ch.is_control() || matches!(ch, ':' | '$'))
+                        || !std::path::Path::new(dir)
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::Normal(_)))
+                        || std::path::Path::new(dir)
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir)
+                    {
+                        return Err(ManifestError::Compose {
+                            path: manifest_path.to_path_buf(),
+                            detail: format!(
+                                "[containers.{container_name}.secrets].runtime_dir must be an absolute container directory without `..`, a colon or interpolation"
                             ),
                         });
                     }

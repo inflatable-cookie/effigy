@@ -24,13 +24,11 @@ pub(super) fn prepare_runtime_mounts_stage(
 pub(super) fn run_runtime_compose_up_stage(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    env: &[(String, std::ffi::OsString)],
     run_compose: impl FnOnce(
         &Path,
         &EffectiveContainerPolicy,
         &[std::ffi::OsString],
         &str,
-        &[(String, std::ffi::OsString)],
     ) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
     run_compose(
@@ -38,7 +36,6 @@ pub(super) fn run_runtime_compose_up_stage(
         policy,
         &compose_up_args(policy),
         "docker compose up",
-        env,
     )
     .map_err(|error| {
         RunnerError::task_invocation(format!(

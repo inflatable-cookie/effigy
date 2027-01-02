@@ -5,20 +5,17 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 #[test]
-fn owned_apply_borrows_the_same_gated_run_and_original_deadline() {
+fn backend_apply_keeps_the_environment_gate_and_original_deadline() {
     let fixture = home();
     let state = root(fixture.path());
     let ctx = EnvContext::new(&state, CancelToken::default()).unwrap();
     let stack = env("stack");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut env_run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
-    let expected_run = env_run.run.id();
     let mut called = false;
-    let outcome = env_run.apply_owned(&selection(), PROJECT, deadline, |run, effect, until| {
+    let outcome = env_run.apply_backend(&selection(), PROJECT, deadline, |until| {
         called = true;
-        assert_eq!(run.id(), expected_run);
         assert_eq!(until, deadline);
-        assert!(effect.operation().check("owned apply").is_ok());
         assert!(
             !effigy_kernel::store::in_transaction(),
             "backend I/O must not span a journal transaction"
@@ -35,7 +32,7 @@ fn owned_apply_borrows_the_same_gated_run_and_original_deadline() {
 }
 
 #[test]
-fn owned_apply_never_runs_after_the_original_deadline() {
+fn backend_apply_never_runs_after_the_original_deadline() {
     let fixture = home();
     let state = root(fixture.path());
     let ctx = EnvContext::new(&state, CancelToken::default()).unwrap();
@@ -43,7 +40,7 @@ fn owned_apply_never_runs_after_the_original_deadline() {
     let deadline = Instant::now();
     let mut env_run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
     let mut called = false;
-    let result = env_run.apply_owned(&selection(), PROJECT, deadline, |_, _, _| {
+    let result = env_run.apply_backend(&selection(), PROJECT, deadline, |_| {
         called = true;
         Ok(())
     });
@@ -56,7 +53,7 @@ fn owned_apply_never_runs_after_the_original_deadline() {
 }
 
 #[test]
-fn owned_apply_effect_context_expires_at_earlier_request_deadline() {
+fn backend_apply_keeps_earlier_request_deadline_and_preserves_failure() {
     let fixture = home();
     let state = root(fixture.path());
     let ctx = EnvContext::new(&state, CancelToken::default()).unwrap();
@@ -64,14 +61,9 @@ fn owned_apply_effect_context_expires_at_earlier_request_deadline() {
     let mut env_run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut entered = false;
-    let result = env_run.apply_owned(&selection(), PROJECT, deadline, |_, effect, until| {
+    let result = env_run.apply_backend(&selection(), PROJECT, deadline, |until| {
         entered = true;
         assert_eq!(until, deadline);
-        assert!(matches!(effect.operation().deadline(), effigy_kernel::ctx::Deadline::At(actual) if actual == deadline));
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(effect.operation().check("backend apply").is_err());
         assert!(ctx.cx.operation().check("parent still live").is_ok());
         Err(BackendError::Uncertain("timed out while applying".into()))
     });
@@ -91,7 +83,7 @@ fn owned_apply_effect_context_expires_at_earlier_request_deadline() {
 }
 
 #[test]
-fn owned_apply_uncertainty_never_replays_the_callback() {
+fn backend_apply_uncertainty_never_replays_the_callback() {
     let fixture = home();
     let state = root(fixture.path());
     let ctx = EnvContext::new(&state, CancelToken::default()).unwrap();
@@ -99,7 +91,7 @@ fn owned_apply_uncertainty_never_replays_the_callback() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut env_run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
     let mut calls = 0;
-    let first = env_run.apply_owned(&selection(), PROJECT, deadline, |_, _, _| {
+    let first = env_run.apply_backend(&selection(), PROJECT, deadline, |_| {
         calls += 1;
         Err(BackendError::Uncertain("backend apply unsettled".into()))
     });
@@ -108,7 +100,7 @@ fn owned_apply_uncertainty_never_replays_the_callback() {
         Err(EnvError::Backend(BackendError::Uncertain(_)))
     ));
     assert!(env_run
-        .apply_owned(&selection(), PROJECT, deadline, |_, _, _| {
+        .apply_backend(&selection(), PROJECT, deadline, |_| {
             calls += 1;
             Ok(())
         })
@@ -137,17 +129,12 @@ fn interrupted_up_keeps_an_unknown_apply_outcome_without_replaying_it() {
         let fake = Fake::with_log(Some(path.join("backend-calls")));
         let mut run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
         std::fs::write(path.join("run"), run.id().to_string()).unwrap();
-        run.apply_owned(
-            &selection(),
-            PROJECT,
-            Instant::now() + RUN_BUDGET,
-            |_, _, _| {
-                fake.apply()?;
-                nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGKILL)
-                    .unwrap();
-                panic!("fault child survived SIGKILL");
-            },
-        )
+        run.apply_backend(&selection(), PROJECT, Instant::now() + RUN_BUDGET, |_| {
+            fake.apply()?;
+            nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGKILL)
+                .unwrap();
+            panic!("fault child survived SIGKILL");
+        })
         .unwrap();
         panic!("apply did not reach the interruption");
     }
@@ -285,12 +272,9 @@ fn legacy_apply_journal_opens_with_creation_evidence() {
     permit
         .completed(&ticket, effigy_kernel::outcome::RequiredObligation::Applied)
         .unwrap();
-    run.apply_owned(
-        &selection(),
-        PROJECT,
-        Instant::now() + RUN_BUDGET,
-        |_, _, _| panic!("the completed legacy apply must not be replayed"),
-    )
+    run.apply_backend(&selection(), PROJECT, Instant::now() + RUN_BUDGET, |_| {
+        panic!("the completed legacy apply must not be replayed")
+    })
     .unwrap();
     let id = run.id();
     run.finish(true).unwrap();

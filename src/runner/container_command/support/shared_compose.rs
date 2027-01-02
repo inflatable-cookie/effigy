@@ -17,8 +17,6 @@ use effigy_containers::{
 
 use crate::runner::container_command::RunnerError;
 
-use super::runtime_commands::format_args;
-
 pub(super) fn shared_compose_args<'a>(
     service: &effigy_containers::SharedServiceBinding,
     tail: impl IntoIterator<Item = &'a str>,
@@ -62,26 +60,9 @@ fn shared_compose_invocation_plan(
         .interrupt_policy(ContainerInterruptPolicy::Forward);
     let mut detection = ContainerBackendDetection::from_env_and_path();
     detection.backend_override = Some(backend);
-    let mut plan = ContainerManager::defaults()
+    ContainerManager::defaults()
         .compose_invocation_plan(&request, &detection, profile, args, action, label)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    // A VM-hosted backend cannot inherit the host environment, so the shared
-    // transform names the Compose interpolation file its VM can read.
-    plan.args = effigy_containers::policy::render::compose_invocation_args(
-        plan.program.as_ref(),
-        &plan.args,
-        &[],
-    )
-    .map_err(|error| RunnerError::TaskCommandLaunch {
-        command: format!(
-            "{label} ({} {})",
-            plan.program.to_string_lossy(),
-            format_args(&plan.args)
-        ),
-        error,
-    })?
-    .args;
-    Ok(plan)
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))
 }
 
 /// Run one shared-service Compose subcommand through the bounded capture

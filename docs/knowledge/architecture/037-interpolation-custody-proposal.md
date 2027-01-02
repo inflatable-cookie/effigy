@@ -1,5 +1,8 @@
 # Proposed interpolation custody and recovery design
 
+Historical design for the retired Compose environment-file route. Current
+container delivery is documented in [contract 006](../contracts/006-compose-backend-compatibility.md).
+
 This describes the guarded retained path and its recovery limits for independent
 security review. The kernel has no Discard mode: the unused one was removed in
 effigy#1470. This design extends the current

@@ -89,7 +89,7 @@ default and now fail with the declaring file and line. Existing vaults and
 | Target | Injected into |
 |---|---|
 | `tasks` | task process environments |
-| `containers` | container runtime delivery (`compose` env by default, or runtime files when the container config opts into that mode) |
+| `containers` | private runtime files in the primary service's secret directory |
 | `rhai` | Rhai scripts via `secrets::get(name)` |
 | `deploy` | deploy provider package Rhai scripts |
 | `artifacts` | artifact workflow Rhai scripts |
@@ -381,8 +381,8 @@ existing stack.
 
 If a retargeted key is still in Effigy's staged host runtime files, reapply
 refuses and shows how to stop the old stack and clear the files. A live holder
-can also keep a service running with the environment it received at startup,
-so finish the affected sessions before tearing it down.
+can also keep a service running with values it read at startup, so finish the
+affected sessions before tearing the stack down.
 
 Read-only checks (`status`, `logs`, `stats`), exec/shell against an
 already running runtime, `down`, and `reset` do not unlock the vault. Reset
@@ -415,49 +415,30 @@ empty `runtime.env`/`runtime.json` is never written silently: a bring-up that
 delivered nothing leaves the files alone instead of replacing them with an
 empty file the service reads as "no secrets configured".
 
-By default, Effigy passes those values through the compose process environment.
-On Colima, Compose runs inside the VM and never inherits that environment, so
-Effigy writes the forwarded values to a per-invocation interpolation file under
-`<effigy state home>/compose-env/` and names it with `--env-file`. Each such
-launch runs under a retained kernel Run: the file stays in kernel custody until
-the exact Compose group has provably closed, and only then is it removed. A
-launch that cannot be admitted as a Run refuses before it starts, naming why.
-
-That directory can keep crash residue: a `compose-<32 hex>.env` file, a
-`.rm-<32 hex>` quarantine name from an interrupted removal, or a legacy
-`<16 hex>.env` file from an older Effigy. Effigy reports the count once —
-`N Compose interpolation file(s) … are left in place` — and never blocks a
-launch or deletes one on its own, because a free file lock does not prove the
-Compose group behind a file has closed. To clear them by hand, first make sure
-no Effigy Compose invocation is running against that state home (no
-`effigy container up`, `effigy dev` or task apply is active on this host), then
-delete the individual files you recognise:
-
-```sh
-ls -la "$HOME/.effigy/compose-env"
-rm "$HOME/.effigy/compose-env/compose-<32 hex>.env"
-```
-
-List before deleting: a name removed while an invocation is live makes that
-invocation fail to read its file. Deleting a file that is not crash residue is
-outside what Effigy can help you decide.
-
-Bundles and repos that need a tighter runtime contract can opt a container into
-runtime-file delivery:
+Effigy delivers container secrets as files. Remove
+`delivery = "compose-env"` from older manifests and switch applications that
+read Compose-injected variables to reading `runtime.json` or sourcing
+`runtime.env`. The default directory is `/run/effigy/secrets`. To use a different
+directory or let deferred processes source the env file, set those options in
+the container's secrets table.
 
 ```toml
 [containers.web.secrets]
-delivery = "runtime-files"
 runtime_dir = "/run/effigy/secrets"
 source_for_deferrals = true
 ```
+
+`delivery = "runtime-files"` is also accepted.
 
 For generated stacks, Effigy stages `runtime.env` and `runtime.json` before
 Compose starts the primary service. It mounts the staged directory read-only at
 `runtime_dir`, so startup readers see the values and container restarts retain
 them. The host directory is `.effigy/runtime/secrets/<environment>/` with mode
 `0700`; the files have mode `0600`. Compose contains the mount path, never the
-secret values. Teardown removes the staged files. The container user must map
+secret values. Generated sibling services that bind the checkout receive an
+empty mount over the staging directory. Custom Dockerfiles that copy the
+checkout into an image must exclude `.effigy/runtime/secrets/` from their build
+context. Teardown removes the staged files. The container user must map
 to the host UID that owns them; the bundled PHP workspace sets `dev` to that
 UID. Custom images and runtime UID mappings must provide equivalent access.
 
@@ -472,6 +453,12 @@ tmpfs runtime directory, so delivery may need to run again.
 Effigy supplies generic runtime files; a bundle or catalog wires them into its
 application. For example, PHP can use a request-time bootstrap to read
 `runtime.json`, while deferred processes can source `runtime.env`.
+
+Run `effigy doctor` to count files left by older versions in
+`~/.effigy/compose-env/`. Those files can contain plaintext. Once all older
+Effigy and Compose invocations using that home have finished, verify that the
+directory belongs to you and remove its leftovers by hand. The doctor finding
+includes the directory and the removal command.
 
 Repo `.env` files can still carry non-secret local overrides. Runtime-file
 delivery is for the sensitive values declared under `[secrets]`.

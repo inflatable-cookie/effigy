@@ -1884,12 +1884,7 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
     let human_text =
         acknowledge(directory.path(), &human_id.to_string(), false).expect("human acknowledge");
     assert!(human_text.contains("residue acknowledged"), "{human_text}");
-    assert!(
-        human_text.contains("warning: skipped interpolation cleanup for"),
-        "{human_text}"
-    );
-    assert!(human_text.contains("compose-env"), "{human_text}");
-    assert!(human_text.contains("pending"), "{human_text}");
+    assert!(human_text.contains("effigy doctor"), "{human_text}");
     assert!(unbound_file.exists());
 
     let json_id = stage_pending_run("ack-pending-json");
@@ -1900,18 +1895,15 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
         .as_array()
         .expect("skipped array");
     assert_eq!(skipped.len(), 1, "{payload:?}");
-    assert!(
-        skipped[0]["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("compose-env")),
-        "{payload:?}"
+    assert_eq!(
+        payload["removed_interpolation_files"],
+        serde_json::json!([])
     );
-    assert!(
-        skipped[0]["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("pending")),
-        "{payload:?}"
-    );
+    assert!(skipped[0]["path"].is_null(), "{payload:?}");
+    assert!(skipped[0]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("effigy doctor")));
+    assert!(unbound_file.exists());
 
     // Finding 3: foreground vs terminal-marker refusal wording.
     let fg_target = target(directory.path(), "ack-fg-vs-terminal");

@@ -334,15 +334,8 @@ fn optional_only_resolution_pty_helper() {
     }
     let root = PathBuf::from(std::env::var(FIXTURE_ROOT).expect("the fixture root"));
     crate::runner::secret_session::forget_session_passphrase_for_tests();
-    let policy = match crate::runner::test_support::load_fixture_policy(&root, Some("web")) {
-        Ok(policy) => policy,
-        Err(error) => {
-            eprintln!("cannot load the fixture container policy: {error}");
-            finish(1);
-        }
-    };
     let runtime = crate::runner::container_command::secret_env::resolve_container_secret_runtime(
-        &root, &policy, false,
+        &root, false,
     );
     match runtime {
         Ok(runtime) => {
@@ -620,9 +613,6 @@ compose_file = "docker-compose.yml"
 primary_service = "app"
 project_name = "pty-prep"
 working_dir = "/workspace"
-
-[containers.web.secrets]
-delivery = "compose-env"
 "#,
     )
     .expect("write the fixture manifest");

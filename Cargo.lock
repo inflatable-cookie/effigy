@@ -1208,7 +1208,6 @@ dependencies = [
  "effigy-test-support",
  "effigy-ui",
  "libc",
- "nix 0.32.0",
  "proc-macro2",
  "rusqlite",
  "serde",

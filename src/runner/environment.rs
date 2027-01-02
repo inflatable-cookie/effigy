@@ -313,9 +313,8 @@ pub(in crate::runner) fn task_retention() -> Retention {
 /// `compose up -d --remove-orphans`, from which Compose recreates only the
 /// services whose rendered configuration changed.
 ///
-/// Production bring-ups use [`reconcile_owned`], which hands the apply the Env
-/// Run it must spawn under (effigy#1003). This plain form stays for fixtures
-/// whose apply starts no retained child.
+/// Production bring-ups also check staged secrets under the gate and supply
+/// a callback for reusing a held environment.
 #[cfg(test)]
 pub(in crate::runner) fn reconcile(
     repo_root: &Path,
@@ -336,20 +335,12 @@ pub(in crate::runner) fn reconcile(
     finish_reconcile(policy, &env, outcome)
 }
 
-/// [`reconcile`] for an apply that must spawn under the reconcile run's own
-/// retained custody: a secret-bearing VM Compose launch (Tom's #534 ruling,
-/// effigy#1003). The closure receives the exact `Run` that holds `Gate(Env)`,
-/// the child effect that bounds the apply and that deadline, so the Compose
-/// child belongs to the same owner as the transition that started it.
-pub(in crate::runner) fn reconcile_owned(
+/// Apply or refresh a held environment under its gate.
+pub(in crate::runner) fn reconcile_with_reuse(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     retention: Retention,
-    apply: impl FnOnce(
-        &mut effigy_kernel::run::Run<'_>,
-        &effigy_kernel::ctx::EffectContext,
-        Instant,
-    ) -> Result<(), BackendError>,
+    apply: impl FnOnce(Instant) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<BringUp, RunnerError> {
     bringup_counts::bump(bringup_counts::Count::Reconcile);
@@ -372,11 +363,11 @@ pub(in crate::runner) fn reconcile_owned(
             BackendError::NotStarted(message)
         })
     };
-    let outcome = engine::reconcile_owned(
+    let outcome = engine::reconcile_with_reuse(
         &ctx,
         &env,
         up(policy, &backend, retention),
-        |run, effect, deadline| {
+        |deadline| {
             check_staged_secrets()?;
             // Q-011 permits ordinary applies when holders are unreadable, but
             // a workspace with named volumes may need an automatic recreation.
@@ -395,7 +386,7 @@ pub(in crate::runner) fn reconcile_owned(
             }
             prepare_isolated_mount_points(repo_root, policy)
                 .map_err(|error| BackendError::Failed(error.to_string()))?;
-            apply(run, effect, deadline)
+            apply(deadline)
         },
         || {
             check_staged_secrets()?;
@@ -1908,8 +1899,8 @@ mod tests {
         assert_eq!(parsed["acknowledged"], true);
         assert_eq!(parsed["run"], run_id_str);
         assert!(
-            !file_path.exists(),
-            "orphaned compose-env file should be cleaned on acknowledgement"
+            file_path.exists(),
+            "the legacy compose-env file stays for manual cleanup"
         );
 
         // Both `container down` and subsequent `container up` are now unblocked.

@@ -372,8 +372,8 @@ unproven. It leaves the exit code and signal empty. Either custodian may
 upgrade a parked `unknown`/`incomplete` row to `interrupted`/`complete`
 after proving closure. The guard writes `released`/`complete` when it
 honours a verified explicit release. Other existing terminal rows are kept.
-Every clean guard close sends `Finish`, even when the run retained no
-interpolation files. The owner then writes the terminal row and sends a
+Every clean guard close sends `Finish`. The owner then writes the terminal
+row and sends a
 separate terminal-commit marker; the sentinel keeps its gates until that
 marker. When cleanup is complete but the row cannot be written, an explicit
 no-row close resolves the terminal obligation. EOF before either resolution is
@@ -864,16 +864,12 @@ pub fn read_record<T: Record>(cx: &ObserveContext, dir: &DirFd, name: &FileName)
     -> Observed<T>;                    // never a default value
 ```
 
-Regular backend output and interpolation-cache retirement use the same record
-boundary: `open_output(cx, guard, dir, name)` checks an operator-owned private,
-single-link regular file before truncating it, and `remove_record_as` verifies a
-regular entry before unlinking it. Both require host effects and a store gate;
-the caller retains the gate until child output descriptors close. Replacement
-of a retained output tail or interpolation set uses `atomic_replace`. These
-file operations open no database and create no run-history index. A private
-interpolation cache uses `Gate::files` in its own directory: the same stable
-inode locks and identity diagnostics, with only store-file authority and no
-machine journal initialization. Checkout backend logs use their checkout gate.
+Regular backend output uses the checkout store gate.
+`open_output(cx, guard, dir, name)` checks an operator-owned private, single-link
+regular file before truncating it. The caller holds the gate until the child
+output descriptors close. Tail replacement uses `atomic_replace` and
+`remove_record_as` verifies the entry before unlinking it. These file operations
+open no database and create no run-history index.
 
 SQLite settings: `journal_mode=WAL` (persistent), `synchronous=FULL`,
 `foreign_keys=ON`, `journal_size_limit` = 16 MiB and `wal_autocheckpoint` = 1024
@@ -1126,10 +1122,11 @@ bounded observations. History never stands in for current state.
   `effigy run acknowledge <RUN_ID>`. `effigy run acknowledge <RUN_ID>` verifies
   the run is `closed`, `incomplete`, and unacknowledged, re-checks that every
   recorded owner, supervisor, sentinel, and residue effect PID/group is dead
-  (refusing by PID and signalling nothing if anything is alive), cleans any
-  orphaned interpolation file once verified unheld, and records `runs.residue_ack`
-  through the kernel store. With an acknowledgement `begin` admits, touches
-  nothing, and the residue stays listed and retried.
+  (refusing by PID and signalling nothing if anything is alive), and records
+  `runs.residue_ack` through the kernel store. With an acknowledgement `begin`
+  admits and the residue stays listed. The reader retains support for legacy
+  Compose interpolation receipts, including their process identities. The
+  acknowledgement leaves the files for manual cleanup through `effigy doctor`.
 
 ### 5.7 `OwnedProcess` and `SignalRouter`
 
@@ -1310,8 +1307,8 @@ SIGINT and SIGHUP stay ignored, because a terminal delivers them to the whole
 foreground group where the anchor is only the group's evidence.
 A recoverable checkout settlement keeps the live process core in its Run
 through an unresolved disposition or lost settlement response, so the returned
-owner can retry with the same in-process custody. This does not itself bind an
-interpolation file or prove group closure after owner loss.
+owner can retry with the same in-process custody. After owner loss the
+successor must prove group closure from the available evidence.
 
 Settlement stops the workload and verifies group closure before retiring the
 anchor. If SIGTERM removes the anchor while workload members remain, its
@@ -3038,7 +3035,7 @@ workspace is admitted:
   one mounted anywhere but the masked checkout mount, a second source for one
   guest path, an entry whose source cannot be proven, and anything overlapping
   the guest's `/run/effigy` store are refused by name. The sole exception is
-  the configured `runtime-files` secrets mount: its target must be
+  the runtime secrets mount: its target must be
   `/run/effigy/secrets`, its source the checkout's
   `.effigy/runtime/secrets/<container>` (and not a dangling symlink), and its
   mount read-only.

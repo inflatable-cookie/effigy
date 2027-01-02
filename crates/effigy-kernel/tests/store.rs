@@ -1853,25 +1853,3 @@ fn store_checked_output_and_cache_retirement_refuse_aliases_before_effects() {
     assert!(open_output(&cx, &guard, &dir, &name).is_err());
     assert_eq!(std::fs::read(&victim).unwrap(), b"must survive");
 }
-
-#[test]
-fn store_private_file_mutex_keeps_the_stable_inode_without_a_database() {
-    let home = home();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let cx = effects(EffectClass::Mutate);
-    let dir = DirFd::open(home.path()).unwrap();
-    let held = Gate::files(&cx, &dir, "interpolation", Wait::FailFast).unwrap();
-    assert!(matches!(
-        Gate::files(&cx, &dir, "interpolation", Wait::FailFast),
-        Err(GateError::Busy { .. })
-    ));
-    assert!(!home.path().join(".effigy").exists());
-    assert!(!home.path().join("kernel.db").exists());
-    drop(held);
-    drop(Gate::files(&cx, &dir, "interpolation", Wait::FailFast).unwrap());
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(matches!(
-        Gate::files(&cx, &dir, "interpolation", Wait::FailFast),
-        Err(GateError::Untrusted { .. })
-    ));
-}

@@ -8,8 +8,7 @@ use effigy_cli::TaskInvocation;
 use effigy_core::container_detection::{detect_container, ContainerVerdict};
 use effigy_core::shell::{shell_quote, with_local_node_bin_path};
 use effigy_manifest::{
-    load_task_manifest, ManifestContainerSecretDelivery, ManifestTask, ManifestTaskRunIn,
-    TaskManifest, TASK_MANIFEST_FILE,
+    load_task_manifest, ManifestTask, ManifestTaskRunIn, TaskManifest, TASK_MANIFEST_FILE,
 };
 use effigy_runtime_plan::{RuntimeActivationPlan, RuntimeActivationRoute};
 
@@ -403,15 +402,10 @@ fn local_container_secret_runtime_env_path(
     let name = name.as_ref().or(containers.default.as_ref())?;
     let config = containers.environments.get(name)?;
     let secrets = config.secrets.as_ref()?;
-    if secrets.delivery != Some(ManifestContainerSecretDelivery::RuntimeFiles)
-        || !secrets.source_for_deferrals.unwrap_or(false)
-    {
-        return None;
-    }
     secrets
-        .runtime_dir
-        .as_ref()
-        .map(|dir| format!("{dir}/runtime.env"))
+        .source_for_deferrals
+        .unwrap_or(false)
+        .then(|| format!("{}/runtime.env", secrets.runtime_dir()))
 }
 
 fn should_run_container_deferral_locally(

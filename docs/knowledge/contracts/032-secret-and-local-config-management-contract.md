@@ -374,11 +374,16 @@ Injection rules:
   key, the reason and the fix, and recorded under `warnings` in the bring-up's
   JSON envelope; required keys still fail the bring-up, and no bring-up writes
   an empty runtime secret file
-- generated runtime-file delivery stages owner-only files under the ignored
-  `.effigy/runtime/secrets/<environment>/` before Compose starts, and mounts
-  that directory read-only at the configured runtime path. Refreshes replace
-  the files, restarts retain them, and teardown removes them. Secret values
-  never enter generated Compose
+- container secrets use runtime files. Omit `delivery` or set
+  `delivery = "runtime-files"`. Manifest loading refuses `"compose-env"`.
+  Generated stacks stage owner-only files under the ignored
+  `.effigy/runtime/secrets/<environment>/` before Compose starts and mount the
+  directory read-only into the primary service. The default destination is
+  `/run/effigy/secrets`. Refresh replaces the files, restarts retain them, and
+  teardown removes them. Secret values stay out of Compose and its process
+  environment
+- `effigy doctor` counts legacy files in `~/.effigy/compose-env/` by directory
+  entry. Operators remove the files after any older invocation has stopped
 - container operations unlock `targets = ["containers"]` values only when the
   selected operation starts a runtime (`container up`); read, exec, logs,
   stats, reset, and teardown stay secret-free. Reset tears down runtime

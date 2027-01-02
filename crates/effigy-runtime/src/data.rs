@@ -1017,15 +1017,13 @@ where
         services: Vec::new(),
         compose_files_override: None,
     };
-    effigy_containers::exec::run_compose_up_with_env_owner(
+    effigy_containers::exec::run_compose_up(
         repo_root,
         &policy,
         &up_request,
         "docker compose up",
-        &[],
         None,
         &mut |_| {},
-        None,
         None,
     )
     .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;

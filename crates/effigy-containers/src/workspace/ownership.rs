@@ -507,8 +507,8 @@ mod tests {
     use crate::policy::model::{EffectiveComposeSource, EffectiveContainerPolicy};
     use effigy_catalog::volumes::ManagedVolume;
     use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerSecretDelivery,
-        ManifestContainerShutdownMode, ManifestContainerStartup,
+        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+        ManifestContainerStartup,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -560,7 +560,6 @@ mod tests {
             pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
-            secret_delivery: ManifestContainerSecretDelivery::ComposeEnv,
             secret_runtime_dir: None,
             source_secret_runtime_for_deferrals: false,
             workspace_user: Some("dev".to_owned()),

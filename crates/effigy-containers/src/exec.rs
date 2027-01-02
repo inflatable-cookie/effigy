@@ -13,14 +13,13 @@ pub(crate) use participation::docker_config_current_context;
 #[path = "exec/exit141_tests.rs"]
 mod exit141_tests;
 #[cfg(all(test, unix))]
-#[path = "exec/tests/interpolation.rs"]
-mod interpolation_tests;
-#[cfg(all(test, unix))]
 #[path = "exec/name_store_tests.rs"]
 mod name_store_tests;
 mod process;
-mod retained;
 mod volume_ownership;
+#[cfg(any(test, feature = "test-support"))]
+pub use process::capture_test_clock;
+pub(crate) use process::error_is_timeout;
 pub use volume_ownership::{
     declared_persistent_volumes, ensure_borrowed_data_volumes,
     ensure_borrowed_data_volumes_with_dispositions, remove_managed_reset_volumes,
@@ -28,13 +27,6 @@ pub use volume_ownership::{
     verify_compose_volume_reuse_with_policy, verify_reset_volumes, RenderedVolumeOwnership,
     UpVolumeDisposition, UpVolumeEntry, UpVolumeOwnership, VolumeReusePolicy,
 };
-#[cfg(all(test, unix))]
-#[path = "exec/retained_tests.rs"]
-mod retained_tests;
-#[cfg(any(test, feature = "test-support"))]
-pub use process::capture_test_clock;
-pub(crate) use process::error_is_timeout;
-pub use retained::RetainedComposeOwner;
 
 pub use colima_runtime::{
     acquire_colima_profile_bringup_guard, colima_advice_mode, colima_is_running,
@@ -58,7 +50,7 @@ pub use colima_runtime::{
 };
 pub use compose_ops::{
     compose_ps_for_policy, prepare_compose_logs_command, run_compose_exec_for_policy,
-    run_compose_logs_for_policy, run_compose_up_with_env_owner, run_compose_up_with_volumes,
+    run_compose_logs_for_policy, run_compose_up, run_compose_up_with_volumes,
     shutdown_container_with_progress, shutdown_timeout_for_policy, ComposeUpRequest,
     VolumeAdmissionCallback,
 };
@@ -85,10 +77,8 @@ pub use implementation::{
     list_running_compose_containers_for_profile,
     list_running_compose_containers_for_project_with_deadline,
     list_running_compose_containers_profiled, owned_service_listing_args, run_backend_invocation,
-    run_backend_invocation_until, run_compose_capture, run_compose_capture_with_env,
-    run_compose_capture_with_env_owner, run_compose_invocation_capture,
-    run_compose_invocation_capture_with_env, run_compose_invocation_streaming_with_env,
-    run_compose_invocation_streaming_with_env_owner, run_docker_capture, set_restart_policy,
+    run_backend_invocation_until, run_compose_capture, run_compose_capture_until,
+    run_compose_invocation_capture, run_docker_capture, set_restart_policy,
     shared_project_containers, shared_render_identity, shutdown_container,
     shutdown_container_with_options, verify_owned_running_compose_identities,
     verify_owned_running_compose_rows, ContainerExecError, OwnershipContext,

@@ -365,7 +365,7 @@ const GUEST_PRIVATE_ROOT: &str = "/run/effigy";
 /// secrets mount may target (§8.2). Other descendants (`/run/effigy/bin`,
 /// `/run/effigy/context`, `/run/effigy/context.json`, etc.) stay reserved for
 /// Effigy's guest runtime.
-pub(super) const GUEST_RUNTIME_SECRETS_TARGET: &str = "/run/effigy/secrets";
+pub(super) use effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR as GUEST_RUNTIME_SECRETS_TARGET;
 
 /// Empty read-only masks over the host-only checkout families (§8.2).
 ///

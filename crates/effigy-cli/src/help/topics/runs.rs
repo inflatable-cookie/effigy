@@ -16,7 +16,7 @@ const RUNS_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "`run logs --follow` ends when the run settles. Resume a lost follow with the byte offsets you already received; expired bytes are reported, never skipped.",
         "`run stop` asks the run's owner to stop through the kernel journal; the owner stops the task's whole process group and settles the run.",
         "`run release` re-inventories a parked sentinel's process group with the same membership the sentinel uses. An empty group asks that sentinel to drop its gates and record `released`; a live member is named and nothing is signalled.",
-        "`run acknowledge` verifies that a `closed` run with `incomplete` cleanup has no remaining live processes or groups, removes any orphaned interpolation file it owned, and records `residue_ack` so subsequent runs on that owner can proceed.",
+        "`run acknowledge` verifies that a `closed` run with `incomplete` cleanup has no remaining live processes or groups and records `residue_ack` so subsequent runs on that owner can proceed. `doctor` reports leftover files from retired Compose environment delivery.",
     ],
     usage: text_lines![
         "effigy runs [--limit <N>] [--all] [--json]",

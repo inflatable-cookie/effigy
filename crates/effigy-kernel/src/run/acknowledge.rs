@@ -4,28 +4,23 @@
 //! Nothing here signals a process. Every recorded identity (`owner_identity`,
 //! `sentinel_identity`, `supervisor_identity`) and every residue effect's
 //! `identity`, `anchor`, and `pgid` group inventory must be positively dead
-//! before any orphaned interpolation file is removed and `runs.residue_ack` is
-//! recorded.
+//! before `runs.residue_ack` is recorded.
 
 use super::*;
 use crate::ctx::Capability;
 use crate::ident::{self, ProcessIdentity, ProcessState};
-pub use crate::interpolation::SkippedInterpolationCleanup;
-use crate::interpolation::{check_pending_compose_env, DeadInterpolationCleanup};
 use crate::observe::Observed;
 use crate::store::BusyWait;
 use crate::supervise::park;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AcknowledgeOutcome {
     pub run: RunId,
     pub acknowledged_at_ms: i64,
-    pub removed_interpolation_files: Vec<PathBuf>,
-    pub skipped_interpolation_files: Vec<SkippedInterpolationCleanup>,
+    pub legacy_interpolation_recorded: bool,
 }
 
 struct StoredRunRow {
@@ -47,13 +42,11 @@ enum IdentityLiveness {
 
 /// Verify that `id` is `closed` with `incomplete` cleanup and unacknowledged
 /// residue, re-verify that every recorded process and process group is dead,
-/// clean up any orphaned interpolation files owned by dead processes, and
-/// record `runs.residue_ack` through the kernel store.
+/// and record `runs.residue_ack` through the kernel store.
 pub fn acknowledge_residue(
     cx: &EffectContext,
     root: &StateRoot,
     id: RunId,
-    effigy_home: Option<&Path>,
 ) -> Result<AcknowledgeOutcome, RunError> {
     cx.require(Capability::AdapterEffect)
         .map_err(|_| RunError::refused("acknowledgement requires Mutate"))?;
@@ -84,8 +77,13 @@ pub fn acknowledge_residue(
     let mut live_pids = BTreeSet::new();
     let mut unproven = Vec::new();
     let mut pgids = Vec::new();
-    let mut interpolations = Vec::new();
-    let mut has_pending_prelaunch_interpolation = false;
+    let legacy_interpolation_recorded = effects.iter().any(|effect| {
+        effect.spec.payload.get("interpolation_prelaunch_v1") == Some(&Value::Bool(true))
+            || effect.receipt.as_ref().is_some_and(|receipt| {
+                receipt.get("interpolation_v1").is_some()
+                    || receipt.get("interpolation_pending_v1").is_some()
+            })
+    });
     let current_boot = ident::boot_identity().verified().cloned();
 
     for identity in [
@@ -100,9 +98,6 @@ pub fn acknowledge_residue(
     }
 
     for effect in &residue_effects {
-        if effect.spec.payload.get("interpolation_prelaunch_v1") == Some(&Value::Bool(true)) {
-            has_pending_prelaunch_interpolation = true;
-        }
         if let Some(receipt) = crate::custody::residue_receipt(effect) {
             record_identity_liveness(&receipt.process.identity, &mut live_pids, &mut unproven);
             if let Some(anchor) = &receipt.anchor {
@@ -116,9 +111,6 @@ pub fn acknowledge_residue(
             if same_boot && receipt.process.pgid > 0 {
                 pgids.push(receipt.process.pgid);
             }
-            if let Some(binding) = receipt.binding {
-                interpolations.push((effect.spec.target.clone(), binding));
-            }
         } else if let Some(receipt) = &effect.receipt {
             inspect_raw_receipt(
                 receipt,
@@ -126,8 +118,6 @@ pub fn acknowledge_residue(
                 &mut live_pids,
                 &mut unproven,
                 &mut pgids,
-                &mut interpolations,
-                &effect.spec.target,
             );
         }
     }
@@ -160,36 +150,6 @@ pub fn acknowledge_residue(
             "run {id}: process liveness could not be verified ({}); `effigy run acknowledge {id}` signals nothing",
             unproven.join("; ")
         )));
-    }
-
-    let mut removed_interpolation_files = Vec::new();
-    let mut skipped_interpolation_files = Vec::new();
-    if let Some(home) = effigy_home {
-        for (fence, binding) in &interpolations {
-            match crate::interpolation::cleanup_dead_residue_interpolation(
-                home, id, fence, binding,
-            )? {
-                DeadInterpolationCleanup::Removed(path) => removed_interpolation_files.push(path),
-                DeadInterpolationCleanup::AlreadyAbsent => {}
-                DeadInterpolationCleanup::Skipped(skipped) => {
-                    skipped_interpolation_files.push(skipped);
-                }
-            }
-        }
-        if has_pending_prelaunch_interpolation && interpolations.is_empty() {
-            if let Some(skipped) = check_pending_compose_env(
-                home,
-                "prelaunch interpolation crashed before binding its temporary file stamp; inspect compose-env and remove any leftover file from this run",
-            )? {
-                skipped_interpolation_files.push(skipped);
-            }
-        }
-    } else if !interpolations.is_empty() || has_pending_prelaunch_interpolation {
-        skipped_interpolation_files.push(SkippedInterpolationCleanup {
-            path: None,
-            reason: "Effigy state home could not be determined to inspect compose-env for orphaned interpolation files"
-                .to_owned(),
-        });
     }
 
     let acknowledged_at_ms = store.transaction_within(
@@ -225,8 +185,7 @@ pub fn acknowledge_residue(
     Ok(AcknowledgeOutcome {
         run: id,
         acknowledged_at_ms,
-        removed_interpolation_files,
-        skipped_interpolation_files,
+        legacy_interpolation_recorded,
     })
 }
 
@@ -405,12 +364,7 @@ fn inspect_raw_receipt(
     live_pids: &mut BTreeSet<u32>,
     unproven: &mut Vec<String>,
     pgids: &mut Vec<u32>,
-    interpolations: &mut Vec<(Fence, Value)>,
-    target: &Fence,
 ) {
-    if let Some(binding) = receipt.get("binding") {
-        interpolations.push((target.clone(), binding.clone()));
-    }
     let mut stack = vec![receipt];
     while let Some(node) = stack.pop() {
         let Some(map) = node.as_object() else {
@@ -455,45 +409,12 @@ mod tests {
     use crate::id::{CheckoutId, CheckoutKind, Surface, TaskId};
     use crate::outcome::{CleanupOutcome, WorkloadOutcome};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
     use std::process::Command;
-    #[cfg(feature = "fault-injection")]
-    use std::time::{Duration, Instant};
 
     fn test_owner(tag: &str) -> ResourceId {
         let checkout = CheckoutId::new(CheckoutKind::EphemeralClone, [9; 16]);
         ResourceId::environment(checkout, tag).unwrap()
-    }
-
-    #[cfg(feature = "fault-injection")]
-    fn kill_and_reap(identity: &ProcessIdentity) {
-        if let Observed::Verified(actual, _) = ident::process_identity(identity.pid) {
-            if actual == *identity {
-                // SAFETY: tests only signal the exact fixture process they own.
-                unsafe {
-                    libc::kill(identity.pid as i32, libc::SIGKILL);
-                }
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut status = 0;
-            // SAFETY: non-blocking wait on our own direct children; ECHILD for indirect helpers.
-            unsafe {
-                libc::waitpid(identity.pid as i32, &mut status, libc::WNOHANG);
-            }
-            match ident::process_identity(identity.pid) {
-                Observed::Absent(_) => break,
-                Observed::Verified(actual, _) if actual != *identity => break,
-                _ => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "timed out waiting for fixture process {} to exit",
-                        identity.pid
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
     }
 
     fn setup_closed_incomplete_interpolated_run(
@@ -628,159 +549,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fault-injection")]
     #[test]
-    fn live_custody_crash_leaves_residue_acknowledgeable_once_processes_exit() {
-        use crate::interpolation::{Location, RetainedInterpolation};
-        use crate::supervise::LifecyclePlan;
-        use std::os::fd::AsRawFd;
-
-        let home = effigy_test_support::short_tempdir("ack-live-crash-").unwrap();
-        let cx = super::super::tests::context();
-        let root = StateRoot::effects(&cx, home.path()).unwrap();
-        let owner = test_owner("ack-live-crash");
-        let effigy_home = home.path().join("effigy-home");
-        let env_dir = effigy_home.join("compose-env");
-        std::fs::create_dir_all(&env_dir).unwrap();
-        std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(env_dir.join("compose-fixture.env"))
-            .unwrap();
-        // SAFETY: live fixture descriptor lock.
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
-            0
-        );
-        let retained = RetainedInterpolation::new(
-            file.into(),
-            std::fs::File::open(&env_dir).unwrap().into(),
-            "compose-fixture.env".into(),
-            Location::Original,
-        )
-        .unwrap();
-
-        let mut fake = super::super::tests::Fake::new(home.path());
-        let mut run = Run::begin(
-            &cx,
-            &root,
-            &super::super::tests::inv(owner.clone()),
-            super::super::tests::opts(1),
-            &super::super::tests::cleanup(&cx),
-            &mut fake,
-        )
-        .unwrap();
-        run.enable_custody(&LifecyclePlan {
-            executable: crate::supervise::Executable::capture(&crate::fixture::custody_fixture())
-                .unwrap(),
-            placement: crate::supervise::Placement::Detached,
-        })
-        .unwrap();
-        let fence = run.fence().clone();
-        let backup = run.checkout_backup_identity().unwrap();
-        let sentinel = run.sentinel.as_ref().unwrap().identity.clone();
-        let process = crate::custody::Custody::spawn_interpolated(
-            &mut run,
-            crate::custody::ProcessSpec {
-                argv: vec!["/bin/sleep".into(), "30".into()],
-                env: std::collections::BTreeMap::new(),
-                cwd: home.path().to_path_buf(),
-                grace: Duration::from_millis(10),
-                lifetime: crate::custody::Lifetime::Finite(Duration::from_secs(30)),
-                terminal: crate::custody::Terminal::None,
-                label: "interpolated crash fixture".into(),
-            },
-            &cx,
-            retained,
-        )
-        .unwrap();
-        let effect = run
-            .effects()
-            .unwrap()
-            .into_iter()
-            .find(|effect| {
-                effect.spec.kind == crate::custody::KIND
-                    && effect
-                        .spec
-                        .payload
-                        .get("interpolation_prelaunch_v1")
-                        .is_none()
-            })
-            .unwrap();
-        let anchor: ProcessIdentity =
-            serde_json::from_value(effect.receipt.unwrap()["interpolation_v1"]["anchor"].clone())
-                .unwrap();
-        let child = process.identity().identity;
-
-        kill_and_reap(&sentinel);
-        kill_and_reap(&backup);
-        drop(process);
-        drop(run);
-        kill_and_reap(&child);
-        kill_and_reap(&anchor);
-
-        let blocked = Run::begin(
-            &cx,
-            &root,
-            &super::super::tests::inv(owner.clone()),
-            super::super::tests::opts(2),
-            &super::super::tests::cleanup(&cx),
-            &mut fake,
-        );
-        assert!(
-            matches!(blocked, Err(RunError::PredecessorUnsettled { run, .. }) if run == super::super::tests::id(1)),
-            "expected PredecessorUnsettled after real crash, got {blocked:?}"
-        );
-        assert!(env_dir.join("compose-fixture.env").exists());
-        let _ = fence;
-
-        // While the original owner PID (this test process) is still live,
-        // acknowledgement must refuse by PID and keep the secret file intact.
-        let owner_pid = std::process::id();
-        let refused =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect_err("live owner_identity must refuse acknowledgement");
-        assert!(
-            refused.to_string().contains(&owner_pid.to_string()),
-            "{refused}"
-        );
-        assert!(env_dir.join("compose-fixture.env").exists());
-
-        // Simulate the crashed owner & detached supervisor process having exited cleanly.
-        let mut dead_owner = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let dead_owner_id = ident::process_identity(dead_owner.id())
-            .verified()
-            .cloned()
-            .unwrap();
-        let _ = dead_owner.kill();
-        let _ = dead_owner.wait();
-        {
-            let store = Store::open(&cx, &root).unwrap();
-            store
-                .conn()
-                .execute(
-                    "UPDATE runs SET owner_identity=?2, supervisor_identity=?2 WHERE run_id=?1",
-                    params![
-                        super::super::tests::id(1).to_string(),
-                        serde_json::to_string(&dead_owner_id).unwrap()
-                    ],
-                )
-                .unwrap();
-        }
-
-        let outcome =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect("real crashed interpolated run should acknowledge cleanly");
-        assert!(!env_dir.join("compose-fixture.env").exists());
-        assert_eq!(outcome.run, super::super::tests::id(1));
-        assert!(outcome.skipped_interpolation_files.is_empty());
-    }
-
-    #[test]
-    fn acknowledge_clears_dead_interpolated_residue_and_unblocks_successor() {
+    fn acknowledge_opens_legacy_interpolation_journal_and_leaves_files_for_operator() {
         let home = effigy_test_support::short_tempdir("ack-ok-").unwrap();
         let cx = super::super::tests::context();
         let root = StateRoot::effects(&cx, home.path()).unwrap();
@@ -809,27 +579,14 @@ mod tests {
         );
         assert!(!msg.contains("stop what holds it"), "{msg}");
 
-        let outcome =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect("dead interpolated residue should acknowledge cleanly");
+        let outcome = acknowledge_residue(&cx, &root, super::super::tests::id(1))
+            .expect("dead interpolated residue should acknowledge cleanly");
         assert_eq!(outcome.run, super::super::tests::id(1));
-        assert_eq!(
-            outcome.removed_interpolation_files,
-            vec![env_dir.join("compose-fixture.env")]
-        );
-        assert!(
-            outcome.skipped_interpolation_files.is_empty(),
-            "{:?}",
-            outcome.skipped_interpolation_files
-        );
-        assert!(!env_dir.join("compose-fixture.env").exists());
-        assert!(
-            !std::fs::read_dir(&env_dir)
-                .unwrap()
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().starts_with(".custody-")),
-            "custody journal for the orphaned interpolation file should be removed"
-        );
+        assert!(outcome.legacy_interpolation_recorded);
+        assert!(env_dir.join("compose-fixture.env").exists());
+        assert!(env_dir
+            .join(".custody-0123456789abcdef0123456789abcdef")
+            .exists());
 
         let mut fake = super::super::tests::Fake::new(home.path());
         let successor = Run::begin(
@@ -876,9 +633,8 @@ mod tests {
                 .unwrap();
         }
 
-        let refused =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect_err("must refuse acknowledgement while recorded sentinel PID is alive");
+        let refused = acknowledge_residue(&cx, &root, super::super::tests::id(1))
+            .expect_err("must refuse acknowledgement while recorded sentinel PID is alive");
         let detail = refused.to_string();
         assert!(detail.contains(&live_pid.to_string()), "{detail}");
         assert!(detail.contains("signals nothing"), "{detail}");
@@ -890,11 +646,10 @@ mod tests {
         let _ = live_child.kill();
         let _ = live_child.wait();
 
-        let outcome =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect("once the recorded process exits, acknowledgement succeeds");
+        let outcome = acknowledge_residue(&cx, &root, super::super::tests::id(1))
+            .expect("once the recorded process exits, acknowledgement succeeds");
         assert_eq!(outcome.run, super::super::tests::id(1));
-        assert!(!effigy_home.join("compose-env/compose-fixture.env").exists());
+        assert!(effigy_home.join("compose-env/compose-fixture.env").exists());
     }
 
     #[test]
@@ -918,7 +673,7 @@ mod tests {
             &mut fake,
         )
         .unwrap();
-        let open_err = acknowledge_residue(&cx, &root, super::super::tests::id(1), None)
+        let open_err = acknowledge_residue(&cx, &root, super::super::tests::id(1))
             .expect_err("open run cannot be acknowledged");
         assert!(
             open_err.to_string().contains("must be closed"),
@@ -929,7 +684,7 @@ mod tests {
         run1.finish(WorkloadOutcome::Succeeded).unwrap();
         run1.settle(&super::super::tests::cleanup(&cx), &mut fake)
             .unwrap();
-        let complete_err = acknowledge_residue(&cx, &root, super::super::tests::id(1), None)
+        let complete_err = acknowledge_residue(&cx, &root, super::super::tests::id(1))
             .expect_err("complete run has no residue");
         assert!(
             complete_err
@@ -956,192 +711,15 @@ mod tests {
             .unwrap();
         assert_eq!(settled.cleanup(), CleanupOutcome::Incomplete);
 
-        acknowledge_residue(&cx, &root, super::super::tests::id(2), None)
+        acknowledge_residue(&cx, &root, super::super::tests::id(2))
             .expect("first acknowledgement succeeds");
-        let again = acknowledge_residue(&cx, &root, super::super::tests::id(2), None)
+        let again = acknowledge_residue(&cx, &root, super::super::tests::id(2))
             .expect_err("second acknowledgement must refuse");
         assert!(
             again.to_string().contains("already acknowledged"),
             "{again}"
         );
     }
-
-    #[test]
-    fn acknowledge_reports_skipped_cleanup_when_binding_is_pending_and_compose_env_has_files() {
-        let home = effigy_test_support::short_tempdir("ack-pending-").unwrap();
-        let cx = super::super::tests::context();
-        let root = StateRoot::effects(&cx, home.path()).unwrap();
-        let owner = test_owner("ack-pending");
-        let effigy_home = home.path().join("effigy-home");
-        let env_dir = effigy_home.join("compose-env");
-        std::fs::create_dir_all(&env_dir).unwrap();
-        std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let unbound_file = env_dir.join("compose-pending.env");
-        {
-            let _f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&unbound_file)
-                .unwrap();
-        }
-
-        let mut fake = super::super::tests::Fake::new(home.path());
-        let run = Run::begin(
-            &cx,
-            &root,
-            &super::super::tests::inv(owner.clone()),
-            super::super::tests::opts(1),
-            &super::super::tests::cleanup(&cx),
-            &mut fake,
-        )
-        .unwrap();
-        let fence = run.fence().clone();
-        run.settle(&super::super::tests::cleanup(&cx), &mut fake)
-            .unwrap();
-
-        let mut dead_child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let dead_id = ident::process_identity(dead_child.id())
-            .verified()
-            .cloned()
-            .unwrap();
-        let _ = dead_child.kill();
-        let _ = dead_child.wait();
-
-        let target_spec = EffectSpec {
-            target: fence,
-            kind: crate::custody::KIND.to_owned(),
-            payload: Value::Null,
-            settlement: Settlement::Release(Value::Null),
-            required: true,
-        };
-        let pending_receipt = serde_json::json!({
-            "interpolation_v1": {
-                "identity": dead_id,
-                "pgid": 0,
-                "nonce": "pending-nonce",
-                "grace_millis": 100,
-            },
-            "binding": { "pending": true },
-        });
-        {
-            let store = Store::open(&cx, &root).unwrap();
-            store
-                .conn()
-                .execute(
-                    "UPDATE runs SET phase='closed', cleanup_outcome='incomplete', residue_ack=NULL WHERE run_id=?1",
-                    [super::super::tests::id(1).to_string()],
-                )
-                .unwrap();
-            store
-                .conn()
-                .execute(
-                    "INSERT INTO events(run_id, seq, effect_id, kind, target, settlement, state, receipt, error, wall_time) \
-                     VALUES (?1, 1, '1', ?2, ?3, ?4, 'residue', ?5, 'retained interpolation requires its live descriptor owner', 1)",
-                    params![
-                        super::super::tests::id(1).to_string(),
-                        crate::custody::KIND,
-                        serde_json::to_string(&target_spec).unwrap(),
-                        serde_json::to_string(&Settlement::Release(Value::Null)).unwrap(),
-                        serde_json::to_string(&pending_receipt).unwrap(),
-                    ],
-                )
-                .unwrap();
-        }
-
-        let outcome =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect("pending binding should acknowledge while reporting skipped cleanup");
-        assert!(outcome.removed_interpolation_files.is_empty());
-        assert_eq!(outcome.skipped_interpolation_files.len(), 1);
-        assert_eq!(
-            outcome.skipped_interpolation_files[0].path.as_deref(),
-            Some(env_dir.as_path())
-        );
-        assert!(
-            outcome.skipped_interpolation_files[0]
-                .reason
-                .contains("pending"),
-            "{:?}",
-            outcome.skipped_interpolation_files[0]
-        );
-        assert!(
-            unbound_file.exists(),
-            "unverified unbound secret file must not be deleted silently"
-        );
-
-        let successor = Run::begin(
-            &cx,
-            &root,
-            &super::super::tests::inv(owner),
-            super::super::tests::opts(2),
-            &super::super::tests::cleanup(&cx),
-            &mut fake,
-        )
-        .expect("acknowledged pending residue unblocks successor");
-        successor
-            .settle(&super::super::tests::cleanup(&cx), &mut fake)
-            .unwrap();
-    }
-
-    #[test]
-    fn acknowledge_reports_skipped_cleanup_when_candidate_stamp_mismatches() {
-        let home = effigy_test_support::short_tempdir("ack-mismatch-").unwrap();
-        let cx = super::super::tests::context();
-        let root = StateRoot::effects(&cx, home.path()).unwrap();
-        let owner = test_owner("ack-mismatch");
-        let effigy_home = home.path().join("effigy-home");
-        std::fs::create_dir(&effigy_home).unwrap();
-
-        setup_closed_incomplete_interpolated_run(home.path(), &cx, &root, &owner, &effigy_home);
-
-        // Move the original file outside compose-env without unlinking it first so its
-        // inode remains allocated, guaranteeing the replacement file gets a distinct inode
-        // even on filesystems that immediately reuse recently freed inodes.
-        let file_path = effigy_home.join("compose-env/compose-fixture.env");
-        let original_inode = std::fs::metadata(&file_path).unwrap().ino();
-        let kept_original = effigy_home.join("kept-original.env");
-        std::fs::rename(&file_path, &kept_original).unwrap();
-        {
-            let _replacement = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&file_path)
-                .unwrap();
-        }
-        assert_ne!(
-            std::fs::metadata(&file_path).unwrap().ino(),
-            original_inode,
-            "replacement file must carry a distinct inode"
-        );
-
-        let outcome =
-            acknowledge_residue(&cx, &root, super::super::tests::id(1), Some(&effigy_home))
-                .expect("stamp mismatch acknowledges while reporting skipped cleanup");
-        assert!(outcome.removed_interpolation_files.is_empty());
-        assert_eq!(outcome.skipped_interpolation_files.len(), 1);
-        assert_eq!(
-            outcome.skipped_interpolation_files[0].path.as_deref(),
-            Some(file_path.as_path())
-        );
-        assert!(
-            outcome.skipped_interpolation_files[0]
-                .reason
-                .contains("inode stamp"),
-            "{:?}",
-            outcome.skipped_interpolation_files[0]
-        );
-        assert!(
-            file_path.exists(),
-            "foreign/replaced inode must never be deleted"
-        );
-    }
-}
-
-#[cfg(test)]
-mod mixed_scheme_tests {
-    use super::*;
 
     fn boot_from(value: &str) -> ident::BootIdentity {
         serde_json::from_value(serde_json::Value::String(value.to_owned()))

@@ -7,10 +7,8 @@ use effigy_containers::ContainerAction;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_core::shell::shell_quote;
 use effigy_env::secret::SecretString;
-use effigy_kernel::root::StateRoot;
 use effigy_manifest::{
-    ManifestContainerSecretDelivery, ManifestSecretKeyConfig, ManifestSecretTarget,
-    ManifestSecretsBackend, TaskManifest,
+    ManifestSecretKeyConfig, ManifestSecretTarget, ManifestSecretsBackend, TaskManifest,
 };
 
 use crate::runner::error::RunnerError;
@@ -21,7 +19,6 @@ use crate::runner::manifest::{load_task_manifest, TASK_MANIFEST_FILE};
 
 #[derive(Debug, Clone)]
 pub(in crate::runner) struct ResolvedContainerSecretRuntime {
-    pub delivery: ManifestContainerSecretDelivery,
     pub env: Vec<(String, SecretString)>,
     /// One line per declared container key this run could not deliver: the
     /// key, why it was not delivered, and what to do about it. A bring-up that
@@ -30,28 +27,14 @@ pub(in crate::runner) struct ResolvedContainerSecretRuntime {
 }
 
 impl ResolvedContainerSecretRuntime {
-    fn delivered(
-        delivery: ManifestContainerSecretDelivery,
-        env: Vec<(String, SecretString)>,
-        warnings: Vec<String>,
-    ) -> Self {
-        Self {
-            delivery,
-            env,
-            warnings,
-        }
+    fn delivered(env: Vec<(String, SecretString)>, warnings: Vec<String>) -> Self {
+        Self { env, warnings }
     }
 
     /// Nothing to deliver. `reason` and `fix` describe one undeliverable key;
     /// every declared container key gets one warning line.
-    fn undelivered(
-        delivery: ManifestContainerSecretDelivery,
-        keys: &[(&String, &ManifestSecretKeyConfig)],
-        reason: &str,
-        fix: &str,
-    ) -> Self {
+    fn undelivered(keys: &[(&String, &ManifestSecretKeyConfig)], reason: &str, fix: &str) -> Self {
         Self::delivered(
-            delivery,
             Vec::new(),
             keys.iter()
                 .map(|(name, _)| {
@@ -67,96 +50,6 @@ impl ResolvedContainerSecretRuntime {
 const UNLOCK_FIX: &str =
     "run `effigy secrets unlock` at a terminal, or run `effigy dev` interactively";
 
-/// The environment variables the one apply delivers through `--env-file`.
-/// Both `container up` and a task's environment ensure pass exactly these, so
-/// the rendered config hash never flips between the two paths (effigy#371).
-pub(in crate::runner) fn compose_env(
-    runtime: &ResolvedContainerSecretRuntime,
-) -> Vec<(String, OsString)> {
-    match runtime.delivery {
-        ManifestContainerSecretDelivery::ComposeEnv => runtime
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), OsString::from(value.expose())))
-            .collect(),
-        ManifestContainerSecretDelivery::RuntimeFiles => Vec::new(),
-    }
-}
-
-/// Prepare Compose's delivery marker while the environment gate is held.
-/// An absent record predates delivery tracking and must be reconciled if this
-/// run can deliver secrets. Persist only after Compose succeeds.
-pub(in crate::runner) struct ComposeDelivery {
-    root: &'static StateRoot,
-    name: String,
-    fingerprint: String,
-    pub recreate: bool,
-}
-
-impl ComposeDelivery {
-    pub(in crate::runner) fn prepare(
-        repo_root: &Path,
-        policy: &EffectiveContainerPolicy,
-        runtime: &ResolvedContainerSecretRuntime,
-    ) -> Result<Option<Self>, RunnerError> {
-        if runtime.delivery != ManifestContainerSecretDelivery::ComposeEnv {
-            return Ok(None);
-        }
-        use sha2::{Digest, Sha256};
-        let mut entries = runtime.env.iter().collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let fingerprint = if entries.is_empty() {
-            "none".to_owned()
-        } else {
-            let mut hash = Sha256::new();
-            for (name, value) in entries {
-                for bytes in [name.as_bytes(), value.expose().as_bytes()] {
-                    hash.update((bytes.len() as u64).to_be_bytes());
-                    hash.update(bytes);
-                }
-            }
-            hash.finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
-        let id = Sha256::digest(format!("{}\0{}", policy.profile, policy.project_name).as_bytes());
-        let root = crate::runner::task_engine::checkout_effects_root(repo_root)?;
-        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let name = format!("compose-secrets-{id}");
-        let path = root.path().join(&name);
-        let previous = match std::fs::read_to_string(&path) {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(RunnerError::task_invocation(format!(
-                    "cannot read container secret delivery state: {error}"
-                )))
-            }
-        };
-        let recreate = previous.as_deref().unwrap_or("none") != fingerprint;
-        Ok(Some(Self {
-            root,
-            name,
-            fingerprint,
-            recreate,
-        }))
-    }
-
-    pub(in crate::runner) fn record(self) -> Result<(), RunnerError> {
-        effigy_containers::record_file::publish_in_state(
-            self.root,
-            &self.name,
-            self.fingerprint.as_bytes(),
-        )
-        .map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "cannot record container secret delivery state: {error}"
-            ))
-        })
-    }
-}
-
 /// Resolve the secrets a task's environment apply delivers and report any
 /// undelivered optional keys. The resolved runtime is
 /// returned whole: the activation writes its runtime files once the primary
@@ -164,9 +57,8 @@ impl ComposeDelivery {
 /// still receives what this session can resolve (effigy#1036).
 pub(in crate::runner) fn resolve_secret_runtime_for_apply(
     repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
 ) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
-    let runtime = resolve_container_secret_runtime(repo_root, policy, secrets_required())?;
+    let runtime = resolve_container_secret_runtime(repo_root, secrets_required())?;
     for warning in &runtime.warnings {
         eprintln!("[warn] {warning}");
     }
@@ -181,14 +73,11 @@ pub(super) fn secrets_required() -> bool {
 
 pub(in crate::runner) fn resolve_container_secret_runtime(
     repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
     force_unlock: bool,
 ) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
     let manifest = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
-    let delivery = policy.secret_delivery;
     let Some(secrets) = manifest.secrets.as_ref() else {
         return Ok(ResolvedContainerSecretRuntime::delivered(
-            delivery,
             Vec::new(),
             Vec::new(),
         ));
@@ -200,7 +89,6 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
         .collect::<Vec<_>>();
     if container_keys.is_empty() {
         return Ok(ResolvedContainerSecretRuntime::delivered(
-            delivery,
             Vec::new(),
             Vec::new(),
         ));
@@ -214,7 +102,6 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     if !matches!(secrets.backend, Some(ManifestSecretsBackend::EffigyVault)) {
         if required_names.is_empty() {
             return Ok(ResolvedContainerSecretRuntime::undelivered(
-                delivery,
                 &container_keys,
                 "`[secrets].backend` is not `\"effigy-vault\"`",
                 "set `backend = \"effigy-vault\"` under `[secrets]` and store values with `effigy secrets set <KEY>`",
@@ -233,7 +120,6 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     if !crate::runner::secret_vault::vault_file_exists(&vault_path)? {
         if required_names.is_empty() {
             return Ok(ResolvedContainerSecretRuntime::undelivered(
-                delivery,
                 &container_keys,
                 &format!("the vault is missing at {}", vault_path.display()),
                 "run `effigy secrets init` and store values with `effigy secrets set <KEY>`",
@@ -272,7 +158,6 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
         )?
         else {
             return Ok(ResolvedContainerSecretRuntime::undelivered(
-                delivery,
                 &container_keys,
                 "local-dev unlock is not configured yet, and this run has no terminal to ask for its passphrase",
                 UNLOCK_FIX,
@@ -316,7 +201,6 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     };
     let Some(payload) = payload else {
         return Ok(ResolvedContainerSecretRuntime::undelivered(
-            delivery,
             &container_keys,
             "the vault is locked and this run has no terminal to ask for its passphrase",
             UNLOCK_FIX,
@@ -352,7 +236,7 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
         )));
     }
     Ok(ResolvedContainerSecretRuntime::delivered(
-        delivery, injected, warnings,
+        injected, warnings,
     ))
 }
 
@@ -471,7 +355,7 @@ fn staged_runtime_env_keys(mut document: &str) -> Option<BTreeSet<&str>> {
 pub(in crate::runner) fn writes_runtime_secret_files(
     runtime: &ResolvedContainerSecretRuntime,
 ) -> bool {
-    runtime.delivery == ManifestContainerSecretDelivery::RuntimeFiles && !runtime.env.is_empty()
+    !runtime.env.is_empty()
 }
 
 /// Stage generated-stack files before Compose starts or recreates services.
@@ -480,32 +364,57 @@ pub(in crate::runner) fn stage_container_secret_runtime(
     policy: &EffectiveContainerPolicy,
     runtime: &ResolvedContainerSecretRuntime,
 ) -> Result<(), RunnerError> {
-    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
-        || runtime.delivery != ManifestContainerSecretDelivery::RuntimeFiles
-    {
+    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated {
         return Ok(());
     }
-    stage_generated_runtime_files(repo_root, policy, runtime)
+    let Some(runtime_dir) = policy.secret_runtime_dir.as_deref() else {
+        return if writes_runtime_secret_files(runtime) {
+            Err(RunnerError::task_invocation(format!(
+                "container `{}` has secrets but no rendered secret runtime mount",
+                policy.name
+            )))
+        } else {
+            Ok(())
+        };
+    };
+    stage_generated_runtime_files(repo_root, policy, runtime, runtime_dir)
 }
 
 fn stage_generated_runtime_files(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     runtime: &ResolvedContainerSecretRuntime,
+    runtime_dir: &str,
 ) -> Result<(), RunnerError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = repo_root.join(".effigy/runtime/secrets").join(&policy.name);
-    let existing_directory = dir.is_dir();
+    if Path::new(&policy.name).file_name() != Some(policy.name.as_ref()) {
+        return Err(RunnerError::task_invocation(
+            "invalid name for secret runtime directory",
+        ));
+    }
     effigy_core::runtime_dir::ensure_effigy_ignored_in_git_root(repo_root).map_err(|e| {
         RunnerError::task_invocation(format!("protect secret runtime from git: {e}"))
     })?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| {
-            RunnerError::task_invocation(format!("create secret runtime directory: {e}"))
-        })?;
+    let mut dir = repo_root.to_path_buf();
+    let mut existing_directory = false;
+    for component in [".effigy", "runtime", "secrets", &policy.name] {
+        dir.push(component);
+        existing_directory = match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => false,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) =>
+            {
+                true
+            }
+            Err(error) => {
+                return Err(RunnerError::task_invocation(format!(
+                    "secret runtime path `{}` must be a directory without a symlink: {error}",
+                    dir.display()
+                )))
+            }
+        };
+    }
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
         RunnerError::task_invocation(format!("protect secret runtime directory: {e}"))
     })?;
@@ -517,8 +426,6 @@ fn stage_generated_runtime_files(
     if !writes_runtime_secret_files(runtime) {
         return Ok(());
     }
-    let previous = std::fs::read_to_string(dir.join("runtime.json")).ok();
-    let changed = changed_runtime_secret_keys(previous.as_deref(), runtime);
     for name in ["runtime.env", "runtime.json"] {
         match std::fs::symlink_metadata(dir.join(name)) {
             Ok(meta) if !meta.is_file() => {
@@ -543,6 +450,12 @@ fn stage_generated_runtime_files(
     // no known generation to return to, so the stage stops before writing.
     let previous_env = read_previous(&env_path)?;
     let previous_json = read_previous(&json_path)?;
+    let changed = changed_runtime_secret_keys(
+        previous_json
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok()),
+        runtime,
+    );
     // A publish error can come after the rename, when only the directory sync
     // failed, so each file's readback decides. The kernel replaces a file whole:
     // a readable file either holds the new bytes or the previous generation.
@@ -607,10 +520,8 @@ fn stage_generated_runtime_files(
         )));
     }
     if existing_directory {
-        if let Some(runtime_dir) = policy.secret_runtime_dir.as_deref() {
-            for warning in runtime_secret_refresh_warnings(policy, runtime_dir, &changed) {
-                eprintln!("[warn] {warning}");
-            }
+        for warning in runtime_secret_refresh_warnings(policy, runtime_dir, &changed) {
+            eprintln!("[warn] {warning}");
         }
     }
     Ok(())
@@ -719,7 +630,7 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
     }
     let Some(runtime_dir) = policy.secret_runtime_dir.as_deref() else {
         return Err(RunnerError::task_invocation(format!(
-            "container `{}` uses `secrets.delivery = \"runtime-files\"` but no runtime_dir was configured",
+            "container `{}` has secrets but no runtime directory",
             policy.name
         )));
     };
@@ -734,7 +645,10 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
     run_primary_service_shell_command(
         repo_root,
         policy,
-        &format!("mkdir -p {dir}", dir = shell_quote(runtime_dir)),
+        &format!(
+            "umask 077; mkdir -p {dir} && chmod 700 {dir}",
+            dir = shell_quote(runtime_dir)
+        ),
         "prepare container secret runtime dir",
         binding,
     )?;
@@ -765,20 +679,24 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
         binding,
     )?;
 
-    let workspace_user = policy.workspace_user.as_deref().unwrap_or("dev");
+    let dir = shell_quote(runtime_dir);
+    let env_file = shell_quote(&runtime_env_path);
+    let json_file = shell_quote(&runtime_json_path);
+    // Without a workspace user, exec creates the directory and files as the
+    // image's default user. A configured owner's failure must surface.
+    let ownership = if let Some(user) = policy.workspace_user.as_deref() {
+        let user = shell_quote(user);
+        format!(
+            "workspace_group=\"$(id -gn {user})\" && \
+             chown {user}:\"$workspace_group\" {dir} {env_file} {json_file} && "
+        )
+    } else {
+        String::new()
+    };
     run_primary_service_shell_command(
         repo_root,
         policy,
-        &format!(
-            "workspace_group=\"$(id -gn {user} 2>/dev/null || echo {user})\"; \
-             chown {user}:\"$workspace_group\" {dir} {runtime_env} {runtime_json}; \
-             chmod 700 {dir}; \
-             chmod 600 {runtime_env} {runtime_json}",
-            user = shell_quote(workspace_user),
-            dir = shell_quote(runtime_dir),
-            runtime_env = shell_quote(runtime_env_path.as_str()),
-            runtime_json = shell_quote(runtime_json_path.as_str()),
-        ),
+        &format!("{ownership}chmod 700 {dir} && chmod 600 {env_file} {json_file}"),
         "finalize container secret runtime files",
         binding,
     )?;
@@ -873,9 +791,7 @@ pub(in crate::runner) fn runtime_secret_refresh_warnings(
 pub(in crate::runner) fn container_secret_runtime_env_path(
     policy: &EffectiveContainerPolicy,
 ) -> Option<String> {
-    if policy.secret_delivery != ManifestContainerSecretDelivery::RuntimeFiles
-        || !policy.source_secret_runtime_for_deferrals
-    {
+    if !policy.source_secret_runtime_for_deferrals {
         return None;
     }
     policy
@@ -957,7 +873,7 @@ fn write_file_into_primary_service(
             OsString::from(policy.primary_service.as_str()),
             OsString::from("sh"),
             OsString::from("-lc"),
-            OsString::from(format!("cat > {}", shell_quote(container_dest))),
+            OsString::from(format!("umask 077; cat > {}", shell_quote(container_dest))),
         ],
         ContainerAction::Exec,
         label,
@@ -1014,56 +930,9 @@ mod tests {
     };
     use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
     use effigy_env::secret::SecretString;
-    use effigy_manifest::ManifestContainerSecretDelivery;
     use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};
     use std::fs;
     use std::path::{Path, PathBuf};
-
-    #[test]
-    fn compose_delivery_tracks_changes_without_recording_values() {
-        let root_dir = temp_repo("compose-delivery");
-        let root = root_dir.path();
-        let mut policy = test_runtime_files_policy();
-        policy.secret_delivery = ManifestContainerSecretDelivery::ComposeEnv;
-        let runtime = |value: Option<&str>| ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::ComposeEnv,
-            env: value
-                .map(|v| vec![("TOKEN".to_owned(), SecretString::new(v.to_owned()))])
-                .unwrap_or_default(),
-            warnings: Vec::new(),
-        };
-        let empty = super::ComposeDelivery::prepare(root, &policy, &runtime(None))
-            .unwrap()
-            .unwrap();
-        assert!(!empty.recreate);
-        empty.record().unwrap();
-        let first =
-            super::ComposeDelivery::prepare(root, &policy, &runtime(Some("sentinel-secret")))
-                .unwrap()
-                .unwrap();
-        assert!(first.recreate);
-        let path = first.root.path().join(&first.name);
-        first.record().unwrap();
-        assert!(!fs::read_to_string(path)
-            .unwrap()
-            .contains("sentinel-secret"));
-        let unchanged =
-            super::ComposeDelivery::prepare(root, &policy, &runtime(Some("sentinel-secret")))
-                .unwrap()
-                .unwrap();
-        assert!(!unchanged.recreate);
-        let changed = super::ComposeDelivery::prepare(root, &policy, &runtime(Some("new-secret")))
-            .unwrap()
-            .unwrap();
-        assert!(changed.recreate);
-        changed.record().unwrap();
-        assert!(
-            super::ComposeDelivery::prepare(root, &policy, &runtime(None))
-                .unwrap()
-                .unwrap()
-                .recreate
-        );
-    }
 
     #[test]
     fn generated_runtime_files_are_private_refreshed_and_removed() {
@@ -1072,7 +941,6 @@ mod tests {
         let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
         };
@@ -1138,7 +1006,6 @@ mod tests {
         let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
         };
@@ -1217,7 +1084,6 @@ mod tests {
         let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
         };
@@ -1347,13 +1213,8 @@ catalog = "php-fpm"
         );
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
-            .expect("resolve secrets");
+        let runtime = resolve_container_secret_runtime(root, false).expect("resolve secrets");
 
-        assert_eq!(
-            runtime.delivery,
-            ManifestContainerSecretDelivery::RuntimeFiles
-        );
         assert_eq!(runtime.env.len(), 1);
         assert_eq!(runtime.env[0].0, "DATABASE_URL");
         assert_eq!(runtime.env[0].1.expose(), "postgres://secret-value");
@@ -1392,8 +1253,7 @@ catalog = "php-fpm"
         write_test_vault(root, "vault-passphrase", &[]);
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let error = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
-            .expect_err("missing should fail");
+        let error = resolve_container_secret_runtime(root, false).expect_err("missing should fail");
 
         assert!(error
             .to_string()
@@ -1440,9 +1300,7 @@ catalog = "php-fpm"
             );
             let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-            let runtime =
-                resolve_container_secret_runtime(root, &test_runtime_files_policy(), true)
-                    .expect("resolve secrets");
+            let runtime = resolve_container_secret_runtime(root, true).expect("resolve secrets");
 
             assert_eq!(
                 runtime
@@ -1485,7 +1343,7 @@ catalog = "php-fpm"
         crate::runner::secret_session::forget_session_passphrase_for_tests();
         let _local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
 
-        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, false)
             .expect("a dev-key session resolves the optional container values");
 
         assert!(
@@ -1537,7 +1395,7 @@ catalog = "php-fpm"
         crate::runner::secret_session::forget_session_passphrase_for_tests();
         let _local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
 
-        let locked = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let locked = resolve_container_secret_runtime(root, false)
             .expect("optional keys warn instead of failing when locked");
         assert!(locked.env.is_empty());
         assert!(!key_path.exists(), "must not recreate key when locked");
@@ -1552,7 +1410,7 @@ catalog = "php-fpm"
 
         let _public_passphrase = ScopedEnvVar::set("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase");
         crate::runner::secret_session::forget_session_passphrase_for_tests();
-        let delivered = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let delivered = resolve_container_secret_runtime(root, false)
             .expect("session passphrase delivers optional container secrets");
         assert!(delivered.warnings.is_empty(), "{:?}", delivered.warnings);
         assert_eq!(delivered.env.len(), 3);
@@ -1579,7 +1437,7 @@ catalog = "php-fpm"
         let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
         crate::runner::secret_session::forget_session_passphrase_for_tests();
 
-        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, false)
             .expect("optional keys must not fail the bring-up");
 
         assert!(runtime.env.is_empty());
@@ -1628,7 +1486,7 @@ catalog = "php-fpm"
         let _public_passphrase = ScopedEnvVar::remove("EFFIGY_SECRET_PASSPHRASE");
         let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
         crate::runner::secret_session::forget_session_passphrase_for_tests();
-        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, false)
             .expect("direct command resolves local key");
         assert_eq!(runtime.env.len(), 1);
         assert_eq!(runtime.env[0].1.expose(), "sk-dev-value");
@@ -1652,9 +1510,8 @@ catalog = "php-fpm"
                 ScopedEnvVar::remove(effigy_context::EXTERNAL_TASK_SOURCE_ISOLATION_ENV_NAME);
             let _restricted = ScopedEnvVar::set(variable, "1");
             crate::runner::secret_session::forget_session_passphrase_for_tests();
-            let runtime =
-                resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
-                    .expect("optional secrets do not block");
+            let runtime = resolve_container_secret_runtime(root, false)
+                .expect("optional secrets do not block");
             assert!(
                 runtime.env.is_empty(),
                 "{variable} must not use the local key"
@@ -1671,7 +1528,7 @@ catalog = "php-fpm"
         write_test_vault(root, "vault-passphrase", &[("unrelated", "hidden")]);
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, false)
             .expect("optional keys must not fail the bring-up");
 
         assert!(runtime.env.is_empty());
@@ -1705,14 +1562,6 @@ catalog = "php-fpm"
     }
 
     #[test]
-    fn container_secret_runtime_env_path_skips_non_runtime_file_delivery() {
-        let mut policy = test_runtime_files_policy();
-        policy.secret_delivery = ManifestContainerSecretDelivery::ComposeEnv;
-
-        assert_eq!(container_secret_runtime_env_path(&policy), None);
-    }
-
-    #[test]
     fn container_secret_runtime_env_file_uses_shell_quoted_assignments() {
         let rendered = render_runtime_env_file(&[(
             "API_TOKEN".to_owned(),
@@ -1738,7 +1587,6 @@ catalog = "php-fpm"
     fn a_runtime_file_delivery_reports_only_the_keys_it_changes() {
         let policy = test_runtime_files_policy();
         let runtime = ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![
                 (
                     "OPENAI_API_KEY".to_owned(),
@@ -1816,7 +1664,6 @@ catalog = "php-fpm"
 
         // An empty delivery has nothing to say.
         let empty = ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: Vec::new(),
             warnings: Vec::new(),
         };
@@ -1836,10 +1683,6 @@ catalog = "php-fpm"
         let policy = fixture.policy();
         let runtime_dir = fixture.runtime_dir();
         assert_eq!(
-            policy.secret_delivery,
-            ManifestContainerSecretDelivery::RuntimeFiles
-        );
-        assert_eq!(
             policy.secret_runtime_dir.as_deref(),
             Some(runtime_dir.as_str())
         );
@@ -1853,7 +1696,6 @@ catalog = "php-fpm"
         .expect("seed the reused service's runtime file");
 
         let runtime = ResolvedContainerSecretRuntime {
-            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![(
                 "MAILCHIMP_API_KEY".to_owned(),
                 SecretString::new("mc-session-value".to_owned()),
@@ -2292,7 +2134,6 @@ catalog = "php-fpm"
             pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
-            secret_delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             secret_runtime_dir: Some("/run/effigy/secrets".to_owned()),
             source_secret_runtime_for_deferrals: true,
             workspace_user: Some("dev".to_owned()),

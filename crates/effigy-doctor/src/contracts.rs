@@ -20,6 +20,7 @@ pub mod check_id {
     /// (effigy#1034). Not a static doctor check, so it is absent from
     /// `ALL_CHECK_IDS`.
     pub const RUNTIME_PARKED_SENTINEL: &str = "runtime.parked-sentinel";
+    pub const RUNTIME_LEGACY_COMPOSE_ENV: &str = "runtime.legacy-compose-env";
 }
 
 pub const ALL_CHECK_IDS: [&str; 17] = [

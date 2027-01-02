@@ -25,8 +25,7 @@ use super::participation::{
     colima_runtime_participation, docker_runtime_participation, RuntimeParticipation,
 };
 use super::process::{
-    run_command_capture_os, run_command_capture_os_with_env,
-    run_detached_command_streaming_with_env, run_detached_command_with_env,
+    run_command_capture_os, run_command_capture_os_with_env, run_detached_command_with_env,
 };
 
 use crate::{
@@ -331,17 +330,25 @@ pub fn run_compose_capture(
     args: &[OsString],
     label: &str,
 ) -> Result<Output, ContainerExecError> {
-    run_compose_capture_with_env(repo_root, policy, args, label, &[])
+    capture_compose(repo_root, policy, args, label, None)
 }
 
-/// [`run_compose_capture`] with the environment the one apply delivers. A
-/// task's environment ensure and `container up` both use it (effigy#371).
-pub fn run_compose_capture_with_env(
+pub fn run_compose_capture_until(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     args: &[OsString],
     label: &str,
-    env: &[(String, OsString)],
+    deadline: Instant,
+) -> Result<Output, ContainerExecError> {
+    capture_compose(repo_root, policy, args, label, Some(deadline))
+}
+
+fn capture_compose(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    args: &[OsString],
+    label: &str,
+    deadline: Option<Instant>,
 ) -> Result<Output, ContainerExecError> {
     if let Some(parsed) = parse_compose_subcommand(args) {
         return run_parsed_compose_via_barge(
@@ -349,17 +356,21 @@ pub fn run_compose_capture_with_env(
             policy,
             parsed,
             label,
-            env,
             None,
             &mut |_| {},
-            None,
-            None,
+            deadline,
         );
     }
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
     let (program, args) = compose_invocation_for_repo(repo_root, policy, args);
-    run_compose_invocation_capture_with_env(repo_root, OsStr::new(program), &args, label, env)
+    let program = OsStr::new(program);
+    match deadline {
+        Some(deadline) => {
+            run_backend_invocation_until(repo_root, program, &args, label, &[], deadline)
+        }
+        None => run_compose_invocation_capture(repo_root, program, &args, label),
+    }
 }
 
 pub fn list_running_compose_containers_for_policy(
@@ -887,213 +898,7 @@ pub fn run_compose_invocation_capture(
     args: &[OsString],
     label: &str,
 ) -> Result<Output, ContainerExecError> {
-    run_compose_invocation_capture_with_env(repo_root, program, args, label, &[])
-}
-
-pub fn run_compose_invocation_capture_with_env(
-    repo_root: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-) -> Result<Output, ContainerExecError> {
-    let program = program.to_string_lossy();
-    if args.iter().any(|arg| arg == "up") && args.iter().any(|arg| arg == "-d" || arg == "--detach")
-    {
-        return run_detached_command_with_env(repo_root, &program, args, label, env);
-    }
-    run_command_capture_os_with_env(repo_root, &program, args, label, env)
-}
-
-/// The capture a task's environment ensure runs, under the Env Run that owns
-/// the transition. A value-bearing VM launch moves into retained kernel custody;
-/// every other invocation keeps the direct-child path unchanged (effigy#1003).
-pub fn run_compose_capture_with_env_owner(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-    deadline: Instant,
-    owner: &mut super::retained::RetainedComposeOwner<'_, '_>,
-) -> Result<Output, ContainerExecError> {
-    if let Some(parsed) = parse_compose_subcommand(args) {
-        return run_parsed_compose_via_barge(
-            repo_root,
-            policy,
-            parsed,
-            label,
-            env,
-            None,
-            &mut |_| {},
-            Some(deadline),
-            Some(owner),
-        );
-    }
-    let _bringup_guard =
-        super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
-    let (program, args) = compose_invocation_for_repo(repo_root, policy, args);
-    run_compose_invocation_capture_owner(
-        repo_root,
-        OsStr::new(program),
-        &args,
-        label,
-        env,
-        deadline,
-        owner,
-    )
-}
-
-/// [`run_compose_invocation_capture_with_env`] under the owning Env Run.
-pub fn run_compose_invocation_capture_owner(
-    repo_root: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-    deadline: Instant,
-    owner: &mut super::retained::RetainedComposeOwner<'_, '_>,
-) -> Result<Output, ContainerExecError> {
-    if crate::policy::render::vm_interpolation_required(program, env) {
-        return super::retained::capture(repo_root, program, args, label, env, deadline, owner);
-    }
-    let program = program.to_string_lossy();
-    if args.iter().any(|arg| arg == "up") && args.iter().any(|arg| arg == "-d" || arg == "--detach")
-    {
-        return super::process::run_detached_command_with_env_until(
-            repo_root, &program, args, label, env, deadline,
-        );
-    }
-    super::process::run_command_capture_os_with_env_until(
-        repo_root, &program, args, label, env, deadline,
-    )
-}
-
-/// [`run_compose_invocation_streaming_with_env`] under the owning Env Run.
-///
-/// The attached and detached bring-up both reach Compose here. A value-bearing
-/// VM launch is spawned by retained kernel custody before the interpolation
-/// file can be read; every other invocation is unchanged (effigy#1003).
-#[allow(clippy::too_many_arguments)]
-pub fn run_compose_invocation_streaming_with_env_owner(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    program: &OsStr,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-    stop_requested: Option<&std::sync::atomic::AtomicBool>,
-    on_line: &mut dyn FnMut(&str),
-    deadline: Instant,
-    owner: &mut super::retained::RetainedComposeOwner<'_, '_>,
-) -> Result<Output, ContainerExecError> {
-    if let Some(parsed) = parse_compose_subcommand(args) {
-        return run_parsed_compose_via_barge(
-            repo_root,
-            policy,
-            parsed,
-            label,
-            env,
-            stop_requested,
-            on_line,
-            Some(deadline),
-            Some(owner),
-        );
-    }
-    let _bringup_guard =
-        super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
-    if crate::policy::render::vm_interpolation_required(program, env) {
-        return super::retained::detached(
-            repo_root,
-            program,
-            args,
-            label,
-            env,
-            stop_requested,
-            on_line,
-            deadline,
-            owner,
-        );
-    }
-    run_compose_invocation_streaming_with_env(
-        repo_root,
-        policy,
-        program,
-        args,
-        label,
-        env,
-        stop_requested,
-        on_line,
-    )
-}
-
-/// Run one Compose invocation whose progress a person is watching.
-///
-/// The command's output still lands in the checkout's retained backend
-/// record, exactly as a detached invocation does; every complete line is
-/// reported to `on_line` as it is written, so the caller can name what the
-/// runtime is doing while it does it (effigy#313). A stop request ends the
-/// invocation's whole process group and returns its status.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one invocation needs its policy, argv, env, stop flag and line sink"
-)]
-pub fn run_compose_invocation_streaming_with_env(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    program: &OsStr,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-    stop_requested: Option<&std::sync::atomic::AtomicBool>,
-    on_line: &mut dyn FnMut(&str),
-) -> Result<Output, ContainerExecError> {
-    if let Some(parsed) = parse_compose_subcommand(args) {
-        return run_parsed_compose_via_barge(
-            repo_root,
-            policy,
-            parsed,
-            label,
-            env,
-            stop_requested,
-            on_line,
-            None,
-            None,
-        );
-    }
-    let _bringup_guard =
-        super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
-    let program = program.to_string_lossy();
-    match run_detached_command_streaming_with_env(
-        repo_root,
-        &program,
-        args,
-        label,
-        env,
-        stop_requested,
-        on_line,
-    ) {
-        Ok(output) => Ok(output),
-        // nerdctl keeps its own name store. A container it left behind makes
-        // replacing a service that really changed fail on that name; clear the
-        // stale one and retry once.
-        Err(error) => {
-            if let ContainerExecError::Failure { stdout, stderr, .. } = &error {
-                if take_stale_owned_container(repo_root, policy, stdout, stderr, None)? {
-                    return run_detached_command_streaming_with_env(
-                        repo_root,
-                        &program,
-                        args,
-                        label,
-                        env,
-                        stop_requested,
-                        on_line,
-                    );
-                }
-            }
-            Err(error)
-        }
-    }
+    run_backend_invocation(repo_root, program, args, label, &[])
 }
 
 /// Remove the container nerdctl's name store still holds when it blocked a
