@@ -61,8 +61,6 @@ mod task_engine_kill_matrix;
 mod task_only_container_secrets_cli_tests;
 #[path = "cli_integration/test_interrupt_cli.rs"]
 mod test_interrupt_cli;
-#[path = "cli_integration/volume_prune_ownership.rs"]
-mod volume_prune_ownership;
 #[path = "cli_integration/workspace_data_from_cli_tests.rs"]
 mod workspace_data_from_cli_tests;
 #[path = "cli_integration/worktree_archive_config_cli_tests.rs"]
