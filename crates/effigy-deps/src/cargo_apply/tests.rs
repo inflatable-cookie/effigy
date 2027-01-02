@@ -281,6 +281,44 @@ fn successful_nested_apply_verifies_each_workspace_then_persists_the_ledger() {
 }
 
 #[test]
+fn pending_ledger_is_planned_before_the_patch_and_cleared_after_verification() {
+    let (repo_temp, _library_temp, library, workspaces) = fixture(false);
+    let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let plan = plan_cargo_link(&repo, &library, &workspaces, false, &FixtureObserver).unwrap();
+    let ledger_path = RepoLinkStateStore::for_repo(&repo).path().to_path_buf();
+    assert_eq!(plan.operation.changes[0].target, ledger_path);
+    assert!(!plan.desired.as_ref().unwrap().cargo_pending_verification);
+
+    let ledger_change = plan
+        .operation
+        .changes
+        .iter()
+        .find(|change| change.target == ledger_path)
+        .unwrap()
+        .clone();
+    apply_exact_change(&ledger_change).unwrap();
+    assert!(!repo.join(".cargo/config.toml").exists());
+    let pending = RepoLinkStateStore::for_repo(&repo).read().unwrap();
+    assert!(pending.links[0].cargo_pending_verification);
+    assert_eq!(
+        fs::read_to_string(&ledger_path).unwrap(),
+        ledger_change.after.as_ref().unwrap().as_str()
+    );
+
+    fs::remove_file(&ledger_path).unwrap();
+    let process = process_for(&library, &workspaces, false);
+    let report = apply_cargo_link_plan(plan, &process).unwrap();
+    assert_eq!(report.outcome, CargoLinkOutcome::Applied);
+    let raw = fs::read_to_string(&ledger_path).unwrap();
+    assert!(
+        !raw.contains("cargo_pending_verification"),
+        "a verified link keeps the legacy ledger shape: {raw}"
+    );
+    let completed = RepoLinkStateStore::for_repo(&repo).read().unwrap();
+    assert!(!completed.links[0].cargo_pending_verification);
+}
+
+#[test]
 fn relink_repairs_a_missing_owned_block_without_duplicating_desired_state() {
     let (repo_temp, _library_temp, library, workspaces) = fixture(false);
     let repo = fs::canonicalize(repo_temp.path()).unwrap();

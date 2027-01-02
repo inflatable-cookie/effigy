@@ -417,6 +417,7 @@ mod tests {
             }],
             cargo_resolutions: Vec::new(),
             cargo_ownership: None,
+            cargo_pending_verification: false,
         };
         DependencyStatusReport {
             links: vec![DependencyLinkReport {

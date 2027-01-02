@@ -743,6 +743,7 @@ mod tests {
                 config_created_by_effigy: true,
                 cargo_dir_created_by_effigy: true,
             }),
+            cargo_pending_verification: false,
         }
     }
 

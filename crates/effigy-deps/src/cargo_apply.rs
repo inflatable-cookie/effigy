@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::cargo_lock_record::{head_blob, CargoLockBaseline, CargoLockBaselineStore};
+use crate::cargo_plan::render_repo_state;
 use crate::cargo_unlink::validate_owned_lockfile_drift;
 use crate::state::write_atomic;
 use crate::{
@@ -11,7 +12,8 @@ use crate::{
     plan_cargo_link, CargoDependencyPlan, CargoLibraryInventory, CargoLinkOperationReport,
     CargoLinkOutcome, CargoLinkRollback, CargoPackageInventory, CommittedSourceKind,
     DependencyVerification, DepsError, GitCargoPlanObserver, PlannedChange, PlannedChangeAction,
-    ProcessRequest, ReadOnlyProcess, RepoLinkStateStore, VerificationEvidence, VerificationStatus,
+    ProcessRequest, ReadOnlyProcess, RepoLinkState, RepoLinkStateStore, VerificationEvidence,
+    VerificationStatus,
 };
 
 pub fn execute_cargo_link(
@@ -28,7 +30,7 @@ pub fn execute_cargo_link(
 }
 
 pub fn apply_cargo_link_plan(
-    plan: CargoDependencyPlan,
+    mut plan: CargoDependencyPlan,
     process: &impl ReadOnlyProcess,
 ) -> Result<CargoLinkOperationReport, DepsError> {
     if plan.operation.dry_run {
@@ -56,24 +58,36 @@ pub fn apply_cargo_link_plan(
     let ledger_path = RepoLinkStateStore::for_checkout(&plan.operation.key.consumer_repo)
         .path()
         .to_path_buf();
-    let (ledger_changes, mut physical_changes): (Vec<_>, Vec<_>) = plan
-        .operation
-        .changes
-        .iter()
-        .cloned()
-        .partition(|change| change.target == ledger_path);
+    let mut ledger_changes = Vec::new();
+    let mut other_changes = Vec::new();
+    for change in plan.operation.changes.iter().cloned() {
+        if change.target == ledger_path {
+            ledger_changes.push(change);
+        } else {
+            other_changes.push(change);
+        }
+    }
     if ledger_changes.len() > 1 {
         return Err(DepsError::invalid(
             &ledger_path,
             "Cargo link plan contains duplicate desired-state changes",
         ));
     }
-    if let Some(baseline_record) = lockfile_baseline_change(&plan, process)? {
-        physical_changes.insert(0, baseline_record);
+
+    // The ledger record is the first write so an interrupted link is always
+    // reversible with `unlink`. The lockfile baseline follows it, then the
+    // patch and ignore-file changes.
+    let mut transaction = Vec::new();
+    if let Some(ledger_change) = ledger_changes.into_iter().next() {
+        transaction.push(ledger_change);
     }
+    if let Some(baseline_record) = lockfile_baseline_change(&plan, process)? {
+        transaction.push(baseline_record);
+    }
+    transaction.extend(other_changes);
 
     let mut applied = Vec::new();
-    for change in &physical_changes {
+    for change in &transaction {
         if let Err(error) = apply_exact_change(change) {
             let rollback = rollback_link_changes(&plan, &applied, &lockfiles);
             return Ok(CargoLinkOperationReport {
@@ -123,19 +137,19 @@ pub fn apply_cargo_link_plan(
         });
     }
 
-    for change in ledger_changes {
-        if let Err(error) = apply_exact_change(&change) {
-            let rollback = rollback_link_changes(&plan, &applied, &lockfiles);
-            return Ok(CargoLinkOperationReport {
-                plan,
-                outcome: CargoLinkOutcome::ApplyFailed,
-                applied_files: applied.iter().map(|change| change.target.clone()).collect(),
-                verification,
-                rollback,
-                errors: vec![error.to_string()],
-            });
-        }
-        applied.push(change);
+    if let Err(error) = complete_pending_ledger(&mut plan, &mut applied) {
+        let rollback = rollback_link_changes(&plan, &applied, &lockfiles);
+        return Ok(CargoLinkOperationReport {
+            plan,
+            outcome: CargoLinkOutcome::ApplyFailed,
+            applied_files: applied
+                .iter()
+                .map(|change: &PlannedChange| change.target.clone())
+                .collect(),
+            verification,
+            rollback,
+            errors: vec![error.to_string()],
+        });
     }
 
     Ok(CargoLinkOperationReport {
@@ -146,6 +160,64 @@ pub fn apply_cargo_link_plan(
         rollback: CargoLinkRollback::not_required(),
         errors: Vec::new(),
     })
+}
+
+/// Mark the pending ledger record verified once the patch and resolution
+/// checks have passed. The record was written before the patch so a killed
+/// link is reversible; clearing the marker keeps a successful link's ledger
+/// identical to records made by older versions.
+fn complete_pending_ledger(
+    plan: &mut CargoDependencyPlan,
+    applied: &mut Vec<PlannedChange>,
+) -> Result<(), DepsError> {
+    let Some(key) = plan.desired.as_ref().map(|desired| desired.key.clone()) else {
+        return Ok(());
+    };
+    let store = RepoLinkStateStore::for_checkout(&key.consumer_repo);
+    let before = read_optional_string(store.path())?;
+    let Some(before_raw) = before.as_deref() else {
+        return Ok(());
+    };
+    let mut state: RepoLinkState = serde_json::from_str(before_raw)
+        .map_err(|error| DepsError::json("parse", store.path(), error))?;
+    let Some(link) = state.links.iter_mut().find(|link| link.key == key) else {
+        return Ok(());
+    };
+    if !link.cargo_pending_verification {
+        return Ok(());
+    }
+    link.cargo_pending_verification = false;
+    state.normalize();
+    let after = render_repo_state(&state, store.path())?;
+    if before.as_deref() == Some(after.as_str()) {
+        return Ok(());
+    }
+    let change = PlannedChange {
+        target: store.path().to_path_buf(),
+        action: PlannedChangeAction::Update,
+        description: "mark the desired Cargo dependency link verified".to_owned(),
+        before,
+        after: Some(after.clone()),
+    };
+    apply_exact_change(&change)?;
+    if let Some(existing) = applied
+        .iter_mut()
+        .rev()
+        .find(|change| change.target == store.path())
+    {
+        existing.after = Some(after.clone());
+    } else {
+        applied.push(change);
+    }
+    if let Some(planned) = plan
+        .operation
+        .changes
+        .iter_mut()
+        .find(|change| change.target == store.path())
+    {
+        planned.after = Some(after);
+    }
+    Ok(())
 }
 
 /// Record the committed blob of every tracked lockfile this link resolves.

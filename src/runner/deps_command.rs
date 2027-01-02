@@ -1385,6 +1385,7 @@ mod tests {
             }],
             cargo_resolutions: Vec::new(),
             cargo_ownership: None,
+            cargo_pending_verification: false,
         };
         let report = DependencyStatusReport {
             links: vec![DependencyLinkReport {
@@ -1478,6 +1479,7 @@ mod tests {
                     }],
                     cargo_resolutions: Vec::new(),
                     cargo_ownership: None,
+                    cargo_pending_verification: false,
                 }],
             })
             .unwrap();
@@ -1533,6 +1535,7 @@ mod tests {
                 config_created_by_effigy: true,
                 cargo_dir_created_by_effigy: true,
             }),
+            cargo_pending_verification: false,
         })
         .collect();
         RepoLinkStateStore::for_repo(&repo_root)
@@ -1615,6 +1618,7 @@ mod tests {
             }],
             cargo_resolutions: Vec::new(),
             cargo_ownership: None,
+            cargo_pending_verification: false,
         };
         RepoLinkStateStore::for_repo(&repo_root)
             .write(&RepoLinkState {
