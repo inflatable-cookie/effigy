@@ -1,6 +1,6 @@
 //! Memory-only task admission for a foreground tree.
 use super::*;
-use effigy_kernel::custody::{Custody, Exit, OwnedProcess, ProcessSpec, SpawnError};
+use effigy_kernel::custody::{Custody, Exit, OwnedProcess, ProcessSpec, SpawnError, SpawnOptions};
 use effigy_kernel::root::StateRoot;
 use effigy_kernel::run::ForegroundRun;
 
@@ -185,16 +185,26 @@ impl TaskRun {
     ) -> Result<OwnedProcess, RunnerError> {
         self.verify_admission()?;
         let cx = kernel::effects();
+        let role = || {
+            if auxiliary {
+                SpawnOptions::auxiliary()
+            } else {
+                SpawnOptions::workload()
+            }
+        };
         let process: Result<_, SpawnError> = match &self.memory {
             Some(memory) => {
                 let mut memory = memory
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Custody::spawn_foreground_with_handoff(&mut memory, spec, &cx, !auxiliary, handoff)
+                Custody::spawn(&mut *memory, spec, &cx, role().with_handoff(handoff))
             }
-            None => {
-                Custody::spawn_with_handoff(&mut *self.run_mut()?, spec, &cx, !auxiliary, handoff)
-            }
+            None => Custody::spawn(
+                &mut *self.run_mut()?,
+                spec,
+                &cx,
+                role().with_handoff(handoff),
+            ),
         };
         process.map_err(|error| {
             RunnerError::task_invocation(format!("process custody refused: {error}"))

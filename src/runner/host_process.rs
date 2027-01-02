@@ -4011,6 +4011,7 @@ while True:
                 label: "dependency-transition-fixture".to_owned(),
             },
             &cx,
+            effigy_kernel::custody::SpawnOptions::workload(),
         )
         .expect("spawn custody fixture");
         let nonce = child.identity().nonce.clone();

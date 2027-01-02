@@ -245,7 +245,7 @@ impl<'a> Run<'a> {
 #[cfg(all(test, feature = "fault-injection"))]
 mod tests {
     use super::*;
-    use crate::custody::{Custody, EnvValue, Lifetime, ProcessSpec, Terminal};
+    use crate::custody::{Custody, EnvValue, Lifetime, ProcessSpec, SpawnOptions, Terminal};
     use crate::fault::{self, Fault, Point};
     use crate::run::tests::{cleanup, context, id, next, Fake};
     fn inv(owner: ResourceId) -> ResolvedInvocation {
@@ -346,7 +346,13 @@ mod tests {
             1,
             "socket receipt waits for the complete set"
         );
-        let child = Custody::spawn(&mut run, process(fixture.path()), &cx).unwrap();
+        let child = Custody::spawn(
+            &mut run,
+            process(fixture.path()),
+            &cx,
+            SpawnOptions::workload(),
+        )
+        .unwrap();
         run.advance(Phase::Active).unwrap();
         request(
             &cx,
@@ -423,7 +429,13 @@ mod tests {
             .unwrap();
             let listener = run.control_socket().unwrap();
             fault::arm_point(Point::StoreCommitBefore, failure);
-            assert!(Custody::spawn(&mut run, process(fixture.path()), &cx).is_err());
+            assert!(Custody::spawn(
+                &mut run,
+                process(fixture.path()),
+                &cx,
+                SpawnOptions::workload()
+            )
+            .is_err());
             fault::arm(None);
             assert!(!fixture.path().join("ran").exists());
             let effects = run.effects().unwrap();

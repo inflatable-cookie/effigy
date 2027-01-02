@@ -244,8 +244,13 @@ fn assert_handoff_reader_survives_from(source: i32) {
     let mut run = foreground_begin(&cx, &root);
     let mut process = spec(home.path());
     process.lifetime = Lifetime::Finite(Duration::from_secs(10));
-    let mut child =
-        Custody::spawn_foreground_with_handoff(&mut run, process, &cx, true, Some(reader)).unwrap();
+    let mut child = Custody::spawn(
+        &mut run,
+        process,
+        &cx,
+        SpawnOptions::workload().with_handoff(Some(reader)),
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0, "the child read its handoff after exec");
     child.complete_foreground(&mut run, exit).unwrap();

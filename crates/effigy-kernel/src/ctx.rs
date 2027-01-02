@@ -372,7 +372,7 @@ impl std::error::Error for ClassError {}
 /// ```compile_fail
 /// # use effigy_kernel::{ctx::ObserveContext, custody::{Custody, ProcessSpec}, run::Run};
 /// fn spawn(cx: &ObserveContext, run: &mut Run<'_>, spec: ProcessSpec) {
-///     Custody::spawn(run, spec, cx);
+///     Custody::spawn(run, spec, cx, SpawnOptions::workload());
 /// }
 /// ```
 /// ```compile_fail

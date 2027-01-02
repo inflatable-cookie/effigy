@@ -4,7 +4,9 @@ use super::driver::{drive, drive_part, Scenario};
 use super::oracles::Oracle;
 use super::world::{self, install_audits, World};
 use super::*;
-use crate::custody::{Custody, Lifetime, OwnedProcess, ProcessReceipt, ProcessSpec, Terminal};
+use crate::custody::{
+    Custody, Lifetime, OwnedProcess, ProcessReceipt, ProcessSpec, SpawnOptions, Terminal,
+};
 use crate::fault::Point;
 use crate::gate::{Gate, Wait};
 use crate::id::*;
@@ -879,6 +881,7 @@ fn a_complete_run_owns_no_process_another_drive_minted() {
             label: "other-drive".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .expect("lingering workload");
     let lingering_pid = lingering.identity().identity.pid;
@@ -908,7 +911,8 @@ fn a_complete_run_owns_no_process_another_drive_minted() {
     );
     let mut spec = workload(&home, "exit 0", finite());
     spec.terminal = Terminal::Pipe;
-    let mut process = Custody::spawn(&mut run, spec, &cx).expect("workload");
+    let mut process =
+        Custody::spawn(&mut run, spec, &cx, SpawnOptions::workload()).expect("workload");
     process
         .write_stdin(b"\n", Instant::now() + Duration::from_secs(5))
         .expect("workload stdin");
@@ -1034,7 +1038,12 @@ impl Scenario for ManagedAttach {
         );
         let spec = workload(home, LINGER, Lifetime::Open(OpenReason::DevServer));
         let mut anchors = AnchorPin::default();
-        let _process = attempt!(run, &cx, fake, Custody::spawn(&mut run, spec, &cx));
+        let _process = attempt!(
+            run,
+            &cx,
+            fake,
+            Custody::spawn(&mut run, spec, &cx, SpawnOptions::workload())
+        );
         anchors.pin(std::slice::from_ref(&_process));
         attempt!(run, &cx, fake, run.advance(Phase::Active));
         // A front end's stop is a durable fenced request, never a signal.
