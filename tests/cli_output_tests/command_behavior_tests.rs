@@ -13,11 +13,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::support::{
-    git_commit_all, init_git_repo, parse_stdout_json, release_cargo_project, run_cli_command,
-    run_json_cli_command, run_json_cli_command_with_manifest, run_json_task_success,
-    temp_execution_workspace, temp_workspace, wait_for_path_exists, wait_for_positive_pid,
-    write_effigy_release_root_marker, write_fake_effigy_install_repo, write_release_changelog,
-    write_release_manifest, FixtureCommandExt,
+    git_commit_all, init_git_repo, parse_stdout_json, private_effigy_home, release_cargo_project,
+    run_cli_command, run_json_cli_command, run_json_cli_command_with_manifest,
+    run_json_task_success, temp_execution_workspace, temp_workspace, wait_for_path_exists,
+    wait_for_positive_pid, write_effigy_release_root_marker, write_fake_effigy_install_repo,
+    write_release_changelog, write_release_manifest, FixtureCommandExt,
 };
 
 static CLI_PROCESS_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -729,6 +729,7 @@ fn cli_doctor_supports_colorized_output_when_forced() {
         .arg(&root)
         .env("EFFIGY_COLOR", "always")
         .env_remove("NO_COLOR")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("run effigy");
 
@@ -1059,6 +1060,7 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
         .arg("--repo")
         .arg(&root)
         .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_owned()
@@ -1298,6 +1300,7 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
         .arg("--repo")
         .arg(&consumer)
         .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .env("CARGO_HOME", &cargo_home)
         .env("PATH", &path_value)
         .output_owned()
@@ -1322,6 +1325,7 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
         .arg("--repo")
         .arg(&consumer)
         .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .env("CARGO_HOME", &cargo_home)
         .env("PATH", &path_value)
         .output_owned()

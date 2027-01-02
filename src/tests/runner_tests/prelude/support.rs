@@ -10,7 +10,9 @@ pub(in crate::runner::tests) mod runtime {
 
     pub(in crate::runner::tests) fn run_doctor(args: DoctorArgs) -> Result<String, RunnerError> {
         let ports = crate::runner::doctor_ports::RunnerDoctorPorts::new();
-        effigy_doctor::run_doctor(args, &ports).map_err(RunnerError::from)
+        crate::contract_test_support::with_private_effigy_home(|| {
+            effigy_doctor::run_doctor(args, &ports).map_err(RunnerError::from)
+        })
     }
 }
 

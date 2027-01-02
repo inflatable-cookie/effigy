@@ -26,6 +26,13 @@ pub(super) fn temp_workspace(name: &str) -> PathBuf {
     root
 }
 
+/// An empty Effigy home for a command that would otherwise read the operator's
+/// real one. Pass it as `EFFIGY_TEST_CONTAINERS_HOME`.
+pub(super) fn private_effigy_home() -> PathBuf {
+    effigy_test_support::Fixture::thread_lifetime("effigy-private-home-")
+        .expect("owned private Effigy home")
+}
+
 // Use only when the real binary's invocation cwd enters task execution.
 // Discovery and explicit --repo fixtures retain their separate OS-temp roots.
 pub(super) fn temp_execution_workspace(name: &str) -> PathBuf {
@@ -146,6 +153,7 @@ pub(super) fn run_json_cli_command(root: &Path, args: &[&str]) -> Output {
     }
     command
         .env("NO_COLOR", "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("run effigy")
 }
@@ -158,6 +166,7 @@ pub(super) fn run_cli_command(root: &Path, args: &[&str]) -> Output {
     }
     command
         .env("NO_COLOR", "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("run effigy")
 }

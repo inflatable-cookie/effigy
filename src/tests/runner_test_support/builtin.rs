@@ -26,7 +26,12 @@ pub(crate) fn run_builtin_err(root: PathBuf, name: &str, args: &[&str]) -> Runne
 }
 
 pub(crate) fn run_builtin(root: PathBuf, name: &str, args: &[&str]) -> Result<String, RunnerError> {
-    run_manifest_task_with_cwd(&builtin_invocation(name, args), root)
+    let run = || run_manifest_task_with_cwd(&builtin_invocation(name, args), root);
+    if name == "doctor" {
+        crate::contract_test_support::with_private_effigy_home(run)
+    } else {
+        run()
+    }
 }
 
 pub(crate) fn assert_builtin_ok_empty(root: PathBuf, name: &str, args: &[&str]) {

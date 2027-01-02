@@ -2,6 +2,8 @@ use effigy_test_support::process::FixtureCommandExt;
 use std::fs;
 use std::process::Command;
 
+use super::support::private_effigy_home;
+
 #[test]
 fn retirement_commands_emit_json_errors_without_effects() {
     let fixture =
@@ -217,6 +219,7 @@ fn retired_notice_stderr(fixture: &effigy_test_support::Fixture, args: &[&str]) 
         .current_dir(fixture.path())
         .args(args)
         .env("NO_COLOR", "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("effigy command");
     String::from_utf8(output.stderr).expect("utf8 stderr")
