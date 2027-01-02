@@ -616,23 +616,32 @@ pub(crate) fn classify_round(
     verdict
 }
 
+/// The group's live members, leader first and then oldest first.
+///
+/// Callers signal members one at a time in this order, so a parent must always
+/// precede its children. Darwin's inventory lists newest members first; in that
+/// order a waited-on child dies before its shell is signalled, and the shell
+/// runs its script's next command (effigy#1426, effigy#1505). A parent always
+/// starts before its child, and the pid settles a tie in Linux's coarser ticks.
 pub(crate) fn live_pids(pgid: u32) -> io::Result<Vec<u32>> {
-    let mut pids: Vec<u32> = group_membership(pgid)?
+    let mut live: Vec<ProcessIdentity> = group_membership(pgid)?
         .into_iter()
         .filter_map(|row| match row {
-            MembershipRow::Live(identity) => Some(identity.pid),
+            MembershipRow::Live(identity) => Some(identity),
             MembershipRow::NotLive(_) | MembershipRow::Unproven(_) => None,
         })
         .collect();
-    // The leader (pid == pgid) comes first. Darwin's inventory lists newest
-    // members first, so signalling in inventory order terms a waited-on child
-    // before its shell leader; the leader then runs its next command before
-    // its own TERM lands (effigy#1426).
-    if let Some(leader) = pids.iter().position(|pid| *pid == pgid) {
-        let pid = pids.remove(leader);
-        pids.insert(0, pid);
-    }
-    Ok(pids)
+    live.sort_by_key(|identity| {
+        let started = match identity.start {
+            ProcessStartIdentity::LinuxTicks(ticks) => (ticks, 0),
+            ProcessStartIdentity::MacOs {
+                seconds,
+                microseconds,
+            } => (seconds, microseconds),
+        };
+        (identity.pid != pgid, started, identity.pid)
+    });
+    Ok(live.into_iter().map(|identity| identity.pid).collect())
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn group_pids(_pgid: u32) -> io::Result<Vec<u32>> {

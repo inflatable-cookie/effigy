@@ -1,0 +1,1 @@
+Stopping a run no longer lets a nested script carry on to its next command. Effigy signals a run's processes one at a time, and on macOS a shell inside the run could see its current command stopped first and start the next one before its own stop arrived. Every parent is now stopped before its children.
