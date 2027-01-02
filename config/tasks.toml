@@ -59,7 +59,7 @@
 # focused-package-scope.sh refuses an unscoped one before anything builds (#1306).
 "test:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-package-scope.sh sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 }] }
 # Focused repros retain the owning durable-journal budget (600s per test).
-"test:focused:journal-heavy" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/journal-heavy-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1900000 }] }
+"test:focused:journal-heavy" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/journal-heavy-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1900000 }] }
 
 "test:docs:parity" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --filterset 'test(documentation_coverage_tests::) & (test(project_local_and_distributed_effigy_skills_have_semantic_parity) | test(public_help_families_and_current_contract_paths_are_documented))' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 600000 }] }
 
@@ -526,7 +526,7 @@
   { id = "bound-owner-integrations", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(container_command::support::tests::) | test(container_command::secret_env::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-builder" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "builder-activation", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(direct_builder_activation_tests::) | test(run_manifest_task_run_array_rhai_steps_support_container_helpers)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
+  { id = "builder-activation", run = "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(direct_builder_activation_tests::) | test(run_manifest_task_run_array_rhai_steps_support_container_helpers)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 
 # Exercise the milestone's captured/concurrent runner shape, rather than the
@@ -751,7 +751,7 @@
 ] }
 "prepush:ci" = { visibility = "public", group = "Validation", description = "Check library and CLI tests, docs, JSON contracts and architecture before pushing.", run = [
   { task = "contracts check-json --print-selected=json" },
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail",
+  "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail",
   { task = "qa:docs" },
   { task = "qa:architecture" },
 ] }

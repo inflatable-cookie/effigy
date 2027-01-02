@@ -92,10 +92,13 @@ yourself to test against a different build. Plain shell steps also receive
 uses that binary, while a bare `effigy` command in the step still resolves
 through `PATH`.
 
-`effigy test:focused` runs arbitrary `{args}`, so it cannot know which selected
-tests nest an invocation: it supplies this checkout's uplifted
-`target/debug/effigy` for all of them and keeps an explicit
-`EFFIGY_EXECUTABLE`. A checkout with no built CLI gets one build through the
+`effigy test:focused` (along with this repository's `effigy test`,
+`test:focused:journal-heavy`, `test:ci:fixtures`, `qa:ci:fast`, `qa:ci:local`,
+`prepush:ci`, and `test:workspace:artifact-builder`) runs through
+`scripts/focused-executable.sh`. Because an outer Effigy injects
+`EFFIGY_EXECUTABLE` naming itself into plain shell steps and host suites, the
+wrapper ignores any inherited value and always supplies this checkout's uplifted
+`target/debug/effigy`. A checkout with no built CLI gets one build through the
 same Oxide selector route (`build --bin effigy`) before the tests start, so the
 gap is never discovered as a late custody failure inside a test that does not
 mention Effigy.
