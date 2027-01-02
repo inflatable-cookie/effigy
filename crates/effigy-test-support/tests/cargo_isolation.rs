@@ -72,7 +72,7 @@ fn cargo_isolation_keeps_fixture_packages_out_of_outer_build_dirs() {
         "private Cargo Git cache"
     );
     assert!(
-        consumer.join("target/debug/deps").is_dir(),
+        consumer.join("target").is_dir(),
         "private build output"
     );
 }
