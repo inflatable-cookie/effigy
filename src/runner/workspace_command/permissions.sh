@@ -5,6 +5,16 @@
 # With --mounts-only, only verifies declared named-volume mounts and exits.
 # Output uses NUL-delimited records so paths with spaces, tabs, newlines, and
 # leading dashes are preserved losslessly.
+#
+# Data-safety rules by phase:
+# - Phase 1 (mountinfo): Rule 1 (refuse detached volumes before any mutation)
+#   and Rule 4 (leave unidentified/malformed mounts alone and report them).
+# - Phase 2 (identity & privdrop): resolve uid:gid; refuse uid 0 in repair mode.
+# - Mode A (--check): read-only inspection & access probe; zero mutations.
+# - Mode B (repair): Step 3 pre-flight symlink/mount/forbidden-rust checks;
+#   Steps 4-6 mutate ONLY --owned-* targets (Rule 2: never host/shared/external),
+#   using find -P -xdev + boundary/mountinfo -prune + ! -type l + chown -h
+#   (Rule 3: skip child mounts, never follow symlinks).
 
 set -uf
 
@@ -201,13 +211,17 @@ elif command -v su >/dev/null 2>&1; then
   [ -n "$su_user" ] && su -s /bin/sh "$su_user" -c true 2>/dev/null && priv_mode="su"
 fi
 
+require_priv_mode() {
+  [ -n "$priv_mode" ] || fail_out "privdrop-failed" "$ws_user" "cannot drop privileges to uid=$uid gid=$gid"
+}
+
 run_access_probe() {
   case "$priv_mode" in
     direct) sh -c "$PROBE_SUBSCRIPT" effigy-probe "$@" ;;
     setpriv) setpriv --reuid "$uid" --regid "$gid" --clear-groups sh -c "$PROBE_SUBSCRIPT" effigy-probe "$@" ;;
     chroot) chroot --userspec="$uid:$gid" / sh -c "$PROBE_SUBSCRIPT" effigy-probe "$@" ;;
     su) su -s /bin/sh "$su_user" -c "$PROBE_SUBSCRIPT" -- effigy-probe "$@" ;;
-    *) fail_out "privdrop-failed" "$ws_user" "cannot drop privileges to uid=$uid gid=$gid" ;;
+    *) return 1 ;;
   esac
 }
 
@@ -230,6 +244,7 @@ if [ "$check_only" -eq 1 ]; then
     [ -e "$_cp" ] || return 0
     _meta=$(stat_meta "$_cp") || fail_out "stat-failed" "$_cp" "failed to stat \`$_cp\`"
     set -- $_meta; _puid=$1 _pgid=$2
+    require_priv_mode
     _acc=$(run_access_probe "$_cp" no) || fail_out "access-failed" "$_cp" "access probe failed"
     [ "$_acc" = "unwritable" ] && { emit3 "FINDING" "unwritable" "$_cp"; _had=1; }
     if [ "$_puid" != "$uid" ] || [ "$_pgid" != "$gid" ]; then emit3 "FINDING" "unowned" "$_cp"; _had=1; fi
@@ -394,6 +409,7 @@ while [ "$i" -le "$pr_n" ]; do
 done
 
 if [ "$ap_n" -gt 0 ]; then
+  require_priv_mode
   acc_out=$(run_access_probe "$@") || fail_out "access-failed" "" "numeric-user access probe failed"
   cm_n=0; ai=0; _old_ifs=$IFS; IFS='
 '

@@ -1373,33 +1373,58 @@ mod tests {
     fn temp_tree_skips_child_mounts_and_never_follows_symlinks() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path();
-        let (user, _, _) = current_user_spec();
-        let (spy_bin, log) = install_mutation_spy(root);
+        let (_, uid, gid) = current_user_spec();
+        // Use a foreign target gid so `find ! ( -user uid -a -group foreign_gid )`
+        // genuinely matches every owned file and invokes `chown`. A dry-run `chown`
+        // spy records every resolved path (handling `-execdir` relative `./name`
+        // arguments via `$PWD`) without mutating on-disk ownership.
+        let foreign_gid = gid.saturating_add(1);
+        let foreign_user = format!("{uid}:{foreign_gid}");
+        let spy_bin = root.join("chown-spy-bin");
+        let chown_log = root.join("chown-targets.log");
+        std::fs::create_dir_all(&spy_bin).expect("spy bin");
+        let chown_shim = spy_bin.join("chown");
+        std::fs::write(
+            &chown_shim,
+            format!(
+                "#!/bin/sh\nseen=0\nfor arg in \"$@\"; do\n  if [ \"$seen\" -eq 1 ]; then\n    case \"$arg\" in\n      /*) printf '%s\\n' \"$arg\" >> '{}' ;;\n      *) printf '%s/%s\\n' \"$(pwd -P)\" \"${{arg#./}}\" >> '{}' ;;\n    esac\n  elif [ \"$arg\" = '--' ]; then\n    seen=1\n  fi\ndone\nexit 0\n",
+                chown_log.display(),
+                chown_log.display()
+            ),
+        )
+        .expect("write chown spy");
+        std::fs::set_permissions(&chown_shim, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod chown spy");
 
         let owned = root.join("owned");
+        let inside_file = owned.join("inside.txt");
         let declared_child = owned.join("declared-bind");
-        let undeclared_child = owned.join("undeclared-mount");
+        let undeclared_child = owned.join("undeclared mount\\child");
         let outside = root.join("outside");
         std::fs::create_dir_all(&declared_child).expect("declared child");
         std::fs::create_dir_all(&undeclared_child).expect("undeclared child");
         std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(&inside_file, b"owned").expect("inside file");
         std::fs::write(declared_child.join("host.txt"), b"host").expect("host file");
         std::fs::write(undeclared_child.join("extra.txt"), b"extra").expect("extra file");
         let secret = outside.join("secret.txt");
         std::fs::write(&secret, b"secret").expect("secret");
-        let escape_link = owned.join("escape-link");
-        symlink(&secret, &escape_link).expect("symlink");
+        let escape_file_link = owned.join("escape-link");
+        let escape_dir_link = owned.join("escape-dir-link");
+        symlink(&secret, &escape_file_link).expect("file symlink");
+        symlink(&outside, &escape_dir_link).expect("dir symlink");
 
-        // Make declared_child & undeclared_child read-only so any accidental
-        // write or mutation inside them would also be caught.
+        // `undeclared_child` (with a space and backslash) is listed ONLY in
+        // mountinfo, not in --boundary, proving mountinfo child-mount pruning
+        // and awk octal-escape handling directly.
         let mountinfo = write_mountinfo(root, &[&owned, &undeclared_child]);
 
-        let (ok, report, _) = run_script_local(
+        let (_ok, _report, _stderr) = run_script_local(
             &[
                 "--mountinfo",
                 mountinfo.to_str().unwrap(),
                 "--user",
-                &user,
+                &foreign_user,
                 "--named-volume",
                 owned.to_str().unwrap(),
                 "--boundary",
@@ -1411,17 +1436,29 @@ mod tests {
             ],
             Some(&spy_bin),
         );
-        assert!(ok && report.ok, "repair should succeed: {report:?}");
-        let mutations = read_mutations(&log);
+        let chowned = std::fs::read_to_string(&chown_log).unwrap_or_default();
         assert!(
-            !mutations.contains("declared-bind")
-                && !mutations.contains("undeclared-mount")
-                && !mutations.contains("secret.txt")
-                && !mutations.contains("escape-link"),
-            "child mounts and symlink targets must never be mutated: {mutations}"
+            chowned.lines().any(|line| line.ends_with("/inside.txt")),
+            "repair must actually invoke chown on owned entries (non-vacuous): {chowned}"
         );
+        for forbidden in [
+            "declared-bind",
+            "host.txt",
+            "undeclared mount\\child",
+            "extra.txt",
+            "escape-link",
+            "escape-dir-link",
+            "secret.txt",
+            "/outside",
+        ] {
+            assert!(
+                !chowned.contains(forbidden),
+                "child mounts and symlink targets must never be passed to chown ({forbidden}): {chowned}"
+            );
+        }
 
-        // A symlink at a target path itself must fail closed before any mutation.
+        // A symlink at a target path itself must fail closed before any chown.
+        let _ = std::fs::remove_file(&chown_log);
         let sym_target = root.join("sym-target");
         symlink(&outside, &sym_target).expect("sym target");
         let (ok, report, _) = run_script_local(
@@ -1429,7 +1466,7 @@ mod tests {
                 "--mountinfo",
                 mountinfo.to_str().unwrap(),
                 "--user",
-                &user,
+                &foreign_user,
                 "--owned-recursive",
                 sym_target.to_str().unwrap(),
             ],
@@ -1439,6 +1476,11 @@ mod tests {
         assert_eq!(
             report.failure.as_ref().map(|(c, _, _)| c.as_str()),
             Some("symlink")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&chown_log).unwrap_or_default(),
+            "",
+            "symlink target must stop before any chown"
         );
     }
 
@@ -1546,20 +1588,36 @@ mod tests {
 
         let spaced = root.join("dir with spaces");
         let newlined = root.join("dir\nwith\nnewline");
+        let slashed = root.join("dir\\with\\backslash");
         let dashed = root.join("-leading-dash");
         let globbed = root.join("glob[1]*?");
         let child_with_nl = spaced.join("child mount\nname");
-        for dir in [&spaced, &newlined, &dashed, &globbed, &child_with_nl] {
+        for dir in [
+            &spaced,
+            &newlined,
+            &slashed,
+            &dashed,
+            &globbed,
+            &child_with_nl,
+        ] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
         std::fs::write(spaced.join("-dash file.txt"), b"ok").expect("write");
         std::fs::write(newlined.join("line\nfile.txt"), b"ok").expect("write");
+        std::fs::write(slashed.join("back\\slash.txt"), b"ok").expect("write");
         std::fs::write(dashed.join("--weird"), b"ok").expect("write");
         std::fs::write(globbed.join("a*b?c[1]"), b"ok").expect("write");
 
         let mountinfo = write_mountinfo(
             root,
-            &[&spaced, &newlined, &dashed, &globbed, &child_with_nl],
+            &[
+                &spaced,
+                &newlined,
+                &slashed,
+                &dashed,
+                &globbed,
+                &child_with_nl,
+            ],
         );
 
         let (ok, report, stderr) = run_script_local(
@@ -1573,6 +1631,8 @@ mod tests {
                 "--named-volume",
                 newlined.to_str().unwrap(),
                 "--named-volume",
+                slashed.to_str().unwrap(),
+                "--named-volume",
                 dashed.to_str().unwrap(),
                 "--named-volume",
                 globbed.to_str().unwrap(),
@@ -1582,6 +1642,8 @@ mod tests {
                 spaced.to_str().unwrap(),
                 "--owned-recursive",
                 newlined.to_str().unwrap(),
+                "--owned-recursive",
+                slashed.to_str().unwrap(),
                 "--owned-recursive",
                 dashed.to_str().unwrap(),
                 "--owned-recursive",
