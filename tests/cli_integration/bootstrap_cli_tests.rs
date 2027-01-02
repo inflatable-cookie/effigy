@@ -5,6 +5,7 @@
 
 use effigy_test_support::process::FixtureCommandExt;
 
+use crate::cli::command;
 use crate::support::temp_workspace;
 use serde_json::Value;
 use std::fs;
@@ -125,10 +126,8 @@ fn create_project_remote(
 }
 
 fn effigy(args: &[&str], cwd: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(args)
+    command(cwd, args)
         .env("NO_COLOR", "1")
-        .current_dir(cwd)
         .output_owned()
         .expect("run effigy")
 }
@@ -453,12 +452,10 @@ primary_service = "app"
     )
     .expect("write manifest");
     let bin = fake_path(&root, &["git"]);
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("bootstrap")
+    let output = command(&root, &["bootstrap"])
         .env("NO_COLOR", "1")
         .env("PATH", &bin)
         .env("HOME", root.join("home"))
-        .current_dir(&root)
         .output_owned()
         .expect("run effigy bootstrap");
 

@@ -8,10 +8,12 @@
 
 #![cfg(unix)]
 
+use crate::cli::{command, remove_env, EFFIGY, NESTED_RUN_ENV};
+use crate::process::{wait_exit, wait_for};
 use effigy_test_support::process::{FixtureCommandExt, OwnedChild as Child};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// `setup` is the lock another run holds until the test releases it. `outer`
@@ -46,19 +48,15 @@ impl Fixture {
     }
 
     fn effigy(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = command(&self.repo, args);
         command
-            .args(args)
-            .current_dir(&self.repo)
             .env("HOME", &self.home)
-            .env("EFFIGY_TEST_BIN", env!("CARGO_BIN_EXE_effigy"))
+            .env("EFFIGY_TEST_BIN", EFFIGY)
             .env("NO_COLOR", "1")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        remove_env(&mut command, NESTED_RUN_ENV);
         command
     }
 
@@ -175,25 +173,10 @@ fn wait_for_nested_at_gate(outer: &mut Child, pid_file: &Path, setup_gates: &[Pa
 }
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let started = Instant::now();
-    while !ready() {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "timed out waiting for {what}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            return Some(status);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
+    assert!(
+        wait_for(Duration::from_secs(30), || ready().then_some(())).is_some(),
+        "timed out waiting for {what}"
+    );
 }
 
 #[test]

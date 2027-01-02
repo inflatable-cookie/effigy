@@ -4,11 +4,13 @@
 
 #![cfg(unix)]
 
-use effigy_test_support::process::{FixtureCommandExt, OwnedChild};
+use crate::cli::{command, remove_env, ADMISSION_ENV, NESTED_RUN_ENV};
+use crate::process::{wait_exit, wait_for, wait_gone};
+use effigy_test_support::process::FixtureCommandExt;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// `$1` joins the running set, waits until a second member is running unless
 /// an overlap was already seen, then leaves. Serial execution exits 9.
@@ -63,23 +65,19 @@ impl Fixture {
     }
 
     fn effigy(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = command(&self.repo, args);
         command
-            .args(args)
-            .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("NO_COLOR", "1")
-            .env_remove("EFFIGY_TASK_CONCURRENCY")
-            .env_remove("EFFIGY_ADMISSION_HOOK")
-            .env_remove("EFFIGY_ADMISSION_HOOK_TIMEOUT_MS")
-            .env_remove("EFFIGY_ADMITTED")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
-            .env_remove("EFFIGY_RUN_DEADLINE_MS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        remove_env(&mut command, NESTED_RUN_ENV);
+        remove_env(&mut command, ADMISSION_ENV);
+        remove_env(
+            &mut command,
+            &["EFFIGY_TASK_CONCURRENCY", "EFFIGY_RUN_DEADLINE_MS"],
+        );
         command
     }
 
@@ -134,33 +132,19 @@ fn text(output: &Output) -> String {
 }
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !ready() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn wait_exit(child: &mut OwnedChild) -> ExitStatus {
-    let mut status = None;
-    wait_until("effigy to exit", || {
-        status = child.try_wait().expect("try_wait");
-        status.is_some()
-    });
-    status.expect("exit status")
-}
-
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only asks whether the recorded pid still exists.
-    unsafe { libc::kill(pid, 0) == 0 }
+    assert!(
+        wait_for(Duration::from_secs(60), || ready().then_some(())).is_some(),
+        "timed out waiting for {what}"
+    );
 }
 
 fn assert_all_gone(fixture: &Fixture, names: &[&str]) {
     for name in names {
         for pid in fixture.pids(name) {
-            wait_until(&format!("member {name} pid {pid} to be gone"), || {
-                !alive(pid)
-            });
+            assert!(
+                wait_gone(pid, Duration::from_secs(60)),
+                "member {name} pid {pid} survived"
+            );
         }
     }
 }
@@ -422,7 +406,7 @@ run = "sh linger.sh nested"
 fn fail_fast_stops_the_other_members_and_leaves_no_process_behind() {
     let fixture = Fixture::new(FAIL_FAST);
     let mut child = fixture.effigy(&["qa"]).spawn_owned().expect("spawn");
-    let status = wait_exit(&mut child);
+    let status = wait_exit(&mut child, Duration::from_secs(60)).expect("effigy exits");
     let output = child.wait_with_output().expect("output");
     assert_eq!(status.code(), Some(5), "{}", text(&output));
     assert!(!fixture.exists("queued.ran"), "{}", text(&output));
@@ -464,7 +448,7 @@ fn a_signal_stops_every_member_and_starts_no_more() {
         });
         // SAFETY: signals the Effigy process this test started.
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-        let status = wait_exit(&mut child);
+        let status = wait_exit(&mut child, Duration::from_secs(60)).expect("effigy exits");
         let output = child.wait_with_output().expect("output");
         assert_eq!(status.code(), Some(128 + signal), "{}", text(&output));
         assert!(!fixture.exists("queued.ran"), "{}", text(&output));
@@ -484,7 +468,7 @@ fn a_run_stop_request_stops_every_member() {
         fixture.exists("shell.pids") && fixture.exists("nested.pids")
     });
     let stop = fixture.run(&["run", "stop", "par-stop"]);
-    let status = wait_exit(&mut child);
+    let status = wait_exit(&mut child, Duration::from_secs(60)).expect("effigy exits");
     let output = child.wait_with_output().expect("output");
     assert!(stop.status.success(), "{}", text(&stop));
     assert!(!status.success(), "{}", text(&output));
@@ -520,7 +504,7 @@ fn a_killed_owner_leaves_no_member_behind() {
         fixture.exists("shell.pids") && fixture.exists("nested.pids")
     });
     child.kill().expect("kill the owner");
-    wait_exit(&mut child);
+    wait_exit(&mut child, Duration::from_secs(60)).expect("effigy exits");
     assert_all_gone(&fixture, &["shell", "nested"]);
 }
 

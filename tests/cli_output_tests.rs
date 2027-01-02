@@ -1,3 +1,15 @@
+#[allow(dead_code, reason = "shared with the cli_integration binary")]
+#[path = "support/cli.rs"]
+mod cli;
+#[cfg(unix)]
+#[allow(dead_code, reason = "shared with the cli_integration binary")]
+#[path = "support/process.rs"]
+mod process;
+#[cfg(unix)]
+#[allow(dead_code, reason = "shared with the cli_integration binary")]
+#[path = "support/terminal.rs"]
+mod terminal;
+
 #[path = "cli_output_tests/bundle_user_inputs_tests.rs"]
 mod bundle_user_inputs_tests;
 #[path = "cli_output_tests/command_behavior_tests.rs"]

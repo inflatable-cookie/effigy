@@ -5,15 +5,13 @@
 
 #![cfg(unix)]
 
-use nix::fcntl::{fcntl, FcntlArg, OFlag};
-use nix::pty::{openpty, Winsize};
+use crate::cli::{command, remove_env, ADMISSION_ENV, NESTED_RUN_ENV};
+use crate::terminal::{Terminal, TerminalMode};
+use effigy_test_support::process::FixtureCommandExt;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitStatus};
+use std::time::Duration;
 
 struct Fixture {
     _home: effigy_test_support::Fixture,
@@ -40,107 +38,32 @@ impl Fixture {
         }
     }
 
-    /// Runs `host` with stdout and stderr on a private PTY, so step lines
-    /// render exactly as they do for an operator. Returns the exit status
-    /// and everything the terminal received.
-    fn run_host_on_pty(&self) -> (ExitStatus, String) {
-        let window = Winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pty = openpty(Some(&window), None).expect("open private PTY");
-        let master = fs::File::from(pty.master);
-        let slave = fs::File::from(pty.slave);
-        let child_stdin = slave.try_clone().expect("clone PTY stdin");
-        let child_stdout = slave.try_clone().expect("clone PTY stdout");
-        let child_stderr = slave.try_clone().expect("clone PTY stderr");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        command
-            .args(["host"])
-            .current_dir(&self.repo)
-            .env("HOME", &self.home)
+    fn host(&self) -> Command {
+        let mut host = command(&self.repo, &["host"]);
+        host.env("HOME", &self.home)
             .env("NO_COLOR", "1")
-            .env("TMPDIR", &self.tmp)
-            .env_remove("CI")
-            .env_remove("EFFIGY_TASK_CONCURRENCY")
-            .env_remove("EFFIGY_ADMISSION_HOOK")
-            .env_remove("EFFIGY_ADMISSION_HOOK_TIMEOUT_MS")
-            .env_remove("EFFIGY_ADMITTED")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
-            .env_remove("EFFIGY_RUN_DEADLINE_MS")
-            .stdin(Stdio::from(child_stdin))
-            .stdout(Stdio::from(child_stdout))
-            .stderr(Stdio::from(child_stderr));
-        let mut child = command.spawn().expect("spawn effigy on the PTY");
-        drop(slave);
-        // The master reads without blocking, and the reader stops on request:
-        // a leftover fd holder on the slave side must not hang the test at
-        // EOF after the child has already exited.
-        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("master nonblocking");
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut reader_master = master.try_clone().expect("clone PTY master");
-        let reader_stop = Arc::clone(&stop);
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match reader_master.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if reader_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            bytes
-        });
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("poll effigy") {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("timed out waiting for effigy to exit on the PTY");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        // Drain what the terminal still holds, briefly, then stop the reader.
-        std::thread::sleep(Duration::from_millis(300));
-        stop.store(true, Ordering::Relaxed);
-        let output = reader.join().expect("PTY reader");
-        (status, String::from_utf8_lossy(&output).into_owned())
+            .env("TMPDIR", &self.tmp);
+        remove_env(
+            &mut host,
+            &["CI", "EFFIGY_TASK_CONCURRENCY", "EFFIGY_RUN_DEADLINE_MS"],
+        );
+        remove_env(&mut host, ADMISSION_ENV);
+        remove_env(&mut host, NESTED_RUN_ENV);
+        host
+    }
+
+    /// Runs `host` with stdout and stderr on a private PTY, so step lines
+    /// render exactly as they do for an operator.
+    fn run_host_on_pty(&self) -> (ExitStatus, String) {
+        let mut terminal = Terminal::spawn(self.host(), TerminalMode::Stdio);
+        let status = terminal.finish(Duration::from_secs(60));
+        (status, terminal.output().into_owned())
     }
 
     /// Runs `host` with piped stdio: step lines stay silent, but a genuine
-    /// failure retains its failed-step record (streaming output does not).
+    /// failure retains its failed-step record.
     fn run_host_piped(&self) -> (ExitStatus, String) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        command
-            .args(["host"])
-            .current_dir(&self.repo)
-            .env("HOME", &self.home)
-            .env("NO_COLOR", "1")
-            .env("TMPDIR", &self.tmp)
-            .env_remove("CI")
-            .env_remove("EFFIGY_TASK_CONCURRENCY")
-            .env_remove("EFFIGY_ADMISSION_HOOK")
-            .env_remove("EFFIGY_ADMISSION_HOOK_TIMEOUT_MS")
-            .env_remove("EFFIGY_ADMITTED")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
-            .env_remove("EFFIGY_RUN_DEADLINE_MS")
-            .stdin(Stdio::null());
-        let output = command.output().expect("run effigy piped");
+        let output = self.host().output_owned().expect("run effigy piped");
         let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
         combined.push_str(&String::from_utf8_lossy(&output.stderr));
         (output.status, combined)

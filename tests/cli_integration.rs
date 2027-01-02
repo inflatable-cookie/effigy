@@ -5,6 +5,15 @@
 //! are grouped here to link once. Every test keeps its name and assertions.
 //! Each module's tests still run as their own processes under nextest.
 
+#[path = "support/cli.rs"]
+mod cli;
+#[cfg(unix)]
+#[path = "support/process.rs"]
+mod process;
+#[cfg(unix)]
+#[path = "support/terminal.rs"]
+mod terminal;
+
 #[cfg(unix)]
 #[path = "support/sentinel.rs"]
 mod sentinel;
