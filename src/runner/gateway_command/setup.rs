@@ -20,7 +20,7 @@ use crate::runner::gateway_client::{
 };
 use crate::runner::render::json_text;
 
-use super::{daemon, elevation, legacy, GatewayLocation};
+use super::{daemon, elevation, GatewayLocation};
 
 #[cfg(target_os = "macos")]
 mod broker;
@@ -64,31 +64,10 @@ pub(super) fn run(
         Ok(_) => return Err(bail(&"Barge manages this gateway installation; use `barge gateway install` to manage its system setup").into()),
     }
     let current = read_effigy_setup(state)?;
-    let legacy_paths = legacy::LegacyPaths::production(&location.home);
-    let legacy = legacy::observe_legacy(&legacy_paths, uid);
-    let retire_legacy = || -> Result<(), RunnerError> {
-        legacy
-            .validate_system_targets(&legacy_paths, uid)
-            .map_err(|error| bail(&error))?;
-        legacy::retire_legacy(
-            &legacy,
-            &legacy_paths,
-            uid,
-            legacy::stop_daemon,
-            elevation::apply,
-            elevation::run_user_systemctl,
-        )
-        .map_err(|error| bail(&error).into())
-    };
     if remove && current.is_none() {
-        return remove_without_current(&legacy, suffixes, output_json, retire_legacy);
+        return Ok(render_setup(suffixes, true, output_json));
     }
-    let suffixes = setup_suffixes(
-        current.as_ref(),
-        suffixes,
-        if remove { &[] } else { legacy.suffixes() },
-    )
-    .map_err(|error| bail(&error))?;
+    let suffixes = setup_suffixes(current.as_ref(), suffixes).map_err(|error| bail(&error))?;
     if current
         .as_ref()
         .is_some_and(|setup| setup.suffixes != suffixes)
@@ -100,18 +79,6 @@ pub(super) fn run(
     #[cfg(target_os = "macos")]
     let broker = broker::Plan::new(current.as_ref(), uid, remove).map_err(|error| bail(&error))?;
 
-    if !remove && legacy.is_present() {
-        ensure_mkcert_available()?;
-        let preview = ResolverPlan::preview_install(Path::new("/"), RESOLVER, &suffixes, DNS_PORT)
-            .map_err(|error| bail(&error))?;
-        for file in preview.files() {
-            let path = elevation::trusted_target(&file.path).map_err(|error| bail(&error))?;
-            if !legacy.owns_resolver(&path).map_err(|error| bail(&error))? {
-                validate_resolver(file, current.as_ref()).map_err(|error| bail(&error))?;
-            }
-        }
-        retire_legacy()?;
-    }
     let plan =
         resolver_plan(Path::new("/"), RESOLVER, &suffixes, remove).map_err(|error| bail(&error))?;
     for file in plan.files() {
@@ -152,7 +119,6 @@ pub(super) fn run(
             broker
                 .apply(remove, elevation::apply, elevation::install_executable)
                 .map_err(|error| bail(&error))?;
-            legacy.remove_receipt().map_err(|error| bail(&error))?;
             Ok(())
         })?;
     }
@@ -177,7 +143,6 @@ fn validate_resolver(
 pub(super) fn setup_suffixes(
     current: Option<&EffigySetup>,
     requested: &[String],
-    legacy_suffixes: &[String],
 ) -> Result<Vec<String>, barge_gateway::Error> {
     if requested.is_empty() {
         if let Some(setup) = current {
@@ -185,41 +150,8 @@ pub(super) fn setup_suffixes(
         }
     }
     let mut names = requested.to_vec();
-    names.extend_from_slice(legacy_suffixes);
     names.push(DEFAULT_SUFFIX.to_owned());
     normalize_suffixes(&names)
-}
-
-pub(super) fn remove_without_current(
-    legacy: &legacy::LegacyObservation,
-    requested: &[String],
-    output_json: bool,
-    retire: impl FnOnce() -> Result<(), RunnerError>,
-) -> Result<String, RunnerError> {
-    if !legacy.is_present() {
-        return Ok(render_setup(requested, true, output_json));
-    }
-    retire()?;
-    legacy.remove_receipt().map_err(|error| {
-        GatewayClientError::new("remove the legacy Effigy gateway setup receipt", error)
-    })?;
-    let suffixes = legacy.suffixes();
-    Ok(if output_json {
-        json_text(&LegacySetupRemovedPayload {
-            schema: "effigy.gateway.command.v1",
-            command: "setup",
-            status: "removed",
-            legacy_gateway_detected: true,
-            suffixes,
-        })
-    } else if suffixes.is_empty() {
-        "Removed legacy Effigy gateway setup".to_owned()
-    } else {
-        format!(
-            "Removed legacy Effigy gateway setup for {}",
-            suffixes.join(", ")
-        )
-    })
 }
 
 pub(super) fn resolver_plan(
@@ -452,21 +384,12 @@ pub(super) fn setup_tls(
     })
 }
 
-/// Every `effigy gateway setup` result. Only the legacy removal adds a field.
+/// Every `effigy gateway setup` result.
 #[derive(Serialize)]
 struct SetupPayload<'a> {
     schema: &'static str,
     command: &'static str,
     status: &'a str,
-    suffixes: &'a [String],
-}
-
-#[derive(Serialize)]
-struct LegacySetupRemovedPayload<'a> {
-    schema: &'static str,
-    command: &'static str,
-    status: &'static str,
-    legacy_gateway_detected: bool,
     suffixes: &'a [String],
 }
 

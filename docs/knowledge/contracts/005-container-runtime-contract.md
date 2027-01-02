@@ -871,7 +871,7 @@ validated as a private root. Route claims, generation binding and owner-checked
 withdrawal are the same in both.
 
 See [gateway legacy upgrade and recovery](../architecture/034-gateway-legacy-upgrade-recovery.md)
-for migration from v0.16 or v0.17.
+for the v0.16/v0.17 migration available through v0.21.
 
 A private root's directories are owner-only (`0700`) and its files deny group
 and other writes. Creation paths state that mode instead of inheriting the

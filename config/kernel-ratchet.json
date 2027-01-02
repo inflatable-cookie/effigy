@@ -910,10 +910,6 @@
       "std::fs::remove_file": 1,
       "std::fs::write": 8
     },
-    "src/runner/gateway_command/legacy.rs": {
-      "std::fs::remove_file": 2,
-      "std::fs::write": 2
-    },
     "src/runner/gateway_command/setup/broker.rs": {
       "std::fs::write": 1
     },
