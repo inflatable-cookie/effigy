@@ -449,16 +449,20 @@ kind = "tag"
 }
 
 fn run_release_cli(root: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    // A gate or lockfile sync runs Cargo inside the fixture; keep its home and
+    // build output inside the fixture instead of inheriting the host's.
+    effigy_test_support::cargo::isolate_command(
+        &mut command,
+        &effigy_test_support::cargo::fixture_cargo_home(root),
+    );
+    command
         .arg("--json")
         .arg("--repo")
         .arg(root)
         .args(args)
         .env("HOME", home)
         .env("NO_COLOR", "1")
-        // A gate builds the fixture with plain Cargo, so its output belongs in
-        // the fixture, not in whatever target directory the test host set.
-        .env("CARGO_TARGET_DIR", root.join("target"))
         .output_owned()
         .expect("run effigy")
 }
@@ -1751,13 +1755,17 @@ fn release_status_drops_the_recorded_version_once_prepare_committed_it() {
     assert_eq!(payload["run"]["status"], "paused", "{json}");
     assert_eq!(payload["run"]["stage"], "prepare", "{json}");
 
-    let text = Command::new(env!("CARGO_BIN_EXE_effigy"))
+    let mut text_cmd = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    effigy_test_support::cargo::isolate_command(
+        &mut text_cmd,
+        &effigy_test_support::cargo::fixture_cargo_home(&root),
+    );
+    let text = text_cmd
         .arg("--repo")
         .arg(&root)
         .args(["release", "status"])
         .env("HOME", &home)
         .env("NO_COLOR", "1")
-        .env("CARGO_TARGET_DIR", root.join("target"))
         .output_owned()
         .expect("run effigy");
     let text_report = format!(
@@ -1800,14 +1808,18 @@ fn release_status_still_reports_without_an_absolute_home() {
     init_git_repo(&root);
     git_commit_all(&root, "fixture");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+    let mut status_cmd = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    effigy_test_support::cargo::isolate_command(
+        &mut status_cmd,
+        &effigy_test_support::cargo::fixture_cargo_home(&root),
+    );
+    let output = status_cmd
         .arg("--json")
         .arg("--repo")
         .arg(&root)
         .args(["release", "status"])
         .env_remove("HOME")
         .env("NO_COLOR", "1")
-        .env("CARGO_TARGET_DIR", root.join("target"))
         .output_owned()
         .expect("run effigy");
     let succeeded = output.status.success();

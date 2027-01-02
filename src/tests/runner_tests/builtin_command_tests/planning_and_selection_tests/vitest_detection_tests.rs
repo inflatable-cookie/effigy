@@ -1,14 +1,16 @@
 use crate::runner::tests::prelude::{
     assert_output_contains_all, assert_output_excludes_all, assert_path_exists,
-    assert_path_missing, fs, install_local_vitest, install_local_vitest_marker, plain_cargo_route,
-    run_builtin_ok, temp_workspace, write_isolated_cargo_package_manifest,
-    write_package_json_with_vitest_dev_dependency, write_root_manifest,
+    assert_path_missing, fs, install_local_vitest, install_local_vitest_marker,
+    isolated_cargo_route, lock_test, run_builtin_ok, temp_workspace,
+    write_isolated_cargo_package_manifest, write_package_json_with_vitest_dev_dependency,
+    write_root_manifest,
 };
 
 #[test]
 fn run_manifest_task_builtin_test_skips_vitest_when_only_a_transitive_binary_exists() {
-    let _route = plain_cargo_route();
+    let _guard = lock_test();
     let root = temp_workspace("builtin-test-skip-transitive-vitest");
+    let _route = isolated_cargo_route(&root);
     write_isolated_cargo_package_manifest(
         &root,
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",

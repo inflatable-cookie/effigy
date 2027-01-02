@@ -1288,6 +1288,12 @@ fn a_failed_prepare_commit_rolls_the_tree_back() {
 #[test]
 fn a_failed_prepare_lockfile_sync_after_fragment_fold_restores_tree_and_index() {
     let fixture = fixture("rollback-lockfile-sync");
+    let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
+    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
+        &effigy_test_support::cargo::isolated_env_entries(
+            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
+        ),
+    );
     let package_json_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\"\n}\n";
     let package_lock_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"fixture-app\",\n      \"version\": \"0.3.1\"\n    }\n  }\n}\n";
     let engine_toml_before =
@@ -1386,6 +1392,12 @@ kind = "tag"
 #[test]
 fn a_failed_prepare_commit_after_git_add_clears_staged_index_and_new_gitkeep() {
     let fixture = fixture("rollback-real-git-add");
+    let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
+    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
+        &effigy_test_support::cargo::isolated_env_entries(
+            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
+        ),
+    );
     let package_json_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\"\n}\n";
     let package_lock_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"fixture-app\",\n      \"version\": \"0.3.1\"\n    }\n  }\n}\n";
     let engine_toml_before =
@@ -1503,6 +1515,12 @@ kind = "tag"
 #[test]
 fn nested_cargo_and_package_lock_committed_run_aborts_cleanly_after_certify_failure() {
     let fixture = fixture("nested-abort-after-certify");
+    let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
+    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
+        &effigy_test_support::cargo::isolated_env_entries(
+            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
+        ),
+    );
     write(
         &fixture.root,
         "package.json",
@@ -2059,6 +2077,12 @@ fn prepare_rollback_and_discard_staged_report_uncleaned_prepared_residuals() {
     // with a nested git repo and rejects the commit: rollback must report the residual
     // instead of claiming the working tree returned to its pre-prepare state.
     let prepare_fixture = fixture("prepare-residual");
+    let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
+    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
+        &effigy_test_support::cargo::isolated_env_entries(
+            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
+        ),
+    );
     write(&prepare_fixture.root, "src/lib.rs", "pub fn fixture() {}\n");
     write(
         &prepare_fixture.root,
@@ -2352,6 +2376,12 @@ fn a_consumer_shorthand_table_prepares_unchanged() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/release_platform");
     for consumer in ["longhorn", "poodle", "underlay"] {
         let fixture = fixture(&format!("consumer-{consumer}"));
+        let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
+        let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
+            &effigy_test_support::cargo::isolated_env_entries(
+                &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
+            ),
+        );
         copy_tree(&fixtures.join(consumer), &fixture.root);
         // The consumer fixtures trim their workspaces to what resolution
         // reads. A prepare syncs the lockfile, so give the copied workspace the
