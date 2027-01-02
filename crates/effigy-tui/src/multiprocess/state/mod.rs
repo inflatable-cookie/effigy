@@ -98,7 +98,6 @@ impl SessionState {
                 entry.phase == EntryPhase::Waiting && matches!(
                     &entry.waiting_on,
                     Some(WaitOn::Entry { name: dependency, phase: EntryPhase::Starting | EntryPhase::Running })
-                        | Some(WaitOn::Launch { name: dependency, phase: EntryPhase::Starting | EntryPhase::Running })
                         if dependency == name
                 )
             }).then_some(name.as_str())

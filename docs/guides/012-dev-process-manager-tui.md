@@ -515,8 +515,7 @@ or probe it waits for; when multiple entries share the same failure cause,
 `--profile <name>` when non-default) in `next`. `--json` prints `effigy.managed.status.v1`: each process
 carries `waiting_on` when it is starting against a named wait, and the additive
 `waits` list carries `scope` (`workload`, `host` or `environment`), `phase`,
-`waiting_on` (`kind`, and `name`/`phase`, `healthy`/`total`, `probe` or
-`remaining_ms`) and `not_started_because` for an entry that never started. The
+`waiting_on` (`kind`, and `name`/`phase`, `healthy`/`total` or `probe`) and `not_started_because` for an entry that never started. The
 environment's host processes and phase publish their waits in the environment's
 own scope, so a `depends_on` wait and a listener's readiness probe are part of
 the same projection; a wait that settled is recorded as settled and never
@@ -528,8 +527,7 @@ process, its log command and the log's tail in the task error. `stop` is
 idempotent: on a closed run it reports the run's outcome. If the supervisor
 died, the run's sentinel has already settled it, or `stop` settles it.
 
-Start delays remain interruptible: stop cancels children that have not
-started yet. While a run is live, recovery, lease expiry and another
+Stop cancels children that have not started yet. While a run is live, recovery, lease expiry and another
 environment's handover cannot stop its environment before that run settles;
 a handover asks the run to stop and waits for its settle. Use the task's
 `stop` control before an unrelated explicit `container down`.

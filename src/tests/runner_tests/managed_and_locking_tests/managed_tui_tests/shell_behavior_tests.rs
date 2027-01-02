@@ -33,7 +33,6 @@ fn run_manifest_task_managed_tui_shell_behavior_contract_table() {
             root.display().to_string(),
             "disabled".to_owned(),
             "exec ${SHELL:-/bin/zsh} -i".to_owned(),
-            "0".to_owned(),
             "disabled".to_owned(),
         ]
     );

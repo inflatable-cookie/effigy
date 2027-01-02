@@ -4,8 +4,7 @@
 //! A managed session's entries are ordered by the plan, not by the tab bar: a
 //! workload waits for the entry the resolved start order puts before it and
 //! for the environment phase, an environment host process waits for the
-//! `depends_on` entries it declares, and the accepted legacy `start_after_ms`
-//! delays one entry without naming another. This module is the one place that
+//! `depends_on` entries it declares. This module is the one place that
 //! turns those facts into a per-entry phase and wait, so the TUI tab, the
 //! text/headless lines and the JSON record all say the same thing.
 //!
@@ -14,15 +13,13 @@
 //! - a waiting entry names the exact thing it waits for: the dependency and
 //!   that dependency's current phase, the environment and the containers that
 //!   are healthy, or the readiness probe with its elapsed time;
-//! - a delay that orders nothing names itself and what remains of it, never
-//!   another entry's label;
 //! - a definitive prerequisite failure is terminal and attributed: every
 //!   dependent is `not_started` with the dependency and what it reported, and
 //!   it may not start;
 //! - elapsed time belongs to the entry's own wait, so one entry's clock never
 //!   appears on another entry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -97,16 +94,8 @@ pub enum WaitOn {
     },
     /// Another entry of the same session, and the phase it is in now.
     Entry { name: String, phase: EntryPhase },
-    /// The scheduler launches the session's entries one at a time: this
-    /// entry's start is held by the entry the plan is launching now. It is a
-    /// real per-entry wait, not a declared dependency, so it is never
-    /// attributed as one (effigy#458).
-    Launch { name: String, phase: EntryPhase },
     /// A readiness probe of this entry itself.
     Probe { probe: String },
-    /// The accepted legacy delay: no dependency is named, so the wait names
-    /// itself and what remains.
-    Delay { remaining_ms: u64 },
 }
 
 impl WaitOn {
@@ -131,16 +120,7 @@ impl WaitOn {
             Self::Entry { name, phase } => {
                 format!("waiting for {name} ({})", phase.as_str())
             }
-            Self::Launch { name, phase } => {
-                format!("waiting for {name}'s launch ({})", phase.as_str())
-            }
             Self::Probe { probe } => format!("waiting for {probe} ({})", seconds(elapsed)),
-            Self::Delay { remaining_ms } => {
-                format!(
-                    "scheduled delay: {}s remaining",
-                    whole_seconds(*remaining_ms)
-                )
-            }
         }
     }
 
@@ -149,9 +129,7 @@ impl WaitOn {
         match self {
             Self::Environment { .. } => "environment".to_owned(),
             Self::Entry { name, phase } => format!("{name} {}", phase.as_str()),
-            Self::Launch { name, phase } => format!("{name} {}", phase.as_str()),
             Self::Probe { probe } => probe.clone(),
-            Self::Delay { remaining_ms } => format!("{}s delay", whole_seconds(*remaining_ms)),
         }
     }
 }
@@ -231,10 +209,6 @@ impl EntryState {
         let elapsed = Duration::from_millis(self.elapsed_ms);
         match self.phase {
             EntryPhase::Waiting => match &self.waiting_on {
-                Some(WaitOn::Delay { remaining_ms }) => WaitOn::Delay {
-                    remaining_ms: *remaining_ms,
-                }
-                .text(elapsed),
                 Some(WaitOn::Probe { .. }) => {
                     self.waiting_on.as_ref().expect("probe").text(elapsed)
                 }
@@ -284,19 +258,13 @@ impl EntryState {
     }
 
     /// Whether two reads name the same wait, for a front end that announces
-    /// each wait once. Elapsed time is excluded, and so is a delay's remaining
-    /// time: both tick on their own while the wait itself is unchanged. The
-    /// phase, what it waits on, and any failure attribution are compared.
+    /// each wait once. Elapsed time is excluded, because it ticks on its own
+    /// while the wait itself is unchanged. The phase, what it waits on, and
+    /// any failure attribution are compared.
     pub fn means_the_same_wait(&self, other: &Self) -> bool {
-        fn fixed(wait: &Option<WaitOn>) -> Option<WaitOn> {
-            match wait {
-                Some(WaitOn::Delay { .. }) => Some(WaitOn::Delay { remaining_ms: 0 }),
-                other => other.clone(),
-            }
-        }
         self.entry == other.entry
             && self.phase == other.phase
-            && fixed(&self.waiting_on) == fixed(&other.waiting_on)
+            && self.waiting_on == other.waiting_on
             && self.not_started_because == other.not_started_because
             && self.detail == other.detail
     }
@@ -355,9 +323,7 @@ pub struct OrderEntry {
 pub struct WorkloadOrder<'a> {
     pub name: &'a str,
     /// The entry's declared `after`; the one accepted value is `environment`.
-    /// It states the environment relationship rather than changing the order,
-    /// and the accepted legacy `start_after_ms` delay is fed while the run
-    /// holds the entry (`EntryWaits::delaying`), never resolved into the graph.
+    /// It states the environment relationship rather than changing the order.
     pub after: &'a [String],
 }
 
@@ -373,19 +339,11 @@ pub struct HostOrder<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionOrder {
     entries: Vec<OrderEntry>,
-    /// Whether one process launches these entries one at a time, so a queued
-    /// entry names the launch the plan is performing now. The run's supervisor
-    /// sequences workloads itself and names their waits, so their graph has no
-    /// scheduler hold (effigy#458).
-    scheduler: bool,
 }
 
 impl SessionOrder {
     pub fn new(entries: Vec<OrderEntry>) -> Self {
-        Self {
-            entries,
-            scheduler: false,
-        }
+        Self { entries }
     }
 
     /// The workload graph: the supervisor starts workloads one at a time in
@@ -410,10 +368,7 @@ impl SessionOrder {
                 after_environment: true,
             })
             .collect();
-        Self {
-            entries,
-            scheduler: false,
-        }
+        Self { entries }
     }
 
     /// The environment's host-process graph: each process waits first for the
@@ -434,10 +389,7 @@ impl SessionOrder {
                 after_environment: true,
             })
             .collect();
-        Self {
-            entries,
-            scheduler: true,
-        }
+        Self { entries }
     }
 
     pub fn entries(&self) -> &[OrderEntry] {
@@ -467,8 +419,7 @@ struct Environment {
 struct Record {
     phase: EntryPhase,
     since: Instant,
-    /// The wait that is not derived from the graph: a readiness probe or a
-    /// scheduled delay.
+    /// The wait that is not derived from the graph: a readiness probe.
     explicit: Option<WaitOn>,
     /// The graph-derived wait this entry showed last, so its clock restarts
     /// when that wait changes.
@@ -494,7 +445,7 @@ impl Record {
 
 /// Every entry's wait in one session, advanced by whoever owns the waits.
 ///
-/// The owner records transitions (a phase change, a probe, a delay, a failure)
+/// The owner records transitions (a phase change, a probe, a failure)
 /// and asks for `states`, so a front end never invents a label from screen
 /// order or a timer.
 #[derive(Debug, Clone)]
@@ -502,17 +453,6 @@ pub struct EntryWaits {
     order: SessionOrder,
     environment: Option<Environment>,
     records: BTreeMap<String, Record>,
-    /// The entry whose launch the plan is performing now: the one real
-    /// scheduler hold every queued entry names (effigy#458).
-    launching: Option<String>,
-    host_launch_order: Option<HostLaunchOrder>,
-}
-
-#[derive(Debug, Clone)]
-struct HostLaunchOrder {
-    selected: Vec<String>,
-    plain: BTreeSet<String>,
-    background: BTreeSet<String>,
 }
 
 impl EntryWaits {
@@ -535,29 +475,11 @@ impl EntryWaits {
             order,
             environment,
             records,
-            launching: None,
-            host_launch_order: None,
         }
     }
 
     pub fn order(&self) -> &SessionOrder {
         &self.order
-    }
-
-    /// The host activation considers these selected entries in dependency
-    /// order. Plain workloads wait for their predecessors and hold their
-    /// successors until their launch settles.
-    pub fn set_host_launch_order(
-        &mut self,
-        selected: Vec<String>,
-        plain: BTreeSet<String>,
-        background: BTreeSet<String>,
-    ) {
-        self.host_launch_order = Some(HostLaunchOrder {
-            selected,
-            plain,
-            background,
-        });
     }
 
     /// The environment phase reports the containers that are healthy now.
@@ -602,11 +524,6 @@ impl EntryWaits {
     /// The entry's process was launched.
     pub fn started(&mut self, entry: &str, now: Instant) {
         self.transition(entry, EntryPhase::Starting, now);
-        // Only a graph one process launches in order has a scheduler hold; the
-        // run's supervisor names a workload's own wait itself (effigy#458).
-        if self.order.scheduler && self.host_launch_order.is_none() {
-            self.launching = Some(entry.to_owned());
-        }
     }
 
     /// The entry's process is running.
@@ -617,15 +534,6 @@ impl EntryWaits {
     /// A listener reported ready; a plain process reached its running state.
     pub fn ready(&mut self, entry: &str, now: Instant) {
         self.transition(entry, EntryPhase::Ready, now);
-        self.end_launch(entry);
-    }
-
-    /// The plan has finished with `entry`'s launch, or the entry can never
-    /// start: nothing is held by it any more.
-    fn end_launch(&mut self, entry: &str) {
-        if self.launching.as_deref() == Some(entry) {
-            self.launching = None;
-        }
     }
 
     /// The entry's own start failed, with what it reported.
@@ -637,7 +545,6 @@ impl EntryWaits {
             record.explicit = None;
             record.detail = Some(detail.clone());
         }
-        self.end_launch(entry);
         // A start failure leaves nothing to wait for: every dependent, whether
         // it needed this entry's start or its readiness, is terminal.
         self.fail_dependents(entry, Attribution::new(entry, detail), now, Dependents::All);
@@ -654,7 +561,6 @@ impl EntryWaits {
             record.explicit = None;
             record.detail = Some(reason.to_owned());
         }
-        self.end_launch(entry);
         self.fail_dependents(
             entry,
             Attribution::new(entry, format!("failed: {reason}")),
@@ -679,7 +585,6 @@ impl EntryWaits {
                 record.not_started_because = Some(attribution);
             }
         }
-        self.end_launch(entry);
     }
 
     /// The plan aborted before reaching every entry: each one it never started
@@ -698,7 +603,6 @@ impl EntryWaits {
         for entry in unstarted {
             self.mark_not_started(&entry, cause.clone(), now);
         }
-        self.launching = None;
     }
 
     /// The entry's process exited with `code`.
@@ -709,12 +613,10 @@ impl EntryWaits {
             record.explicit = None;
             record.detail = Some(format!("({code})"));
         }
-        self.end_launch(entry);
         if code != 0 {
             // Only a dependent that needs this entry's *readiness* loses its
             // prerequisite: it never arrives. A dependent that only needs the
-            // entry to have started is not held by a later exit — it may be
-            // waiting on its own delay and still starts (effigy#458).
+            // entry to have started is not held by a later exit (effigy#458).
             self.fail_dependents(
                 entry,
                 Attribution::new(entry, format!("exited with {code}")),
@@ -733,33 +635,6 @@ impl EntryWaits {
             },
             now,
         );
-    }
-
-    /// The accepted legacy delay: how long this entry's start is still held.
-    pub fn delaying(&mut self, entry: &str, remaining: Duration, now: Instant) {
-        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-        let Some(record) = self.records.get_mut(entry) else {
-            return;
-        };
-        if record.phase != EntryPhase::Waiting {
-            return;
-        }
-        if !matches!(record.explicit, Some(WaitOn::Delay { .. })) {
-            record.wait_since = now;
-        }
-        record.explicit = Some(WaitOn::Delay {
-            remaining_ms: remaining_ms.max(1),
-        });
-    }
-
-    /// A delay that no longer holds the entry.
-    pub fn delay_elapsed(&mut self, entry: &str, now: Instant) {
-        if let Some(record) = self.records.get_mut(entry) {
-            if matches!(record.explicit, Some(WaitOn::Delay { .. })) {
-                record.explicit = None;
-                record.wait_since = now;
-            }
-        }
     }
 
     fn set_explicit(&mut self, entry: &str, wait: WaitOn, now: Instant) {
@@ -889,28 +764,7 @@ impl EntryWaits {
                 unmet.push(dependency.clone());
             }
         }
-        if let Some((launching, _)) = self.launch_blocker(entry) {
-            unmet.push(launching.to_owned());
-        }
         unmet
-    }
-
-    fn launch_blocker(&self, entry: &str) -> Option<(&str, EntryPhase)> {
-        if let Some(order) = &self.host_launch_order {
-            let plain = order.plain.contains(entry);
-            return order
-                .selected
-                .iter()
-                .take_while(|name| name.as_str() != entry)
-                .filter(|name| {
-                    (plain && !order.background.contains(*name)) || order.plain.contains(*name)
-                })
-                .filter_map(|name| Some((name.as_str(), self.records.get(name)?.phase)))
-                .find(|(_, phase)| !plan_moved_past(*phase));
-        }
-        let launching = self.launching.as_deref()?;
-        let phase = self.records.get(launching)?.phase;
-        (!plan_moved_past(phase)).then_some((launching, phase))
     }
 
     /// The wait an entry shows while it is `Waiting`, derived from the graph.
@@ -942,17 +796,7 @@ impl EntryWaits {
                 });
             }
         }
-        // A queued plain process is a launch barrier in its own right. A
-        // queued listener has no active launch to report.
-        let (launching, phase) = self.launch_blocker(entry)?;
-        let plain_barrier = self
-            .host_launch_order
-            .as_ref()
-            .is_some_and(|order| order.plain.contains(launching));
-        (phase != EntryPhase::Waiting || plain_barrier).then(|| WaitOn::Launch {
-            name: launching.to_owned(),
-            phase,
-        })
+        None
     }
 
     /// The entry's state now.
@@ -1023,23 +867,8 @@ enum Dependents {
     ReadinessOnly,
 }
 
-/// Whether the plan has finished with an entry: it observed the entry's
-/// launch and readiness, or the entry can never start.
-fn plan_moved_past(phase: EntryPhase) -> bool {
-    matches!(
-        phase,
-        EntryPhase::Ready | EntryPhase::Exited | EntryPhase::Failed | EntryPhase::NotStarted
-    )
-}
-
 fn seconds(elapsed: Duration) -> String {
     format!("{}s", elapsed.as_secs())
-}
-
-/// The whole seconds a delay still holds, never rounded down to zero while it
-/// still holds the entry.
-fn whole_seconds(remaining_ms: u64) -> u64 {
-    remaining_ms.div_ceil(1000)
 }
 
 #[cfg(test)]

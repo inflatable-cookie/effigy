@@ -9,7 +9,7 @@ fn setup_ranked_name_manifest(root: &Path) {
 }
 
 fn setup_ranked_task_refs(root: &Path) {
-    write_ranked_task_ref_manifest(root, None);
+    write_ranked_task_ref_manifest(root);
     write_ranked_catalog_tasks(root);
 }
 

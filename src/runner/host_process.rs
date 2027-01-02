@@ -905,7 +905,6 @@ mod tests {
             env: Vec::new(),
             depends_on: Vec::new(),
             secrets_required: false,
-            background: false,
             listener: None,
             restart,
             restart_delay_ms: 10,
@@ -998,11 +997,8 @@ mod tests {
         use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, OperationContext, Placement};
         use effigy_kernel::gate::{Gate, Wait};
 
-        let sleep_in = |name: &str| {
-            let mut process = host_process(name, "exec /bin/sleep 120", HostProcessRestart::Never);
-            process.background = true;
-            process
-        };
+        let sleep_in =
+            |name: &str| host_process(name, "exec /bin/sleep 120", HostProcessRestart::Never);
         let full = policy(&fixture.checkout, vec![sleep_in("app"), sleep_in("other")]);
         let app_only = policy(&fixture.checkout, vec![sleep_in("app")]);
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &full)
@@ -1080,12 +1076,11 @@ mod tests {
     #[test]
     fn host_process_owned_stop_names_pid_and_sigkill_after_grace() {
         let fixture = fixture();
-        let mut app = host_process(
+        let app = host_process(
             "app",
             "trap '' TERM; exec /bin/sleep 120",
             HostProcessRestart::Never,
         );
-        app.background = true;
         let policy = policy(&fixture.checkout, vec![app]);
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
             .expect("host process starts");
@@ -1400,14 +1395,12 @@ mod tests {
             "trap '' TERM; exec /bin/sleep 120",
             HostProcessRestart::Never,
         );
-        app.background = true;
         app.shutdown_grace_secs = 2;
         let mut stop_app = host_process(
             "app",
             "trap '' TERM; exec /bin/sleep 120",
             HostProcessRestart::Never,
         );
-        stop_app.background = true;
         stop_app.shutdown_grace_secs = 2;
         let stop_policy = policy(&fixture.checkout, vec![stop_app]);
         let policy = policy(&fixture.checkout, vec![app]);
@@ -1477,8 +1470,7 @@ mod tests {
 
         let fixture = fixture();
         let make_policy = |checkout: &Path| {
-            let mut app = host_process("app", "exec /bin/sleep 120", HostProcessRestart::Never);
-            app.background = true;
+            let app = host_process("app", "exec /bin/sleep 120", HostProcessRestart::Never);
             policy(checkout, vec![app])
         };
         let policy = make_policy(&fixture.checkout);

@@ -30,23 +30,11 @@ impl crate::ingress::ManifestInput {
         self.retired_config
             .merge(crate::retired_sections::strip(&mut self.value));
         reject_retired_keys(&self.value).map_err(serde::de::Error::custom)?;
+        crate::retired_host_order::reject(&self.value, &self.source_map)
+            .map_err(serde::de::Error::custom)?;
         let unknown_fields = crate::unknown_fields::strip(&mut self.value);
         let mut manifest = TaskManifest::deserialize(self.value)?;
         manifest.unknown_task_fields = unknown_fields;
-        // Keep legacy delays and use the existing once-per-manifest notice.
-        let retired_timers = manifest.retired_start_after_entries();
-        if !retired_timers.is_empty() {
-            let declared = retired_timers
-                .iter()
-                .map(|(task, profile, entry)| {
-                    format!("task `{task}` profile `{profile}` entry `{entry}`")
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.retired_config.record(format!(
-                "`start_after_ms` is deprecated and will be removed in v0.16 ({declared}); the configured delay still runs in v0.15. Express the prerequisite through readiness with `after = [\"environment\"]` (host processes order by `depends_on`)"
-            ));
-        }
         manifest.retired_config = self.retired_config;
         Ok(manifest)
     }
@@ -223,44 +211,6 @@ fn reject_draft_in_task(value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use crate::TaskManifest;
-
-    /// effigy#322: legacy delays load and the notice names their replacement.
-    #[test]
-    fn start_after_ms_still_loads_and_names_its_replacement() {
-        let manifest = toml::from_str::<TaskManifest>(
-            "[tasks.dev]\nmode = 'tui'\nconcurrent = [\n  { name = 'api', run = 'a', start_after_ms = 1500 },\n  { name = 'jobs', run = 'b' }\n]\n\n[tasks.dev.profiles.admin]\nconcurrent = [{ name = 'admin', run = 'c', start_after_ms = 10 }]\n",
-        )
-        .expect("retired timer still loads");
-        let notice = manifest
-            .retired_config
-            .notice(std::path::Path::new("effigy.toml"))
-            .expect("one notice");
-        for expected in [
-            "`start_after_ms` is deprecated and will be removed in v0.16",
-            "the configured delay still runs in v0.15",
-            "task `dev` profile `default` entry `api`",
-            "task `dev` profile `admin` entry `admin`",
-            "after = [\"environment\"]",
-            "depends_on",
-        ] {
-            assert!(notice.contains(expected), "{notice}");
-        }
-        assert!(!notice.contains("entry `jobs`"), "{notice}");
-        assert_eq!(
-            manifest.tasks["dev"].concurrent[0].start_after_ms,
-            Some(1500)
-        );
-    }
-
-    /// A manifest that does not declare the timer gets no notice for it.
-    #[test]
-    fn a_manifest_without_start_after_ms_has_no_ordering_notice() {
-        let manifest = toml::from_str::<TaskManifest>(
-            "[tasks.dev]\nmode = 'tui'\nconcurrent = [{ name = 'api', run = 'a' }]\n",
-        )
-        .expect("manifest");
-        assert!(manifest.retired_config.is_empty());
-    }
 
     #[test]
     fn drafts_table_is_refused_with_the_task_namespace_replacement() {

@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use crate::core::InputMode;
 use crate::multiprocess::render::{render_ui, RenderUiState};
 use crate::multiprocess::state::{ProcessStartupState, SessionState};
-use crate::waits::{EntryPhase, EntryState, EntryWaits, OrderEntry, SessionOrder};
+use crate::waits::{EntryPhase, EntryState, EntryWaits, SessionOrder};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TABS: [&str; 4] = ["lifecycle", "api", "front", "admin"];
@@ -298,30 +298,4 @@ fn a_failed_prerequisite_shows_not_started_with_attribution() {
             }),
         "no dependent may start"
     );
-}
-
-/// The accepted legacy delay shows what remains of it, not another entry's
-/// label.
-#[test]
-fn a_legacy_delay_tab_names_the_delay() {
-    let now = Instant::now();
-    let order = SessionOrder::new(vec![OrderEntry {
-        name: "jobs".to_owned(),
-        waits_for: Vec::new(),
-        waits_for_readiness: false,
-        after_environment: false,
-    }]);
-    let mut waits = EntryWaits::new(order, None, now);
-    waits.delaying("jobs", Duration::from_millis(1_200), now);
-    let startup = HashMap::from([("jobs".to_owned(), ProcessStartupState::Waiting)]);
-    let text = render_frame_with_names(
-        &waits,
-        &["lifecycle", "jobs"],
-        "jobs",
-        &startup,
-        now + Duration::from_secs(1),
-    );
-    assert!(text.contains("jobs ◌"), "{text}");
-    assert!(text.contains("scheduled delay: 2s remaining"), "{text}");
-    assert_no_spinner_or_generic_wait(&text);
 }

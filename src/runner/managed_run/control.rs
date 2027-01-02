@@ -79,7 +79,7 @@ pub(in crate::runner) struct ManagedStatus {
     pub(in crate::runner) warnings: Vec<String>,
     /// Every managed entry that has not started or is waiting — the run's
     /// workloads and its environment's host processes — with the exact
-    /// dependency, probe or delay it waits for, the scope that published it,
+    /// dependency or probe it waits for, the scope that published it,
     /// and the prerequisite that stopped it (effigy#458). Started processes
     /// carry `waiting_on` instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -743,8 +743,9 @@ mod tests {
         let task = WaitPublisher::fixture(repo, Some("app"));
         task.publish(&waiting(
             "jobs",
-            WaitOn::Delay {
-                remaining_ms: 1_200,
+            WaitOn::Environment {
+                healthy: Some(1),
+                total: Some(2),
             },
         ));
         // A settled record is not a wait and is never reported.
@@ -884,8 +885,9 @@ mod tests {
         ));
         task.publish(&waiting(
             "api-v1",
-            WaitOn::Delay {
-                remaining_ms: 2_000,
+            WaitOn::Entry {
+                name: "api".to_owned(),
+                phase: EntryPhase::Starting,
             },
         ));
         let described = wait_views(repo, task.run_id(), None)

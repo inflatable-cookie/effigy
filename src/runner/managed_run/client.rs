@@ -299,26 +299,6 @@ mod wait_line_tests {
         );
     }
 
-    /// A delay counts down while it holds the entry; the countdown is one
-    /// wait.
-    #[test]
-    fn a_counting_down_delay_prints_once() {
-        let delay = |remaining_ms: u64, elapsed_ms: u64| EntryState {
-            entry: "api".to_owned(),
-            phase: EntryPhase::Waiting,
-            waiting_on: Some(WaitOn::Delay { remaining_ms }),
-            not_started_because: None,
-            detail: None,
-            elapsed_ms,
-        };
-        let mut printed = BTreeMap::new();
-        assert_eq!(
-            wait_lines(&mut printed, [delay(3_000, 0)]),
-            "[managed] api: scheduled delay: 3s remaining\n"
-        );
-        assert_eq!(wait_lines(&mut printed, [delay(2_000, 1_000)]), "");
-    }
-
     /// A settled entry prints nothing and is forgotten, so a later wait for it
     /// prints again.
     #[test]

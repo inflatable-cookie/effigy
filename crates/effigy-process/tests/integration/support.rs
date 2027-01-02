@@ -68,22 +68,9 @@ pub(super) fn process_spec(name: &str, run: &str, cwd: &Path) -> ProcessSpec {
         name: name.to_owned(),
         run: run.to_owned(),
         cwd: cwd.to_path_buf(),
-        start_after_ms: 0,
         shutdown_on_exit: false,
         pty: false,
         env: std::collections::BTreeMap::new(),
-    }
-}
-
-pub(super) fn process_spec_with_delay(
-    name: &str,
-    run: &str,
-    cwd: &Path,
-    start_after_ms: u64,
-) -> ProcessSpec {
-    ProcessSpec {
-        start_after_ms,
-        ..process_spec(name, run, cwd)
     }
 }
 

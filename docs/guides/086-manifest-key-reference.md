@@ -610,7 +610,6 @@ At `tasks.<name>.concurrent[]`, `tasks.<name>.profiles.<name>.concurrent[]`.
 | `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |
 | `shutdown_on_exit` | boolean |  |
 | `start` | integer |  |
-| `start_after_ms` | integer | Retired ordering timer: a managed session starts workloads after observed readiness, never on a fixed delay. It still delays the entry for the v0.15 line and warns towards `after`/`depends_on`. |
 | `tab` | integer |  |
 | `task` | string |  |
 
@@ -703,7 +702,6 @@ A host-side process tied to a container's lifecycle.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `background` | boolean | Allow later independent processes to start while this plain process waits. Default `false`. |
 | `cwd` | string | Optional working directory, resolved relative to the manifest checkout. Defaults to the checkout root. |
 | `depends_on` | list of string | Named host processes whose endpoint files this process consumes. |
 | `env` | table of string | Literal environment values provided to this process. Managed dependency endpoint variables are added by Effigy. |

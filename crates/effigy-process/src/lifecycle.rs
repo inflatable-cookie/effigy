@@ -12,9 +12,8 @@ mod spawn;
 pub(super) fn spawn_process_instance(
     spec: &ProcessSpec,
     events_tx: &Sender<ProcessEvent>,
-    honor_start_delay: bool,
 ) -> Result<Arc<Mutex<Child>>, ProcessManagerError> {
-    spawn::spawn_process_instance(spec, events_tx, honor_start_delay)
+    spawn::spawn_process_instance(spec, events_tx)
 }
 
 pub(super) fn terminate_child_graceful(child: &Arc<Mutex<Child>>, timeout: Duration) {

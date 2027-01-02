@@ -28,9 +28,9 @@ pub(super) fn source<'p, 'r>(
     let mut entries = BTreeMap::new();
     let mut pending = VecDeque::new();
     for spec in specs {
-        if spec.start_after_ms != 0 || entries.contains_key(&spec.name) {
+        if entries.contains_key(&spec.name) {
             return Err(BuiltinError::task_invocation(
-                "test TUI requires unique suites without a start delay",
+                "test TUI requires unique suites",
             ));
         }
         pending.push_back(spec.name.clone());
@@ -467,7 +467,6 @@ mod tests {
             name: "suite".into(),
             run: command.into(),
             cwd: root.into(),
-            start_after_ms: 0,
             shutdown_on_exit: false,
             pty: true,
             env: BTreeMap::new(),
@@ -652,7 +651,6 @@ mod tests {
             name: name.into(),
             run: command.into(),
             cwd: root.into(),
-            start_after_ms: 0,
             shutdown_on_exit: false,
             pty: true,
             env: BTreeMap::new(),

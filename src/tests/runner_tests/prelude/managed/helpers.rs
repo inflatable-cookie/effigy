@@ -81,15 +81,7 @@ pub(in crate::runner::tests) fn managed_plan_process_row(
     output: &str,
     process_name: &str,
 ) -> Vec<String> {
-    let headers = [
-        "process",
-        "role",
-        "cwd",
-        "setup",
-        "run",
-        "start-after-ms",
-        "shutdown-on-exit",
-    ];
+    let headers = ["process", "role", "cwd", "setup", "run", "shutdown-on-exit"];
     let header = output
         .lines()
         .find(|line| line.split_whitespace().next() == Some("process"))

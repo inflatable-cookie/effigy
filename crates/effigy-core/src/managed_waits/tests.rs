@@ -191,8 +191,7 @@ fn a_failed_prerequisite_stops_every_dependent_with_attribution() {
 }
 
 /// A workload that only needs its predecessor to have *started* is not stopped
-/// by that predecessor's later nonzero exit: it may still be inside its own
-/// scheduled delay, and it starts when the delay elapses (effigy#458).
+/// by that predecessor's later nonzero exit (effigy#458).
 #[test]
 fn a_predecessor_exiting_nonzero_does_not_stop_a_start_only_dependent() {
     let clock = Clock::new();
@@ -212,30 +211,16 @@ fn a_predecessor_exiting_nonzero_does_not_stop_a_start_only_dependent() {
     ]);
     let mut waits = EntryWaits::new(order, None, clock.at(0.0));
     waits.started("api", clock.at(0.5));
-    // front is inside its own scheduled delay when api exits 7, with
-    // `fail_on_non_zero = false` the session keeps going.
-    waits.delaying("front", Duration::from_millis(1_500), clock.at(0.5));
+    // With `fail_on_non_zero = false` the session keeps going.
     waits.exited("api", 7, clock.at(0.6));
 
     let front = waits.state("front", clock.at(0.7)).expect("front's state");
-    assert_eq!(
-        front.phase,
-        EntryPhase::Waiting,
-        "front still starts after its delay"
-    );
+    assert_eq!(front.phase, EntryPhase::Waiting, "front still starts");
     assert_eq!(front.not_started_because, None);
-    assert_eq!(
-        front.waiting_on,
-        Some(WaitOn::Delay {
-            remaining_ms: 1_500
-        })
-    );
     assert!(
         waits.not_started().is_empty(),
         "no dependent was blocked by api's exit"
     );
-
-    waits.delay_elapsed("front", clock.at(2.1));
     assert!(waits.may_start("front"));
 }
 
@@ -313,55 +298,10 @@ fn an_exit_before_readiness_is_a_prerequisite_failure() {
     assert_eq!(front.not_started_because, None);
 }
 
-/// The accepted legacy `start_after_ms` names itself and what remains: it is
-/// never rendered as another entry's label.
+/// A host that declares no dependency waits for nothing but the environment:
+/// no other host's launch holds it (effigy#1473).
 #[test]
-fn a_legacy_delay_names_itself_not_another_entry() {
-    let clock = Clock::new();
-    let order = SessionOrder::workloads(&[
-        WorkloadOrder {
-            name: "api",
-            after: &[],
-        },
-        WorkloadOrder {
-            name: "jobs",
-            after: &[],
-        },
-    ]);
-    let mut waits = EntryWaits::new(order, None, clock.at(0.0));
-    waits.started("api", clock.at(0.0));
-    waits.delaying("jobs", Duration::from_millis(1_200), clock.at(0.0));
-    let jobs = waits.state("jobs", clock.at(0.0)).expect("jobs' state");
-    assert_eq!(jobs.phase, EntryPhase::Waiting);
-    assert_eq!(
-        jobs.waiting_on,
-        Some(WaitOn::Delay {
-            remaining_ms: 1_200
-        })
-    );
-    assert_eq!(jobs.status_line(), "scheduled delay: 2s remaining");
-    assert_eq!(jobs.tab_label(), "jobs [waiting: 2s delay]");
-    assert!(!jobs.status_line().contains("api"));
-    assert!(!waits.may_start("jobs"), "the delay still holds it");
-
-    waits.delay_elapsed("jobs", clock.at(1.2));
-    assert!(waits.may_start("jobs"), "the delay elapsed");
-    assert_eq!(
-        waits
-            .state("jobs", clock.at(1.3))
-            .expect("jobs' state")
-            .waiting_on,
-        None
-    );
-}
-
-/// A host that declares no dependency of its own still has a real wait: the
-/// plan launches entries one at a time, so it names that hold — a distinct
-/// kind, never an invented dependency (effigy#458).
-#[test]
-fn an_independent_host_names_the_scheduler_hold() {
-    use super::HostOrder;
-
+fn an_independent_host_waits_for_no_other_host() {
     let clock = Clock::new();
     let order = SessionOrder::hosts(&[
         HostOrder {
@@ -380,35 +320,8 @@ fn an_independent_host_names_the_scheduler_hold() {
 
     let jobs = waits.state("jobs", clock.at(2.0)).expect("jobs' state");
     assert_eq!(jobs.phase, EntryPhase::Waiting);
-    assert_eq!(
-        jobs.waiting_on,
-        Some(WaitOn::Launch {
-            name: "api".to_owned(),
-            phase: EntryPhase::Starting
-        })
-    );
-    assert_eq!(
-        jobs.waiting_on.as_ref().and_then(WaitOn::dependency),
-        None,
-        "the scheduler hold is not a dependency"
-    );
-    assert_eq!(
-        jobs.status_line(),
-        "waiting for api's launch (starting) (1s)"
-    );
-    assert_eq!(jobs.tab_label(), "jobs [waiting: api starting]");
-    assert!(!waits.may_start("jobs"));
-
-    // The plan moved past api: jobs launches without any dependency edge.
-    waits.ready("api", clock.at(3.0));
+    assert_eq!(jobs.waiting_on, None);
     assert!(waits.may_start("jobs"));
-    assert_eq!(
-        waits
-            .state("jobs", clock.at(4.0))
-            .expect("jobs' state")
-            .waiting_on,
-        None
-    );
 }
 
 /// The host graph maps `depends_on` to a readiness wait; the workload graph
@@ -671,38 +584,8 @@ fn base_clock() -> Instant {
     Instant::now()
 }
 
-#[test]
-fn background_hosts_are_not_launch_barriers() {
-    let now = Instant::now();
-    let order = SessionOrder::new(
-        ["jobs", "setup", "front"]
-            .into_iter()
-            .map(|name| OrderEntry {
-                name: name.to_owned(),
-                waits_for: vec![],
-                waits_for_readiness: false,
-                after_environment: false,
-            })
-            .collect(),
-    );
-    let mut waits = EntryWaits::new(order, None, now);
-    waits.set_host_launch_order(
-        vec!["jobs".into(), "setup".into(), "front".into()],
-        ["setup".into()].into_iter().collect(),
-        ["jobs".into()].into_iter().collect(),
-    );
-    assert_eq!(waits.state("setup", now).unwrap().waiting_on, None);
-    assert_eq!(
-        waits.state("front", now).unwrap().waiting_on,
-        Some(WaitOn::Launch {
-            name: "setup".into(),
-            phase: EntryPhase::Waiting
-        })
-    );
-}
-
-/// A wait keeps its identity while its clock runs: elapsed time and a delay's
-/// countdown are not part of it, but its target, phase and attribution are.
+/// A wait keeps its identity while its clock runs: elapsed time is not part of
+/// it, but its target, phase and attribution are.
 #[test]
 fn a_wait_keeps_its_identity_while_its_clock_runs() {
     let probe = |probe: &str, elapsed_ms: u64| EntryState {
@@ -718,18 +601,9 @@ fn a_wait_keeps_its_identity_while_its_clock_runs() {
     assert!(probe("GET / -> 200", 1_000).means_the_same_wait(&probe("GET / -> 200", 9_000)));
     assert!(!probe("GET / -> 200", 1_000).means_the_same_wait(&probe("GET /x -> 200", 1_000)));
 
-    let delay = |remaining_ms: u64| EntryState {
-        entry: "api".to_owned(),
-        phase: EntryPhase::Waiting,
-        waiting_on: Some(WaitOn::Delay { remaining_ms }),
-        not_started_because: None,
-        detail: None,
-        elapsed_ms: 0,
-    };
-    assert!(delay(3_000).means_the_same_wait(&delay(1_000)));
     let entry = |name: &str| EntryState {
         entry: name.to_owned(),
-        ..delay(1_000)
+        ..probe("GET / -> 200", 1_000)
     };
-    assert!(!delay(1_000).means_the_same_wait(&entry("front")));
+    assert!(!probe("GET / -> 200", 1_000).means_the_same_wait(&entry("front")));
 }

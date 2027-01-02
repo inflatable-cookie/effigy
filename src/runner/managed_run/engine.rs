@@ -127,7 +127,6 @@ pub(in crate::runner) struct WorkloadSpec {
     pub(in crate::runner) cwd: PathBuf,
     pub(in crate::runner) env: Vec<(String, EnvOverride)>,
     pub(in crate::runner) pty: bool,
-    pub(in crate::runner) start_after_ms: u64,
     pub(in crate::runner) shutdown_on_exit: bool,
     /// An exec workload: the remote group its leader records, and where.
     pub(in crate::runner) exec_group: Option<ExecGroupSpec>,
@@ -610,26 +609,17 @@ impl Owner {
         }
     }
 
-    /// Workloads in declared order with their start delays, then the owner
-    /// loop: control turns, client frames and workload exits.
+    /// Workloads in declared order, then the owner loop: control turns,
+    /// client frames and workload exits.
     fn supervise(&mut self, run: &mut TaskRun) -> End {
         let mut next = 0usize;
-        let mut next_at = Instant::now()
-            + Duration::from_millis(
-                self.workloads
-                    .first()
-                    .map_or(0, |workload| workload.spec.start_after_ms),
-            );
         let mut active = false;
         loop {
             if let Err(error) = run.verify_admission() {
                 return End::StartFailed(error.to_string(), None);
             }
-            while next < self.workloads.len() && Instant::now() >= next_at {
+            while next < self.workloads.len() {
                 let name = self.workloads[next].spec.name.clone();
-                // The delay this entry declared has elapsed: it was the only
-                // thing this entry itself still waited for.
-                self.waits.delay_elapsed(&name, Instant::now());
                 // A dependent never starts while the graph says it waits: its
                 // prerequisite failed or has not started (effigy#458).
                 if !self.waits.may_start(&name) {
@@ -656,21 +646,8 @@ impl Owner {
                 self.waits.refresh(now);
                 self.publish_waits(now);
                 next += 1;
-                next_at = Instant::now()
-                    + Duration::from_millis(
-                        self.workloads
-                            .get(next)
-                            .map_or(0, |workload| workload.spec.start_after_ms),
-                    );
             }
-            // The accepted legacy delay names what remains of itself, never
-            // another entry's label.
             let now = Instant::now();
-            if next < self.workloads.len() && now < next_at {
-                let name = self.workloads[next].spec.name.clone();
-                // Restated every turn: the wait says what remains of it.
-                self.waits.delaying(&name, next_at - now, now);
-            }
             self.waits.refresh(now);
             self.publish_waits(now);
             if !active && next == self.workloads.len() {
@@ -1652,7 +1629,6 @@ mod tests {
                 ),
             ],
             pty: true,
-            start_after_ms: 0,
             shutdown_on_exit: false,
             exec_group: None,
         };

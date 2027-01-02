@@ -44,9 +44,7 @@ impl ProcessSupervisor {
             }
         })?;
         self.terminate_child_graceful(process)?;
-        let mut restart_spec = spec;
-        restart_spec.start_after_ms = 0;
-        let replacement = lifecycle::spawn_process_instance(&restart_spec, &self.events_tx, false)?;
+        let replacement = lifecycle::spawn_process_instance(&spec, &self.events_tx)?;
         let mut processes = crate::locks::lock_tolerant(&self.processes);
         processes.insert(process.to_owned(), replacement);
         Ok(())
