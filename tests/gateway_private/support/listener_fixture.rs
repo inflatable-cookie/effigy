@@ -99,14 +99,21 @@ pub(crate) fn run_managed_listener_fixture_child() {
 /// already holds is skipped rather than handed to an adapter that must bind
 /// it strictly.
 pub(crate) fn fixture_listener_address(seed: &str) -> String {
+    fixture_listener_socket(seed)
+        .local_addr()
+        .expect("bound fixture listener address")
+        .to_string()
+}
+
+pub(crate) fn fixture_listener_socket(seed: &str) -> TcpListener {
     let start = seed.bytes().fold(0u32, |hash, byte| {
         hash.wrapping_mul(31).wrapping_add(u32::from(byte))
     });
     for offset in 0..1024 {
         let port = 20_000 + (start.wrapping_add(offset) % 4_000);
         let port = u16::try_from(port).expect("fixture listener port");
-        if TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return format!("127.0.0.1:{port}");
+        if let Ok(listener) = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            return listener;
         }
     }
     panic!("no free fixture listener port outside the ephemeral range");

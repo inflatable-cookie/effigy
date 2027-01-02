@@ -813,6 +813,13 @@ listener can start before another listener's readiness succeeds or fails.
 A withheld dependent's previous generation is settled under the dependency
 rules above.
 
+A named `container restart` resolves required secrets before waiting for a
+host activation in the same checkout and environment to settle. It uses the
+same wait limit as the environment gate and acquires that gate only for
+the subsequent stop and spawn. Listener supervision uses the custody stop
+report to verify the outgoing child's group closed before starting its next
+generation.
+
 The child receives `EFFIGY_MANAGED_HOST_LISTENER_BIND`, `HOST` and `PORT`, and
 the process's own `EFFIGY_HOST_PROCESS_PUBLIC_URL` and
 `EFFIGY_HOST_PROCESS_INTERNAL_URL`. `HOST`/`PORT` are the listener's own address:

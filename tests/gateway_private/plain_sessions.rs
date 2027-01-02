@@ -719,6 +719,37 @@ fn clear_vault_sources(command: &mut Command) {
     command.stdin(Stdio::null());
 }
 
+/// Keeps `up` in its host activation after the processes have recorded their
+/// environments. The supervisor can launch this child before it binds, but
+/// `up` cannot finish until the test releases it.
+fn hold_secret_fixture_activation(checkout: &Path) {
+    use super::adapterless_listener::{listener_declaration, plain_server};
+
+    fs::write(
+        checkout.join("activation-barrier.py"),
+        plain_server("ready") + "\nServer((host, int(port)), Handler).serve_forever()\n",
+    )
+    .expect("write activation barrier server");
+    let path = checkout.join("effigy.toml");
+    let mut manifest = fs::read_to_string(&path).expect("session manifest");
+    manifest.push_str(
+        r#"
+[[containers.web.host_processes]]
+name = "activation-barrier"
+run = 'while [ ! -f release-activation ]; do sleep 0.05; done; exec python3 activation-barrier.py'
+restart = "never"
+
+"#,
+    );
+    let bind = fixture_listener_address(&format!("activation-barrier:{}", checkout.display()));
+    manifest.push_str(&listener_declaration(
+        "activation-barrier.host.test",
+        &bind,
+        20,
+    ));
+    fs::write(path, manifest).expect("append activation barrier");
+}
+
 /// Runs the session, crashes the wrapped process once, restarts it by name and
 /// reads everything the session left behind.
 fn prove_wrapped_host_process_secrets(access: VaultAccess) {
@@ -740,8 +771,8 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
         scope,
     );
     // What the processes saw goes outside the tree the leak scan reads.
-    let seen = effigy_test_support::Fixture::workspace("host-secret-seen-").expect("seen");
-    let seen = seen.path().canonicalize().expect("canonical seen");
+    let observations = effigy_test_support::Fixture::workspace("host-secret-seen-").expect("seen");
+    let seen = observations.path().canonicalize().expect("canonical seen");
     let quoted = seen.display().to_string();
     let plain = PlainEnvironmentFixture::build_with(
         fixture.path(),
@@ -752,10 +783,11 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
         &format!(
             "n=$(ls '{quoted}' | grep -c '^api-env'); \
              /bin/ps -axww -o args= > '{quoted}/argv-'$n; \
-             /usr/bin/env > '{quoted}/api-env-'$n; \
+             /usr/bin/env > '{quoted}/.api-env-'$n; \
              printf 'api saw %s\\n' \"$DATABASE_URL\"; \
-             [ $n = 0 ] && exit 3; \
-             echo $$ > \"$API_PID_FILE\"; exec sleep 120"
+             if [ \"$n\" != 0 ]; then echo $$ > \"$API_PID_FILE.tmp\"; mv \"$API_PID_FILE.tmp\" \"$API_PID_FILE\"; fi; \
+             mv '{quoted}/.api-env-'$n '{quoted}/api-env-'$n; \
+             [ \"$n\" = 0 ] && exit 3; exec sleep 120"
         ),
         &format!(
             "/usr/bin/env > '{quoted}/worker-env'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 120"
@@ -789,6 +821,7 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
         ));
         fs::write(&manifest_path, manifest).expect("append nested effigy host process");
     }
+    hold_secret_fixture_activation(&plain.checkout);
     let mut cleanup = plain.cleanup();
     let output_path = fixture.path().join("dev-headless.log");
     let api_log = plain
@@ -873,7 +906,7 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
         });
     }
 
-    wait_for_file(&plain.api_pid);
+    wait_for_file(&seen.join("api-env-1"));
     wait_for_file(&plain.worker_pid);
     if access == VaultAccess::Environment {
         wait_for_file(&probe_pid);
@@ -899,22 +932,64 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
 
     let mut restart = container_command_for_env(&plain.checkout, &cleanup, "web");
     clear_vault_sources(&mut restart);
-    let restart = run_fixture_cli(
-        scope,
-        restart
-            .args(["restart", "api", "--json"])
-            .env("EFFIGY_SECRET_PASSPHRASE", HOST_PASSPHRASE),
+    let restart_stdout = fixture.path().join("restart.stdout");
+    let restart_stderr = fixture.path().join("restart.stderr");
+    let mut child = restart
+        .args(["restart", "api", "--json"])
+        .env("EFFIGY_SECRET_PASSPHRASE", HOST_PASSPHRASE)
+        .stdout(fs::File::create(&restart_stdout).expect("restart stdout"))
+        .stderr(fs::File::create(&restart_stderr).expect("restart stderr"))
+        .spawn_owned()
+        .expect("spawn named restart");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let stderr = fs::read_to_string(&restart_stderr).unwrap_or_default();
+        assert!(
+            child.try_wait().expect("poll named restart").is_none() && Instant::now() < deadline,
+            "named restart never waited for the held activation:\nstdout={}\nstderr={stderr}\nsession: {}",
+            fs::read_to_string(&restart_stdout).unwrap_or_default(),
+            report()
+        );
+        if stderr.contains("waiting for host activation of `web`") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read_to_string(&plain.api_pid).unwrap(), api_pid);
+    assert!(!seen.join("api-env-2").exists());
+    fs::write(plain.checkout.join("release-activation"), b"").expect("release activation barrier");
+    let pid = child.id();
+    let restart = Output {
+        status: child
+            .wait_with_output()
+            .expect("wait for named restart")
+            .status,
+        stdout: fs::read(&restart_stdout).expect("read restart stdout"),
+        stderr: fs::read(&restart_stderr).expect("read restart stderr"),
+    };
+    println!(
+        "[fixture] {scope}: named restart pid {pid} exited ({})",
+        restart.status
     );
-    assert!(restart.status.success(), "restart: {}", report());
+    assert!(
+        restart.status.success(),
+        "named restart ({}) failed:\nstdout={}\nstderr={}\nsession: {}",
+        restart.status,
+        String::from_utf8_lossy(&restart.stdout),
+        String::from_utf8_lossy(&restart.stderr),
+        report()
+    );
     wait_for_file(&seen.join("api-env-2"));
     let replaced = fs::read_to_string(seen.join("api-env-2")).expect("replaced generation");
+    assert_ne!(fs::read_to_string(&plain.api_pid).unwrap(), api_pid);
 
+    let expected_secret = format!("DATABASE_URL={HOST_SECRET}");
     for environment in [&crashed, &restarted, &replaced]
         .into_iter()
         .chain(nested_probe.as_ref())
     {
         assert!(
-            environment.contains(&format!("DATABASE_URL={HOST_SECRET}")),
+            environment.lines().any(|line| line == expected_secret),
             "a generation started without its secret: {}",
             report()
         );

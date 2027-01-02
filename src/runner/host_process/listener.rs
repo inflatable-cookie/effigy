@@ -416,26 +416,24 @@ pub(super) fn supervise_managed_host_listener<'a>(
     withdraw_managed_listener_route(spec, listener, &owner)?;
     state.route_owner = None;
     state.write(run, HostLifecycleStatus::Unavailable)?;
-    *last = Some(stop_generation(run, spec, &mut child, stopping));
+    let custody = last.insert(stop_generation(run, spec, &mut child, stopping));
     if stopping {
         write_terminal_listener_state(run, spec, supervisor_pid, stop_cause.as_deref())?;
         return Ok(GenerationEnd::Stopped);
     }
 
-    // The leader has been reaped by custody. Observation excludes it and any
-    // zombie outright, so only another live process keeps this generation
-    // unavailable.
-    let remaining_group_members = effigy_process::surviving_group_member_ids(pid).map_err(
-        |error| {
-            RunnerError::task_invocation(format!(
-                "managed child group is uncertain after its leader exited; retaining the unavailable generation: {error}"
-            ))
-        },
-    )?;
-    if !remaining_group_members.is_empty() {
-        return Err(RunnerError::task_invocation(format!(
-            "managed child leader exited while process group {pid} still has surviving members {remaining_group_members:?}; route withdrawn and generation retained"
-        )));
+    // Custody proves closure before relinquishing the leader's identity. A
+    // fresh scan by numeric group ID after reap can fail or see a reused ID.
+    if !custody.group_closed || !custody.residue.is_empty() {
+        let detail = format!(
+            "managed listener group {pid} did not settle; retaining the unavailable generation: {}",
+            custody.residue.join("; ")
+        );
+        append_log_line(
+            spec.output.as_ref(),
+            &format!("[effigy host-process] {detail}"),
+        );
+        return Err(RunnerError::task_invocation(detail));
     }
     // A generation that may be replaced leaves `unavailable`; the supervisor
     // writes the terminal `stopped` record only when the policy ends here.
