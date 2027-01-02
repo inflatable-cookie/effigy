@@ -1,48 +1,31 @@
 use crate::{
-    apply_global_json_flag, command_requests_json, parse_command, BootstrapArgs, Command,
-    DoctorArgs, GatewayArgs, GatewaySubcommand, GlobalCliOptions, ReleaseArgs, ReleaseSubcommand,
-    TaskInvocation, TasksArgs,
+    apply_global_json_flag, command_requests_json, BootstrapArgs, Command, DoctorArgs, GatewayArgs,
+    GatewaySubcommand, GlobalCliOptions, ReleaseArgs, ReleaseSubcommand, TaskInvocation, TasksArgs,
 };
+
+fn raw_task(name: &str, args: &[&str], json_mode: bool) -> Command {
+    Command::Task(TaskInvocation {
+        options: json_mode.then(|| GlobalCliOptions {
+            json_mode: true,
+            ..GlobalCliOptions::default()
+        }),
+        name: name.into(),
+        args: args.iter().map(|arg| (*arg).into()).collect(),
+    })
+}
 
 #[test]
 fn json_mode_application_preserves_the_complete_command() {
-    let task = |name: &str, args: &[&str], json_mode| {
-        Command::Task(TaskInvocation {
-            options: if json_mode {
-                Some(GlobalCliOptions {
-                    json_mode: true,
-                    ..GlobalCliOptions::default()
-                })
-            } else {
-                None
-            },
-            name: name.into(),
-            args: args.iter().map(|arg| (*arg).into()).collect(),
-        })
-    };
     let tasks = |output_json| {
         Command::Tasks(TasksArgs {
-            all: false,
-            repo_override: None,
-            task_name: None,
-            resolve_selector: None,
-            status_selector: None,
-            status_all: false,
             output_json,
-            pretty_json: true,
-            qa: None,
+            ..TasksArgs::default()
         })
     };
     let doctor = |output_json| {
         Command::Doctor(DoctorArgs {
-            repo_override: None,
             output_json,
-            fix: false,
-            verbose: false,
-            deep: false,
-            catalog: None,
-            all_catalogs: false,
-            explain: None,
+            ..super::doctor()
         })
     };
     let gateway = |output_json| {
@@ -78,12 +61,12 @@ fn json_mode_application_preserves_the_complete_command() {
     };
     let rows = [
         (
-            task("tasks", &["--resolve", "catalog-a/api"], false),
-            task("tasks", &["--resolve", "catalog-a/api"], true),
+            raw_task("tasks", &["--resolve", "catalog-a/api"], false),
+            raw_task("tasks", &["--resolve", "catalog-a/api"], true),
         ),
         (
-            task("config", &["completion", "bash", "--export"], false),
-            task("config", &["completion", "bash", "--export"], true),
+            raw_task("config", &["completion", "bash", "--export"], false),
+            raw_task("config", &["completion", "bash", "--export"], true),
         ),
         (Command::Version, Command::Version),
         (tasks(false), tasks(true)),
@@ -103,21 +86,14 @@ fn json_mode_application_preserves_the_complete_command() {
 
 #[test]
 fn json_mode_detection_and_parsing() {
-    let task = |name: &str, args: &[&str]| {
-        Command::Task(TaskInvocation {
-            options: None,
-            name: name.into(),
-            args: args.iter().map(|arg| (*arg).into()).collect(),
-        })
-    };
     for (command, global, expected) in [
         (Command::Version, false, false),
         (Command::Version, true, true),
-        (task("tasks", &["--resolve", "catalog-a/api"]), false, false),
-        (task("tasks", &["--resolve", "catalog-a/api"]), true, true),
-        (task("tasks", &["--json"]), false, true),
-        (task("snapshot", &["--", "--json"]), false, false),
-        (task("snapshot", &["--", "--json"]), true, true),
+        (raw_task("tasks", &["--resolve", "catalog-a/api"], false), false, false),
+        (raw_task("tasks", &["--resolve", "catalog-a/api"], false), true, true),
+        (raw_task("tasks", &["--json"], false), false, true),
+        (raw_task("snapshot", &["--", "--json"], false), false, false),
+        (raw_task("snapshot", &["--", "--json"], false), true, true),
     ] {
         assert_eq!(
             command_requests_json(&command, global),
@@ -125,17 +101,11 @@ fn json_mode_detection_and_parsing() {
             "{command:?}"
         );
     }
-    assert_eq!(
-        parse_command(["--json", "doctor"].map(str::to_owned)).unwrap(),
+    super::assert_rows(&[(
+        &["--json", "doctor"],
         Command::Doctor(DoctorArgs {
-            repo_override: None,
             output_json: true,
-            fix: false,
-            verbose: false,
-            deep: false,
-            catalog: None,
-            all_catalogs: false,
-            explain: None,
-        })
-    );
+            ..super::doctor()
+        }),
+    )]);
 }
