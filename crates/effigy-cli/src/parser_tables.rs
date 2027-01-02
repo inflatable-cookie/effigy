@@ -1,3 +1,4 @@
+mod catalog_and_container;
 mod json_mode;
 mod passthrough;
 mod rhai;

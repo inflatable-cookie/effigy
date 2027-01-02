@@ -1,8 +1,9 @@
-use crate::tests::prelude::{
-    parse_command, Command, ContainerArgs, ContainerSubcommand, DeferArgs, ExecArgs, PathBuf,
+use std::path::PathBuf;
+use crate::{
+    parse_command, Command, ContainerArgs, ContainerSubcommand, DeferArgs, ExecArgs,
     ServiceArgs, ServiceSubcommand, TaskInvocation, UninstallArgs, WorkspaceArgs,
 };
-use effigy_cli::{
+use crate::{
     BootstrapDbSeedInput, BundleArgs, BundleSubcommand, ContainerCacheSubcommand,
     ContainerDataSubcommand, ContainerDbDumpInput, ContainerProfileSubcommand,
     ContainerVolumeSubcommand,
@@ -63,8 +64,8 @@ fn parse_removed_catalog_commands_refuse_and_catalogue_stays_a_selector() {
         .expect("catalogue token should route as a task selector");
     assert_eq!(
         catalogue,
-        Command::Task(crate::tests::prelude::TaskInvocation {
-            options: Some(effigy_cli::GlobalCliOptions::default()),
+        Command::Task(crate::TaskInvocation {
+            options: Some(crate::GlobalCliOptions::default()),
             name: "catalogue".to_owned(),
             args: vec!["list".to_owned()],
         })
@@ -1269,13 +1270,7 @@ fn container_argv_parses() {
             }),
         ),
     ];
-    for (args, expected) in cases {
-        assert_eq!(
-            &parse_command(args.iter().map(|arg| (*arg).to_owned())).expect("parse should succeed"),
-            expected,
-            "{args:?}"
-        );
-    }
+    super::assert_rows(cases);
 }
 
 #[test]
