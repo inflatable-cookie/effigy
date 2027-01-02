@@ -1,12 +1,10 @@
 use serde_json::Value;
 use std::fs;
-#[cfg(unix)]
-use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 #[cfg(unix)]
 use std::sync::mpsc;
 use std::sync::{LazyLock, Mutex};
@@ -762,379 +760,76 @@ fn cli_doctor_supports_colorized_output_when_forced() {
     );
 }
 
-/// Bounded replacement for `wait_with_output` for the spawned doctor: the
-/// doctor owns the real deadline and must exit with its own pipes closed. If
-/// it — or a writer that escaped its owned groups — holds a pipe past the
-/// bound, stop the doctor by its recorded PID and fail instead of hanging
-/// the suite. nextest ends the test process on failure, so a blocked reader
-/// thread cannot outlive it.
-#[cfg(unix)]
-fn bounded_doctor_output(
-    mut doctor: effigy_test_support::process::OwnedChild,
-    bound: Duration,
-    label: &str,
-) -> std::process::Output {
-    let started = Instant::now();
-    let (stdout_sender, stdout_receiver) = mpsc::channel::<Vec<u8>>();
-    let (stderr_sender, stderr_receiver) = mpsc::channel::<Vec<u8>>();
-    let mut stdout_pipe = doctor.stdout.take().expect("piped doctor stdout");
-    let mut stderr_pipe = doctor.stderr.take().expect("piped doctor stderr");
-    std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = Read::read_to_end(&mut stdout_pipe, &mut buffer);
-        let _ = stdout_sender.send(buffer);
-    });
-    std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = Read::read_to_end(&mut stderr_pipe, &mut buffer);
-        let _ = stderr_sender.send(buffer);
-    });
-    loop {
-        match doctor.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_receiver
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|_| panic!("{label} left a writer holding its stdout pipe"));
-                let stderr = stderr_receiver
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|_| panic!("{label} left a writer holding its stderr pipe"));
-                return std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                };
-            }
-            Ok(None) => {}
-            Err(error) => panic!("{label} could not be waited on: {error}"),
-        }
-        if started.elapsed() >= bound {
-            let _ = doctor.kill();
-            let _ = doctor.wait();
-            panic!("{label} did not exit within {bound:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Wait for the recorded process generation to be gone, with a deadline far
-/// beyond any admitted runner's teardown. A generation that still matches when
-/// the deadline passes is killed by its recorded PID before the proof fails.
-#[cfg(unix)]
-fn wait_for_recorded_generation_exit(
-    pid: u32,
-    identity: Option<&str>,
-    deadline: Duration,
-    label: &str,
-) {
-    wait_for_generation_exit(
-        pid,
-        identity,
-        effigy_process::process_start_identity,
-        effigy_process::process_is_running,
-        deadline,
-        label,
-    );
-}
-
-/// The wait itself, with both observations supplied so the transient-read path
-/// is provable without making a real host refuse `ps`.
+/// Run doctor under a deadline that its parked child outlives, and prove that
+/// every process the child recorded in `pids` died with doctor.
 ///
-/// Closure is a readable different generation or confirmed PID absence. An
-/// unreadable start identity is neither: `ps` can refuse on a loaded host, and
-/// a refusal says nothing about the process it could not read, so the wait
-/// keeps polling while the PID is live instead of ending the proof.
+/// A loaded host can spend a one-second budget before the child starts. Such a
+/// run proves nothing about the child, so it is repeated with a longer budget.
 #[cfg(unix)]
-fn wait_for_generation_exit(
-    pid: u32,
-    identity: Option<&str>,
-    read_identity: impl Fn(u32) -> Option<String>,
-    pid_is_running: impl Fn(u32) -> bool,
-    deadline: Duration,
-    label: &str,
-) {
-    let started = Instant::now();
-    // A generation the caller could not sample is adopted from the first
-    // readable round, so an unreadable first sample is not closure either.
-    let mut recorded = identity.map(str::to_owned);
-    loop {
-        if let Some(observed) = read_identity(pid) {
-            match recorded.as_deref() {
-                // A different generation owns the PID: the recorded one is gone.
-                Some(recorded) if observed != recorded => return,
-                Some(_) => {}
-                None => recorded = Some(observed),
-            }
-        } else if !pid_is_running(pid) {
-            return;
-        }
-        if started.elapsed() >= deadline {
-            // The PID is this fixture's own record, so the owned stop runs even
-            // when the identity read never succeeded.
-            if let Ok(raw) = i32::try_from(pid) {
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(raw),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-            match recorded.as_deref() {
-                Some(recorded) => {
-                    panic!("{label} PID {pid} generation {recorded} survived {deadline:?}")
+fn timed_out_doctor_leaves_no_child(pids: &std::path::Path, doctor: &mut Command) -> Output {
+    for budget_ms in [1_000, 5_000, 25_000] {
+        let started = Instant::now();
+        let output = doctor
+            .env("EFFIGY_DOCTOR_TIMEOUT_MS", budget_ms.to_string())
+            .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
+            .output_owned()
+            .expect("run bounded doctor");
+        let elapsed = started.elapsed();
+        let recorded = fs::read_to_string(pids).unwrap_or_default();
+        let recorded = recorded
+            .lines()
+            .filter_map(|pid| pid.parse().ok())
+            .collect::<Vec<u32>>();
+        let stopped = Instant::now() + Duration::from_secs(10);
+        for pid in &recorded {
+            while effigy_process::process_is_running(*pid) {
+                if Instant::now() >= stopped {
+                    let owned = nix::unistd::Pid::from_raw(*pid as i32);
+                    let _ = nix::sys::signal::kill(owned, nix::sys::signal::Signal::SIGKILL);
+                    panic!("child {pid} survived the timed-out doctor: {output:?}");
                 }
-                None => panic!("{label} PID {pid} survived {deadline:?}"),
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            elapsed < Duration::from_millis(budget_ms) + Duration::from_secs(20),
+            "doctor waited {elapsed:?} on a {budget_ms} ms budget"
+        );
+        assert!(!output.status.success());
+        if !recorded.is_empty() {
+            return output;
+        }
     }
-}
-
-/// A refused identity read says nothing about the process it could not read, so
-/// the wait must poll through it while the PID is live and end only on a
-/// confirmed closure.
-#[cfg(unix)]
-#[test]
-fn generation_wait_polls_through_an_unreadable_live_generation() {
-    let rounds = std::cell::Cell::new(0_u32);
-    // Round 1 readable and matching, round 2 refused while live, round 3
-    // readable again, round 4 refused with the PID finally absent.
-    wait_for_generation_exit(
-        42_424,
-        Some("generation-a"),
-        |_| {
-            rounds.set(rounds.get() + 1);
-            match rounds.get() {
-                1 | 3 => Some("generation-a".to_owned()),
-                _ => None,
-            }
-        },
-        |_| rounds.get() < 4,
-        Duration::from_secs(5),
-        "unreadable-generation fixture",
-    );
-    assert_eq!(
-        rounds.get(),
-        4,
-        "a refused identity read must not end the wait while the PID is live"
-    );
-}
-
-/// The two observations that do close the wait: a readable different
-/// generation, and an absent PID.
-#[cfg(unix)]
-#[test]
-fn generation_wait_closes_on_a_different_generation_or_an_absent_pid() {
-    let rounds = std::cell::Cell::new(0_u32);
-    wait_for_generation_exit(
-        42_425,
-        Some("generation-a"),
-        |_| {
-            rounds.set(rounds.get() + 1);
-            Some("generation-b".to_owned())
-        },
-        |_| true,
-        Duration::from_secs(5),
-        "replaced-generation fixture",
-    );
-    assert_eq!(
-        rounds.get(),
-        1,
-        "a readable different generation is closure"
-    );
-
-    let rounds = std::cell::Cell::new(0_u32);
-    wait_for_generation_exit(
-        42_426,
-        Some("generation-a"),
-        |_| {
-            rounds.set(rounds.get() + 1);
-            None
-        },
-        |_| false,
-        Duration::from_secs(5),
-        "absent-pid fixture",
-    );
-    assert_eq!(rounds.get(), 1, "an absent PID is closure");
-}
-
-/// The deep doctor's health workload, as the task `run` string the manifest
-/// carries: the shell records its background writer's PID, parks, then writes
-/// the leaked marker only when the park *completes*. Teardown reaches a tree
-/// one member at a time, so a `;` here would let a park that was signalled
-/// write the marker from the parking shell before that shell is signalled too.
-#[cfg(unix)]
-fn doctor_health_workload_run(
-    park: &str,
-    marker: &std::path::Path,
-    child_record: &std::path::Path,
-) -> String {
-    format!(
-        "sh -lc '({park} && printf leaked > {}) & printf %s $! > {}; wait'",
-        marker.display(),
-        child_record.display()
-    )
-}
-
-/// The leak marker is a survivor oracle, not a stop oracle: the workload writes
-/// it only when its park completes, so a park that a teardown ended (a non-zero
-/// status, which `false` reports as a signalled park does) cannot write it.
-#[cfg(unix)]
-#[test]
-fn doctor_health_workload_writes_its_marker_only_after_a_completed_park() {
-    // A completed park writes the marker: a survivor is what the doctor proof
-    // must catch, so the oracle has to fire for one.
-    let root = temp_execution_workspace("cli-doctor-health-marker-complete");
-    let marker = root.join("leaked-health-child");
-    let child_record = root.join("health-child-pid");
-    let run = doctor_health_workload_run("sleep 0.2", &marker, &child_record);
-    let completed = Command::new("sh")
-        .arg("-c")
-        .arg(&run)
-        .output_owned()
-        .expect("run the health workload to completion");
-    assert!(completed.status.success(), "{completed:?}");
-    assert_eq!(
-        fs::read_to_string(&marker).ok().as_deref(),
-        Some("leaked"),
-        "a completed park must write the marker"
-    );
-    let recorded = fs::read_to_string(&child_record)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok());
-    assert!(
-        recorded.is_some_and(|pid| pid > 0),
-        "the workload must record its writer PID"
-    );
-
-    // A park that was ended writes nothing, even though the parking shell is
-    // still live to run its next command.
-    let root = temp_execution_workspace("cli-doctor-health-marker-unfinished");
-    let marker = root.join("leaked-health-child");
-    let child_record = root.join("health-child-pid");
-    let run = doctor_health_workload_run("false", &marker, &child_record);
-    let unfinished = Command::new("sh")
-        .arg("-c")
-        .arg(&run)
-        .output_owned()
-        .expect("run the interrupted health workload");
-    assert!(unfinished.status.success(), "{unfinished:?}");
-    assert!(
-        child_record.exists(),
-        "the writer must have started and recorded its PID"
-    );
-    assert!(
-        !marker.exists(),
-        "a park that did not complete must not write the marker"
-    );
+    panic!("the parked child never started");
 }
 
 #[cfg(unix)]
 #[test]
 fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     let root = temp_execution_workspace("cli-doctor-health-timeout");
-    let marker = root.join("leaked-health-child");
-    let child_record = root.join("health-child-pid");
-    // The background child records its own PID, parks, then writes the leaked
-    // marker. The marker is the negative control: a tree that outlived doctor's
-    // budget would write it. The park must *complete* for the write to run
-    // (`&&`), because teardown reaches a tree one member at a time: signalling
-    // the park's `sleep` while the parking shell is still live makes a `;` run
-    // the write in the window before the shell itself is signalled. That window
-    // is not a survivor, and only a park that ran its full 2s against doctor's
-    // 1s budget is. The committed control
-    // (`doctor_health_workload_writes_its_marker_only_after_a_completed_park`)
-    // pins both sides of that oracle on this same builder.
-    let run = doctor_health_workload_run("sleep 2", &marker, &child_record);
+    let pids = root.join("health-pids");
     fs::write(
         root.join("effigy.toml"),
-        format!("[tasks.health]\nrun = \"{run}\"\n"),
+        format!(
+            "[tasks.health]\nrun = \"sh -lc 'sleep 60 & echo $! >> {}; wait'\"\n",
+            pids.display()
+        ),
     )
     .expect("write manifest");
 
-    // The doctor owns the real 1000ms deadline. Whether the health workload
-    // manages to record its start inside that budget is scheduler-dependent:
-    // a loaded host can legitimately exhaust the budget while the health
-    // subprocess is still booting. So the proof waits for the doctor's own
-    // bounded exit instead of demanding a child record, then branches on
-    // authenticated evidence. The deterministic post-start tree-stop proof
-    // lives at the owning capture boundary
-    // (`controlled_deadline_stops_authenticated_health_workload_tree`).
-    let started = Instant::now();
-    let doctor = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("doctor")
-        .arg("--deep")
-        .arg("--repo")
-        .arg(&root)
-        .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
-        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_owned()
-        .expect("run bounded doctor");
-    let output = bounded_doctor_output(doctor, Duration::from_secs(30), "bounded doctor");
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "bounded doctor outlived its budget by far"
+    let output = timed_out_doctor_leaves_no_child(
+        &pids,
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .args(["doctor", "--deep", "--repo"])
+            .arg(&root),
     );
-
-    assert!(!output.status.success());
     let rendered = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(rendered.contains("complete: false"), "{rendered}");
-    // Every incomplete deep run accounts for the health check: either it
-    // exhausted the budget with the workload owned, or an earlier phase
-    // exhausted the budget and the health check is honestly skipped.
     assert!(rendered.contains("health_task"), "{rendered}");
-
-    // Branch on evidence only. A record means the workload really started and
-    // doctor must have stopped it: poll the recorded generation out (with an
-    // identity-matched force stop as the owned backstop) and require no leak.
-    // The workload parks 2s against the 1s budget, so a survivor is still
-    // running at doctor's exit and writes its marker when the park completes.
-    // Only that completed park can write (see the manifest above), so the
-    // marker names a real survivor, never a member signalled after its park
-    // child. No record is a correct pre-spawn refusal: a never-started child
-    // proves nothing about tree termination, so no termination claim is made.
-    //
-    // The record file is created by shell redirection before its content is
-    // written, so a loaded host can observe it present-but-empty (or not yet
-    // visible) right after doctor exits. Poll for a parseable positive PID on
-    // a load-scaled budget; only that counts as evidence the workload
-    // started. Anything else is the no-evidence refusal branch, never a
-    // malformed-record failure.
-    let pid = {
-        let deadline =
-            Instant::now() + effigy_test_support::load_scaled_guard(Duration::from_secs(5));
-        let mut found = None;
-        while found.is_none() && Instant::now() < deadline {
-            found = fs::read_to_string(&child_record)
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u32>().ok())
-                .filter(|pid| *pid > 0);
-            if found.is_none() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        found
-    };
-    if let Some(pid) = pid {
-        let identity = effigy_process::process_start_identity(pid);
-        wait_for_recorded_generation_exit(
-            pid,
-            identity.as_deref(),
-            Duration::from_secs(60),
-            "timed-out health child",
-        );
-        // The recorded writer is the only process that can create the marker,
-        // so once its generation is gone no marker can appear behind the wait.
-        assert!(!marker.exists(), "timed-out health child survived doctor");
-    } else {
-        assert!(
-            !marker.exists(),
-            "a doctor that refused before the health workload started leaked a writer it never owned"
-        );
-    }
 }
 
 fn real_path_binary(name: &str) -> PathBuf {
@@ -1142,44 +837,6 @@ fn real_path_binary(name: &str) -> PathBuf {
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
         .unwrap_or_else(|| panic!("{name} not found on PATH"))
-}
-
-fn shim_path_value(bin: &std::path::Path) -> std::ffi::OsString {
-    let mut paths = vec![bin.to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").expect("PATH"),
-    ));
-    std::env::join_paths(paths).expect("join shim PATH")
-}
-
-/// Writes an executable shadow for `name` that stalls only invocations whose
-/// joined argv contains one of `blocked_fragments`. The stall owns a
-/// marker-writing descendant that fires three seconds after the shadow
-/// starts, while a thirty-second foreground sleep keeps the direct child
-/// alive: a bounded caller must return promptly and leave no marker behind.
-fn write_blocking_shim(
-    bin: &std::path::Path,
-    name: &str,
-    real: &std::path::Path,
-    blocked_fragments: &[&str],
-    marker: &std::path::Path,
-    ready_marker: Option<&std::path::Path>,
-) {
-    fs::create_dir_all(bin).expect("mkdir shim bin");
-    let alternatives = blocked_fragments.join("|*");
-    let ready_record = ready_marker
-        .map(|path| format!("    printf '%s\\n' \"$*\" >> \"{}\"\n", path.display()))
-        .unwrap_or_default();
-    let script = format!(
-        "#!/bin/sh\ncase \" $* \" in\n  *{alternatives}*)\n{ready_record}    (sleep 3; printf leaked > \"{marker}\") &\n    sleep 30\n    exit 0\n    ;;\nesac\nexec \"{real}\" \"$@\"\n",
-        alternatives = alternatives,
-        ready_record = ready_record,
-        marker = marker.display(),
-        real = real.display(),
-    );
-    let path = bin.join(name);
-    fs::write(&path, script).expect("write shim");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
 }
 
 fn write_cargo_link_library(library: &std::path::Path) {
@@ -1293,28 +950,31 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
     link_cargo_library(&consumer, &library, &cargo_home);
 
     let real_cargo = real_path_binary("cargo");
-    let marker = consumer.join("leaked-metadata-child");
+    let pids = consumer.join("metadata-pids");
     let bin = consumer.join("shim-bin");
-    write_blocking_shim(&bin, "cargo", &real_cargo, &["metadata"], &marker, None);
-    let path_value = shim_path_value(&bin);
-
-    let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("doctor")
-        .arg("--repo")
-        .arg(&consumer)
-        .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
-        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
-        .env("CARGO_HOME", &cargo_home)
-        .env("PATH", &path_value)
-        .output_owned()
-        .expect("run bounded doctor");
-
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "fast doctor outlived its overall budget by far"
+    fs::create_dir_all(&bin).expect("mkdir shim bin");
+    write_executable(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *metadata*) sleep 60 & echo $! >> '{}'; wait; exit 0 ;; esac\nexec '{}' \"$@\"\n",
+            pids.display(),
+            real_cargo.display(),
+        ),
     );
-    assert!(!output.status.success());
+    let doctor = |args: &[&str]| {
+        let _ = fs::remove_file(&pids);
+        timed_out_doctor_leaves_no_child(
+            &pids,
+            Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(args)
+                .arg("--repo")
+                .arg(&consumer)
+                .env("CARGO_HOME", &cargo_home)
+                .env("PATH", path_with(&bin)),
+        )
+    };
+
+    let output = doctor(&["doctor"]);
     let rendered = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1323,18 +983,7 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
     assert!(rendered.contains("complete: false"));
     assert!(rendered.contains("dependency_health"));
 
-    let json = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("doctor")
-        .arg("--json")
-        .arg("--repo")
-        .arg(&consumer)
-        .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
-        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
-        .env("CARGO_HOME", &cargo_home)
-        .env("PATH", &path_value)
-        .output_owned()
-        .expect("run bounded doctor json");
-    assert!(!json.status.success());
+    let json = doctor(&["doctor", "--json"]);
     let parsed = parse_stdout_json(&json);
     assert_eq!(parsed["schema"], "effigy.command.v1");
     assert_eq!(parsed["ok"], false);
@@ -1350,13 +999,6 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
             .any(|check| check["name"] == "dependency_health"
                 && check["state"] == "budget-exhausted"),
         "missing dependency_health budget-exhausted check: {report}"
-    );
-
-    let remaining = Duration::from_secs(6).saturating_sub(started.elapsed());
-    std::thread::sleep(remaining);
-    assert!(
-        !marker.exists(),
-        "timed-out cargo metadata child survived doctor"
     );
 }
 
