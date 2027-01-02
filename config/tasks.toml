@@ -117,14 +117,14 @@
 # Per-test timeout and leak controls are unchanged; the environment profile
 # gives the complete case matrix its own aggregate budget.
 "test:environment:ci:isolated" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { run = "effigy test:environment:ci:isolated:runner", timeout_ms = 7200000 },
+  { task = "test:environment:ci:isolated:runner", timeout_ms = 7200000 },
 ] }
 "test:environment:ci:isolated:runner" = { durable = true, visibility = "internal", group = "Maintenance", admission = "heavy", run = [
   { run = "sh scripts/oxide-selector.sh build --bin effigy", timeout_ms = 600000 },
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/environment-nextest.toml --user-config-file none -p effigy -p effigy-containers --lib -E 'test(runtime::dns::tests::) | test(tests::compose::) | test(policy::render::tests::) | test(workspace::tests::host_git_mount_tests::) | test(bounded_exec::tests::) | test(runner::environment::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 2", timeout_ms = 1200000 },
 ] }
 "test:environment:ci:shared" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { run = "effigy test:environment:ci:shared:runner", timeout_ms = 7200000 },
+  { task = "test:environment:ci:shared:runner", timeout_ms = 7200000 },
 ] }
 "test:environment:ci:shared:runner" = { durable = true, visibility = "internal", group = "Maintenance", admission = "heavy", run = [
   { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh build --bin effigy", timeout_ms = 600000 },
@@ -637,19 +637,19 @@
 ] }
 
 # Documentation QA
-"qa:docs:links" = { visibility = "internal", group = "Maintenance", run = "effigy docs check links" }
-"qa:docs:examples" = { visibility = "internal", group = "Maintenance", run = "effigy docs check json-examples" }
-"qa:docs:agent-defaults" = { visibility = "internal", group = "Maintenance", run = "effigy docs check forbidden AGENTS.md .github/workflows/json-contracts.yml docs/knowledge/contracts/json-selection-contract.json --forbid '--repo .'" }
+"qa:docs:links" = { visibility = "internal", group = "Maintenance", run = [{ task = "docs check links" }] }
+"qa:docs:examples" = { visibility = "internal", group = "Maintenance", run = [{ task = "docs check json-examples" }] }
+"qa:docs:agent-defaults" = { visibility = "internal", group = "Maintenance", run = [{ task = "docs check forbidden AGENTS.md .github/workflows/json-contracts.yml docs/knowledge/contracts/json-selection-contract.json --forbid '--repo .'" }] }
 "qa:docs:knowledge" = { visibility = "internal", group = "Maintenance", run = [
-  "effigy docs check paths README.md AGENTS.md docs/README.md docs/knowledge/README.md docs/knowledge/cargo-routes.md docs/knowledge/vision.md docs/knowledge/architecture.md docs/knowledge/contracts/README.md docs/knowledge/contracts/release.md docs/knowledge/questions.md",
-  "effigy docs check workflow-paths",
+  { task = "docs check paths README.md AGENTS.md docs/README.md docs/knowledge/README.md docs/knowledge/cargo-routes.md docs/knowledge/vision.md docs/knowledge/architecture.md docs/knowledge/contracts/README.md docs/knowledge/contracts/release.md docs/knowledge/questions.md" },
+  { task = "docs check workflow-paths" },
 ] }
 # The changelog is documentation: validate its release headings with the same
 # parser `release status` uses, so an em-dash separator fails both surfaces.
-"qa:docs:changelog" = { visibility = "internal", group = "Maintenance", run = "effigy changelog validate CHANGELOG.md" }
+"qa:docs:changelog" = { visibility = "internal", group = "Maintenance", run = [{ task = "changelog validate CHANGELOG.md" }] }
 "qa:docs:gateway-identity" = { visibility = "internal", group = "Maintenance", run = [
-  "effigy docs check links CHANGELOG.md docs/knowledge/architecture/020-container-infrastructure-design.md docs/knowledge/architecture/034-gateway-legacy-upgrade-recovery.md docs/knowledge/architecture/README.md docs/knowledge/questions.md docs/guides/012-dev-process-manager-tui.md docs/guides/063-container-system-guide.md docs/guides/083-v0.14.0-consumer-migration.md",
-  "effigy changelog validate CHANGELOG.md",
+  { task = "docs check links CHANGELOG.md docs/knowledge/architecture/020-container-infrastructure-design.md docs/knowledge/architecture/034-gateway-legacy-upgrade-recovery.md docs/knowledge/architecture/README.md docs/knowledge/questions.md docs/guides/012-dev-process-manager-tui.md docs/guides/063-container-system-guide.md docs/guides/083-v0.14.0-consumer-migration.md" },
+  { task = "changelog validate CHANGELOG.md" },
 ] }
 # The drift guard for Cargo routing: no selector or route script may run plain
 # `cargo` unless docs/knowledge/cargo-routes.md records it.
@@ -695,7 +695,7 @@
 # JSON contract QA
 "qa:json" = { visibility = "public", group = "Validation", description = "Validate every active JSON contract row, its envelope and its payload schema.", run = [{ task = "contracts check-json --print-selected=text" }] }
 "qa:ci:json" = { visibility = "internal", group = "Maintenance", run = [
-  "effigy contracts check-json --print-selected=json",
+  { task = "contracts check-json --print-selected=json" },
   "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none --test cli_output_tests -E 'test(cli_contracts_)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
 ] }
 
@@ -747,7 +747,7 @@
 "qa:ci:fast".run = [
   "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --workspace --no-fail-fast --no-tests fail",
   "sh scripts/oxide-selector.sh test --workspace --doc",
-  "effigy contracts check-json --print-selected=json",
+  { task = "contracts check-json --print-selected=json" },
 ]
 "qa:ci:local".description = "Check format, clippy, workspace tests, doc tests, links and JSON contracts locally."
 "qa:ci:local".admission = "heavy"
@@ -756,8 +756,8 @@
   "sh scripts/oxide-selector.sh clippy --workspace --all-targets -- -D warnings",
   "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --workspace --no-fail-fast --no-tests fail",
   "sh scripts/oxide-selector.sh test --workspace --doc",
-  "effigy docs check links",
-  "effigy contracts check-json --print-selected=json",
+  { task = "docs check links" },
+  { task = "contracts check-json --print-selected=json" },
 ]
 "qa:gates" = { visibility = "internal", group = "Maintenance", run = [{ concurrency = 2, parallel = [{ task = "qa:docs" }, { task = "qa:json" }] }, { task = "qa:architecture" }, { task = "lint:feedback" }] }
 "qa:ci" = { visibility = "public", group = "Validation", description = "Check docs, JSON contracts, released surface and architecture; workspace tests run separately.", run = [
@@ -767,7 +767,7 @@
   { task = "qa:architecture" },
 ] }
 "qa:release" = { visibility = "internal", group = "Maintenance", description = "Run certify checks not covered by preflight or workspace tests.", run = [
-  "effigy contracts check-json --print-selected=json",
+  { task = "contracts check-json --print-selected=json" },
   { task = "qa:kernel-ratchet" },
   { task = "qa:architecture:runtime-container-drift" },
   { task = "qa:architecture:barge-container-boundary" },
@@ -776,7 +776,7 @@
   { task = "qa:architecture:json-contracts" },
 ] }
 "prepush:ci" = { visibility = "public", group = "Validation", description = "Check library and CLI tests, docs, JSON contracts and architecture before pushing.", run = [
-  "effigy contracts check-json --print-selected=json",
+  { task = "contracts check-json --print-selected=json" },
   "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail",
   { task = "qa:docs" },
   { task = "qa:architecture" },

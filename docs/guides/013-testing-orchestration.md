@@ -87,7 +87,10 @@ Effigy from inside a test (a task reference, a Rhai `effigy.*` call) therefore
 reuse that binary instead of rebuilding the workspace binary with `cargo run`.
 A rebuild can replace the running binary under another suite, and it costs a
 Cargo invocation per step. Set `EFFIGY_EXECUTABLE`
-yourself to test against a different build.
+yourself to test against a different build. Plain shell steps also receive
+`EFFIGY_EXECUTABLE` naming the invoking binary, so a script that consults it
+uses that binary, while a bare `effigy` command in the step still resolves
+through `PATH`.
 
 `effigy test:focused` runs arbitrary `{args}`, so it cannot know which selected
 tests nest an invocation: it supplies this checkout's uplifted

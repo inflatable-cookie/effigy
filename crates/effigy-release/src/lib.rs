@@ -769,8 +769,19 @@ fn run_release_gate_with_platform(
     let shell = gate_reports::resolved_shell();
     let started_at = gate_reports::capture_started_at();
     let started = Instant::now();
+    let resolved = effigy_core::effigy_invocation::resolve_effigy_invocation_argv().ok();
+    let executed_command = match (gate.task.as_deref(), resolved.as_deref()) {
+        (Some(task), Some(argv)) => match argv.first() {
+            Some(executable) => format!("{} {}", effigy_core::shell::shell_quote(executable), task),
+            None => gate.command.clone(),
+        },
+        _ => gate.command.clone(),
+    };
     let mut command = ProcessCommand::new(&shell);
-    command.arg("-lc").arg(&gate.command).current_dir(root);
+    command.arg("-lc").arg(&executed_command).current_dir(root);
+    if let Some(executable) = resolved.as_deref().and_then(|argv| argv.first()) {
+        command.env("EFFIGY_EXECUTABLE", executable);
+    }
     if let Some(platform) = platform {
         command.env("EFFIGY_PLATFORM", platform);
     }

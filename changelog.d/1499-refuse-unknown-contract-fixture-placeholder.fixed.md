@@ -1,0 +1,1 @@
+`effigy contracts check-json` now refuses an unknown `<fixture_…>` placeholder by name instead of passing it to the command as a path. Plain shell steps also receive `EFFIGY_EXECUTABLE` naming the invoking binary, so scripts that consult it reuse that binary instead of an older installed build.
