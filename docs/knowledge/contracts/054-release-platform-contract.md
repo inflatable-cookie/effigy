@@ -568,15 +568,12 @@ feeds. Identities that declare the same sync file (§11) must resolve the same
 next version or `prepare` refuses: a lockfile carries one version. `follows`
 keeps them equal.
 
-**The prepared-state library is now unreachable.** `effigy-release` still
-exports `release prepare`'s prepared-state mechanics (`build_release_prepare_plan`,
-`execute_release_prepare`, `execute_release`, `collect_release_execute_plan`,
-the `.release-prepared.json` reader/writer and the review menus) although no CLI
-surface calls them. The Run reuses the parts that are still product behaviour —
-mutation snapshots and rollback, `apply_release_mutations`, `build_sync_mutations`
-and the changelog/version renderers. Deleting the rest is a bounded follow-up
-rather than part of this change, so no consumer loses a working path while both
-exist.
+**The prepared-state mechanics are gone.** The single-identity `release prepare`
+and `release execute` left no prepare plan, prepared-state file, git writer or
+gate runner in `effigy-release`. The Run keeps the parts that are product
+behaviour: mutation snapshots and rollback, `apply_release_mutations`,
+`build_sync_mutations` and the changelog/version renderers. Its git writes go
+through `GitEffects`.
 
 **Publication is not requested by a selector.** `release:run` fixes `--to
 certify`. Publishing stays an explicit `release run` under the operator's

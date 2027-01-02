@@ -276,7 +276,7 @@ Supported `[release]` fields (the hyphenated kebab-case spellings `version-file`
         fails closed on invalid JSON or missing expected version structure
 - `tag_format`
   - optional tag template
-  - supports `{version}` placeholder
+  - must contain the `{version}` placeholder
 - `[release.gates]`
   - optional named gate map
   - supports string shorthand or table form with `command`, `task`,

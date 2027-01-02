@@ -12,8 +12,8 @@ mod text;
 mod version;
 
 pub use model::{
-    FileMutationApply, FileMutationPlan, GateExecutionReport, GateResult, ReleaseConfig,
-    ReleaseError, ReleaseGateRun, ReleaseStatus,
+    FileMutationApply, FileMutationPlan, GateExecutionReport, GateResult, ReleaseError,
+    ReleaseGateRun, ReleaseStatus,
 };
 pub use pipeline::{
     plan_release_pipeline, plan_release_pipeline_scoped, plan_release_pipeline_with_version,
@@ -22,9 +22,8 @@ pub use pipeline::{
     ResolvedIdentity, ResolvedTarget, TargetKind, RELEASE_STAGES,
 };
 pub use prepare_helpers::{
-    apply_release_mutations, gate_blockers, gate_blockers_if_checked,
-    render_prepared_changelog_contents, restore_mutation_snapshots, snapshot_mutation_paths,
-    suggested_bump,
+    apply_release_mutations, gate_blockers, render_prepared_changelog_contents,
+    restore_mutation_snapshots, snapshot_mutation_paths, suggested_bump,
 };
 pub use run::{
     abort_release, active_release_candidate, new_run_id, parse_release_task_output,
@@ -45,22 +44,15 @@ pub use run::{
 pub use selection::same_identity_selection;
 
 pub use effigy_changelog::BumpKind;
-pub use git::{
-    git_add_release_files, git_commit_release, git_create_tag, git_current_branch, git_head_sha,
-    git_modified_files, git_push_release, git_tag_exists, git_work_tree_clean,
-};
-pub use render_json::{
-    release_gate_run_payload, release_plan_payload, release_status_payload,
-    render_release_gate_run_json, render_release_plan_json, render_release_status_json,
-};
+pub use git::{git_head_sha, git_tag_exists, git_work_tree_clean};
+pub use render_json::{release_gate_run_payload, release_plan_payload, release_status_payload};
 pub use text::{
     render_release_gate_run_text, render_release_pipeline_plan_text, render_release_status_text,
 };
 pub use version::{
-    build_changelog_mutation_detail_lines, build_diff_preview, build_version_mutation_detail_lines,
-    detect_cargo_version_path, detect_pyproject_version_path, detect_version_file_kind,
-    json_value_at_path, read_current_version, render_changelog_preview_line,
-    render_updated_version_contents, render_version_preview_line,
+    build_diff_preview, build_version_mutation_detail_lines, detect_cargo_version_path,
+    detect_pyproject_version_path, detect_version_file_kind, json_value_at_path,
+    read_current_version, render_updated_version_contents, render_version_preview_line,
     replace_json_string_at_path_preserving_layout, resolve_version_field_path, toml_value_at_path,
 };
 
@@ -134,60 +126,10 @@ pub enum SyncFileKind {
     PackageLockJson,
 }
 
-/// Blockers describing a rollback that could not complete.
-///
-/// Empty on the normal path, which is the point: a failed prepare says nothing
-/// extra when it has successfully put the tree back, and says exactly which
-/// files it could not restore when it has not.
-pub fn load_release_config(root: &Path) -> Result<ReleaseConfig, ReleaseError> {
-    let manifest_path = root.join(TASK_MANIFEST_FILE);
-    let manifest = if manifest_path.exists() {
-        Some(load_task_manifest(&manifest_path)?)
-    } else {
-        None
-    };
-    let manifest_release = manifest.as_ref().and_then(|parsed| parsed.release.as_ref());
-    reject_pipeline_release_for_single_identity_commands(manifest_release)?;
-    let version_source = resolve_version_source(root, manifest_release)?;
-    let changelog_path = resolve_config_path(
-        root,
-        manifest_release.and_then(|config| config.changelog.as_deref()),
-        "CHANGELOG.md",
-        "release.changelog",
-    )?;
-    if !changelog_path.exists() {
-        return Err(ReleaseError::TaskInvocation(format!(
-            "release changelog path does not exist: {}",
-            changelog_path.display()
-        )));
-    }
-
-    let gates = manifest_release
-        .map(resolve_gates)
-        .transpose()?
-        .unwrap_or_default();
-    validate_sync_files(manifest_release)?;
-    let sync_files = resolve_sync_files(root, manifest_release, &version_source)?;
-    let tag_format = manifest_release
-        .and_then(|config| config.tag_format.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("v{version}");
-    if !tag_format.contains("{version}") {
-        return Err(ReleaseError::TaskInvocation(
-            "release.tag-format must contain `{version}`".to_owned(),
-        ));
-    }
-
-    Ok(ReleaseConfig { sync_files, gates })
-}
-
 /// Load only `[release.gates]` for `effigy release gates`.
 ///
 /// A standalone gate run executes commands; it resolves no version and runs
-/// no pipeline stage, so the single-identity shorthand refusal below does not
-/// apply: a release that declares named identities, artifacts, targets or
-/// approval checkpoints still runs its gates.
+/// no pipeline stage, so a release with any identity shape runs its gates.
 pub fn load_release_gates(root: &Path) -> Result<Vec<ResolvedGate>, ReleaseError> {
     let manifest_path = root.join(TASK_MANIFEST_FILE);
     let manifest = if manifest_path.exists() {
@@ -196,54 +138,7 @@ pub fn load_release_gates(root: &Path) -> Result<Vec<ResolvedGate>, ReleaseError
         None
     };
     let manifest_release = manifest.as_ref().and_then(|parsed| parsed.release.as_ref());
-    manifest_release
-        .map(resolve_gates)
-        .transpose()
-        .map(|gates| gates.unwrap_or_default())
-}
-
-/// `release prepare` and `release execute` still run the single-identity
-/// shorthand. A release that declares named identities, artifacts, targets or
-/// approval checkpoints resolves in `release status` and `release --plan` today
-/// and runs through the Run pipeline; refusing here keeps `prepare` from
-/// bumping one version file of a many-identity release.
-fn reject_pipeline_release_for_single_identity_commands(
-    config: Option<&ManifestReleaseConfig>,
-) -> Result<(), ReleaseError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    if !config.identities.is_empty() {
-        return Err(ReleaseError::TaskInvocation(format!(
-            "`release prepare` and `release execute` still run the single-identity shorthand, and this release declares named identities ({}); `effigy release status` and `effigy release --plan` resolve them today, and `release run` runs them once the Run pipeline lands (contract 054 §5)",
-            config
-                .identities
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    if !config.artifacts.is_empty() || !config.targets.is_empty() || config.approve.is_some() {
-        return Err(ReleaseError::TaskInvocation(
-            "`release prepare` and `release execute` still run the single-identity shorthand, which has one `tag` target, no artifacts and no approval checkpoints; `effigy release status` and `effigy release --plan` resolve `release.artifacts`, `release.targets` and `release.approve` today, and `release run` runs them once the Run pipeline lands (contract 054 §5)".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_sync_files(config: Option<&ManifestReleaseConfig>) -> Result<(), ReleaseError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    for path in &config.sync_files {
-        if path.trim().is_empty() {
-            return Err(ReleaseError::TaskInvocation(
-                "release.sync-files entries must not be empty".to_owned(),
-            ));
-        }
-    }
-    Ok(())
+    pipeline::resolve_gates(manifest_release)
 }
 
 pub fn resolve_version_source(
@@ -355,35 +250,6 @@ pub fn resolve_config_path(
         return Ok(root.join(trimmed));
     }
     Ok(root.join(default_name))
-}
-
-pub fn resolve_gates(config: &ManifestReleaseConfig) -> Result<Vec<ResolvedGate>, ReleaseError> {
-    pipeline::resolve_gates(Some(config))
-}
-
-pub fn resolve_sync_files(
-    root: &Path,
-    config: Option<&ManifestReleaseConfig>,
-    version_source: &ResolvedVersionSource,
-) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
-    resolve_sync_files_for_sources(root, config, std::slice::from_ref(version_source))
-}
-
-pub fn resolve_sync_files_for_sources(
-    root: &Path,
-    config: Option<&ManifestReleaseConfig>,
-    version_sources: &[ResolvedVersionSource],
-) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
-    let Some(config) = config else {
-        return Ok(Vec::new());
-    };
-
-    resolve_sync_entries(
-        root,
-        "release.sync-files",
-        &config.sync_files,
-        version_sources,
-    )
 }
 
 /// Resolve one declared `sync_files` list, for the release or one identity.
@@ -569,49 +435,8 @@ fn require_cargo_workspace_root(lockfile: &Path, field: &str) -> Result<(), Rele
     Ok(())
 }
 
-fn format_duration_ms(duration_ms: u128) -> String {
-    if duration_ms >= 1_000 {
-        format!("{:.1}s", duration_ms as f64 / 1_000.0)
-    } else {
-        format!("{duration_ms}ms")
-    }
-}
-
 pub fn format_release_tag(tag_format: &str, version: &semver::Version) -> String {
     tag_format.replace("{version}", &version.to_string())
-}
-
-pub fn run_release_gates(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-) -> GateExecutionReport {
-    run_release_gates_with_progress(root, gates, fail_fast, |_| {})
-}
-
-pub fn run_release_gates_with_progress<F>(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-    progress: F,
-) -> GateExecutionReport
-where
-    F: FnMut(&str),
-{
-    let mut observer = TextGateObserver { progress };
-    run_release_gates_observed(
-        root,
-        gates,
-        fail_fast,
-        gate_head_commit(root).as_deref(),
-        &mut observer,
-    )
-}
-
-/// The commit a one-off gate run gates: the work tree's HEAD, because a run
-/// outside a release Run has no recorded candidate.
-fn gate_head_commit(root: &Path) -> Option<String> {
-    git_head_sha(root).ok()
 }
 
 /// How a gate run says what it is doing, as it does it.
@@ -644,32 +469,6 @@ pub struct SilentGateObserver;
 
 impl GateObserver for SilentGateObserver {}
 
-/// The text observer: exactly the lines #290 streamed, for callers that draw
-/// plain lines rather than steps.
-struct TextGateObserver<F: FnMut(&str)> {
-    progress: F,
-}
-
-impl<F: FnMut(&str)> GateObserver for TextGateObserver<F> {
-    fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
-        (self.progress)(&format!(
-            "gate {position}/{total} `{}` ({}) starting: {}",
-            gate.name,
-            gate.stage.stage_name(),
-            gate.command
-        ));
-    }
-
-    fn gate_finished(&mut self, position: usize, total: usize, result: &GateResult) {
-        (self.progress)(&format!(
-            "gate {position}/{total} `{}` {} ({})",
-            result.name,
-            gate_outcome_word(result),
-            format_duration_ms(result.duration_ms),
-        ));
-    }
-}
-
 /// The one word a finished gate reads as.
 pub fn gate_outcome_word(result: &GateResult) -> &'static str {
     if result.passed {
@@ -684,16 +483,6 @@ pub fn gate_outcome_word(result: &GateResult) -> &'static str {
 /// `commit` is the exact commit the gates' evidence must be for, exported to
 /// every gate command as [`RELEASE_GATE_COMMIT_ENV`] (contract 054 §3).
 pub fn run_release_gates_with_observer(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-    commit: Option<&str>,
-    observer: &mut dyn GateObserver,
-) -> GateExecutionReport {
-    run_release_gates_observed(root, gates, fail_fast, commit, observer)
-}
-
-fn run_release_gates_observed(
     root: &Path,
     gates: &[ResolvedGate],
     fail_fast: bool,
@@ -813,8 +602,7 @@ fn run_release_gate_with_platform(
 /// the repository is unhealthy. `release status --check-gates` reports the
 /// configured gate verdict independently of this optional proposal, so these
 /// blockers stay visible in `blockers` but do not fail the gate check. The
-/// version-requiring operations (`simulate`, `prepare`, `execute`) still
-/// reject a missing version through their own readiness rules.
+/// version-requiring `release run` still refuses such a plan: it is not ready.
 pub fn is_optional_next_version_blocker(blocker: &str) -> bool {
     blocker.contains("unreleased changelog section has no entries")
         || blocker.contains("no next version could be derived")

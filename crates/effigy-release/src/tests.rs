@@ -1,13 +1,12 @@
 use super::prepare_helpers::unexpected_lockfile_change;
 use super::{
     apply_release_mutations, collect_release_gate_run, collect_release_status, gate_outcome_word,
-    git_create_tag, git_modified_files, is_optional_next_version_blocker, load_release_config,
-    load_release_gates, plan_release_pipeline, render_release_gate_run_json,
-    render_release_gate_run_text, render_release_status_json, render_release_status_text,
-    restore_mutation_snapshots, run::plan_prepare_mutations, run_release_gates,
-    run_release_gates_with_observer, run_release_gates_with_progress, snapshot_mutation_paths,
+    git_work_tree_clean, is_optional_next_version_blocker, load_release_gates,
+    plan_release_pipeline, release_gate_run_payload, release_status_payload,
+    render_release_gate_run_text, render_release_status_text, restore_mutation_snapshots,
+    run::plan_prepare_mutations, run_release_gates_with_observer, snapshot_mutation_paths,
     test_support, FileMutationApply, FileMutationPlan, GateExecutionReport, GateObserver,
-    GateResult, ResolvedGate,
+    GateResult, ResolvedGate, SilentGateObserver,
 };
 use std::collections::BTreeMap;
 
@@ -65,92 +64,12 @@ fn retired_catalog_pack_support_policy_key_is_refused() {
         "# Changelog\n\n## [Unreleased]\n",
     )
     .expect("changelog");
-    let error = load_release_config(root)
+    let error = plan_release_pipeline(root)
         .expect_err("retired key")
         .to_string();
     assert!(
         error.contains("sync-catalog-pack-support-policy` was removed in v0.15"),
         "{error}"
-    );
-}
-
-#[test]
-fn release_tag_is_annotated_with_the_rendered_tag_as_its_message() {
-    let root = temp_repo("annotated-tag");
-    fs::write(root.join("README.md"), "release fixture\n").expect("fixture");
-    let init_status = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["init", "--quiet"])
-        .status()
-        .expect("git init");
-    assert!(init_status.success(), "git init failed");
-    let config_path = root.join(".git/config");
-    let mut config = fs::read_to_string(&config_path).expect("read .git/config");
-    config.push_str(
-        "[user]\n\tname = Effigy Test\n\temail = effigy@example.invalid\n[commit]\n\tgpgsign = false\n",
-    );
-    fs::write(&config_path, config).expect("write .git/config");
-    for args in [
-        &["add", "README.md"][..],
-        &["commit", "--quiet", "-m", "initial"][..],
-    ] {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(args)
-            .status()
-            .expect("git fixture command");
-        assert!(status.success(), "git command failed: {args:?}");
-    }
-
-    let head = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("head");
-    let head = String::from_utf8(head.stdout).expect("head utf8");
-
-    git_create_tag(&root, "v0.1.0").expect("annotated tag");
-
-    let object_type = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["cat-file", "-t", "refs/tags/v0.1.0"])
-        .output()
-        .expect("tag type");
-    assert_eq!(
-        String::from_utf8(object_type.stdout)
-            .expect("tag type utf8")
-            .trim(),
-        "tag"
-    );
-
-    let message = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["for-each-ref", "--format=%(contents)", "refs/tags/v0.1.0"])
-        .output()
-        .expect("tag message");
-    assert_eq!(
-        String::from_utf8(message.stdout)
-            .expect("tag message utf8")
-            .trim(),
-        "v0.1.0"
-    );
-
-    let peeled = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["rev-parse", "refs/tags/v0.1.0^{}"])
-        .output()
-        .expect("peeled tag");
-    assert_eq!(
-        String::from_utf8(peeled.stdout)
-            .expect("peeled utf8")
-            .trim(),
-        head.trim()
     );
 }
 
@@ -170,7 +89,7 @@ fn detect_cargo_version_path_supports_workspace_inherited_versions() {
 }
 
 #[test]
-fn load_release_config_reads_manifest_release_settings() {
+fn release_plan_refuses_a_cargo_lock_without_a_cargo_version_file() {
     let root = temp_repo("config");
     fs::write(
         root.join("effigy.toml"),
@@ -192,7 +111,8 @@ description = "Run tests"
     fs::create_dir_all(root.join("docs")).expect("docs dir");
     fs::write(root.join("docs/CHANGELOG.md"), "# Changelog\n").expect("changelog");
 
-    let error = load_release_config(&root).expect_err("Cargo.lock should be rejected for VERSION");
+    let error =
+        plan_release_pipeline(&root).expect_err("Cargo.lock should be rejected for VERSION");
     assert!(error
         .to_string()
         .contains("`Cargo.lock` is only supported when the release version file is Cargo.toml"));
@@ -200,7 +120,7 @@ description = "Run tests"
 
 /// `effigy release gates` runs gates without resolving a version, so named
 /// identities, artifacts, targets and approval checkpoints must not refuse the
-/// gate load the way the single-identity shorthand commands do (effigy#1294).
+/// gate load (effigy#1294).
 #[test]
 fn load_release_gates_ignores_pipeline_identity_shape() {
     let root = temp_repo("multi-identity-gates");
@@ -229,15 +149,6 @@ task = "release:publish"
 "#,
     )
     .expect("write manifest");
-
-    // The shorthand commands still refuse a multi-identity release.
-    let refused = load_release_config(&root)
-        .expect_err("single-identity commands refuse named identities")
-        .to_string();
-    assert!(
-        refused.contains("named identities (contracts)"),
-        "{refused}"
-    );
 
     let gates = load_release_gates(&root).expect("gates load without refusal");
     let names = gates
@@ -451,7 +362,7 @@ fn prepare_plan_syncs_secondary_package_json_version() {
 }
 
 #[test]
-fn load_release_config_rejects_secondary_package_json_without_version() {
+fn release_plan_refuses_a_sync_package_json_without_a_version() {
     let root = temp_repo("secondary-package-missing-version");
     fs::write(
         root.join("effigy.toml"),
@@ -466,7 +377,7 @@ fn load_release_config_rejects_secondary_package_json_without_version() {
     fs::write(root.join("package.json"), "{\"name\":\"fixture\"}\n").expect("package manifest");
     fs::write(root.join("CHANGELOG.md"), "# Changelog\n").expect("changelog");
 
-    let error = load_release_config(&root).expect_err("missing package version should fail");
+    let error = plan_release_pipeline(&root).expect_err("missing package version should fail");
     assert!(error
         .to_string()
         .contains("release version path `version` was not found"));
@@ -742,6 +653,10 @@ fn shell_gate(name: &str, command: &str) -> ResolvedGate {
     }
 }
 
+fn run_gates(root: &std::path::Path, gates: &[ResolvedGate]) -> GateExecutionReport {
+    run_release_gates_with_observer(root, gates, true, None, &mut SilentGateObserver)
+}
+
 #[test]
 fn failing_and_passing_gates_persist_logs_and_redacted_environment() {
     let root = temp_repo("gate-persist");
@@ -755,7 +670,7 @@ fn failing_and_passing_gates_persist_logs_and_redacted_environment() {
     );
     let pass = shell_gate("ok", "printf pass-ok");
 
-    let failed_report = run_release_gates(&root, &[fail], true);
+    let failed_report = run_gates(&root, &[fail]);
     assert_eq!(failed_report.results.len(), 1);
     assert!(!failed_report.results[0].passed);
     let fail_log = failed_report.results[0]
@@ -776,7 +691,7 @@ fn failing_and_passing_gates_persist_logs_and_redacted_environment() {
         "{fail_log_contents}"
     );
 
-    let passed_report = run_release_gates(&root, &[pass], true);
+    let passed_report = run_gates(&root, &[pass]);
     assert!(passed_report.results[0].passed);
     let pass_log = passed_report.results[0]
         .log_path
@@ -856,7 +771,7 @@ fn gate_observer_sees_each_gate_start_and_finish_in_order() {
 }
 
 #[test]
-fn gate_persist_ignores_effigy_so_execute_plan_does_not_see_artifacts() {
+fn gate_artifacts_leave_the_work_tree_clean() {
     let root = temp_repo("gate-ignore");
     let status = Command::new("git")
         .arg("init")
@@ -865,11 +780,10 @@ fn gate_persist_ignores_effigy_so_execute_plan_does_not_see_artifacts() {
         .status()
         .expect("git init");
     assert!(status.success());
-    fs::write(root.join("README.md"), "fixture\n").expect("readme");
-    assert!(!root.join(".gitignore").exists());
+    assert_eq!(git_work_tree_clean(&root).expect("git status"), Some(true));
 
     let pass = shell_gate("ok", "printf pass-ok");
-    let report = run_release_gates(&root, &[pass], true);
+    let report = run_gates(&root, &[pass]);
     assert!(report.results[0].passed);
     assert!(report.results[0].log_path.is_some());
     assert!(report.environment_path.is_some());
@@ -883,14 +797,10 @@ fn gate_persist_ignores_effigy_so_execute_plan_does_not_see_artifacts() {
         .lines()
         .any(|line| line.trim() == ".effigy" || line.trim() == ".effigy/"));
 
-    let modified = git_modified_files(&root).expect("git status");
-    let unexpected_effigy = modified
-        .iter()
-        .filter(|path| path == &".effigy" || path.starts_with(".effigy/"))
-        .collect::<Vec<_>>();
-    assert!(
-        unexpected_effigy.is_empty(),
-        "untracked .effigy artifacts would fail release execute --plan: {unexpected_effigy:?}"
+    assert_eq!(
+        git_work_tree_clean(&root).expect("git status"),
+        Some(true),
+        "untracked .effigy artifacts would fail the Run's clean-tree check"
     );
 }
 
@@ -938,10 +848,9 @@ fn status_text_shows_the_failed_gate_tail_and_log_path() {
 fn gate_json_adds_optional_paths_without_changing_schema_id() {
     let root = temp_repo("gate-json");
     let gate = shell_gate("smoke", "printf smoke-ok");
-    let report = run_release_gates(&root, std::slice::from_ref(&gate), true);
-    let json =
-        render_release_gate_run_json(&collect_release_gate_run(root.clone(), vec![gate], report));
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let report = run_gates(&root, std::slice::from_ref(&gate));
+    let parsed =
+        release_gate_run_payload(&collect_release_gate_run(root.clone(), vec![gate], report));
     assert_eq!(parsed["schema"], "effigy.release.gates.v1");
     assert_eq!(parsed["schema_version"], 1);
     assert!(parsed["environment_path"].as_str().is_some());
@@ -949,48 +858,20 @@ fn gate_json_adds_optional_paths_without_changing_schema_id() {
     assert_eq!(parsed["results"][0]["passed"], true);
 }
 
-/// The configured inventory and per-gate progress are what an operator needs
-/// while a slow gate runs, so both are reported before and during the run and
-/// mirrored in the JSON envelope.
+/// The configured inventory is what an operator needs while a slow gate runs,
+/// so the report carries it alongside the results.
 #[test]
-fn gate_run_reports_the_inventory_and_per_gate_progress() {
+fn gate_run_reports_the_inventory() {
     let root = temp_repo("gate-inventory");
     let gates = vec![
         shell_gate("format", "printf check-ok"),
         shell_gate("smoke", "printf smoke-ok"),
     ];
-    let mut progress = Vec::new();
-    let report = run_release_gates_with_progress(&root, &gates, true, |line| {
-        progress.push(line.to_owned());
-    });
+    let report = run_gates(&root, &gates);
     assert!(report.results.iter().all(|result| result.passed));
 
-    let start = progress
-        .iter()
-        .position(|line| line.contains("gate 1/2 `format`"))
-        .expect("first gate start line");
-    assert!(
-        progress[start].contains("(certify) starting: printf check-ok"),
-        "{}",
-        progress[start]
-    );
-    let finish = progress
-        .iter()
-        .position(|line| line.contains("gate 1/2 `format` passed"))
-        .expect("first gate finish line");
-    assert!(finish > start);
-    assert!(
-        progress[finish].contains("ms)") || progress[finish].contains("s)"),
-        "the finish line carries a duration: {}",
-        progress[finish]
-    );
-    assert!(progress
-        .iter()
-        .any(|line| line.contains("gate 2/2 `smoke` (certify) starting")));
-
     let run = collect_release_gate_run(root.clone(), gates, report);
-    let json = render_release_gate_run_json(&run);
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+    let parsed = release_gate_run_payload(&run);
     assert_eq!(parsed["gates"][0]["name"], "format");
     assert_eq!(parsed["gates"][0]["stage"], "certify");
     assert_eq!(parsed["gates"][0]["command"], "printf check-ok");
@@ -1057,7 +938,7 @@ fn status_gate_check_passes_with_empty_unreleased_and_reports_no_next_version() 
         plan.blockers,
         ["unreleased changelog section has no entries"]
     );
-    let report = run_release_gates(&root, &[shell_gate("ok", "true")], true);
+    let report = run_gates(&root, &[shell_gate("ok", "true")]);
     assert!(report.results.iter().all(|gate| gate.passed));
     let status = collect_release_status(&plan, true, report);
     assert!(status.gates_passed);
@@ -1073,8 +954,7 @@ fn status_gate_check_passes_with_empty_unreleased_and_reports_no_next_version() 
         status.blockers
     );
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&render_release_status_json(&status)).expect("json");
+    let parsed = release_status_payload(&status);
     assert_eq!(parsed["schema"], "effigy.release.status.v1");
     assert_eq!(parsed["ready"], false);
     assert_eq!(parsed["gates_passed"], true);
@@ -1093,7 +973,7 @@ fn status_gate_check_passes_with_empty_unreleased_and_reports_no_next_version() 
 fn status_gate_check_fails_when_a_gate_fails() {
     let root = write_empty_unreleased_repo("status-gate-fails");
 
-    let report = run_release_gates(&root, &[shell_gate("smoke", "exit 1")], true);
+    let report = run_gates(&root, &[shell_gate("smoke", "exit 1")]);
     assert!(!report.results[0].passed);
     let status = collect_release_status(
         &crate::plan_release_pipeline(&root).expect("release plan"),
@@ -1124,7 +1004,7 @@ fn status_gate_check_still_fails_for_non_version_blockers() {
         plan.blockers
     );
 
-    let report = run_release_gates(&root, &[shell_gate("ok", "true")], true);
+    let report = run_gates(&root, &[shell_gate("ok", "true")]);
     let status = collect_release_status(&plan, true, report);
     assert!(status.gates_passed);
     assert!(!status.gate_check_passed());
@@ -1159,8 +1039,7 @@ fn status_gate_check_is_not_passed_when_gates_were_not_checked() {
     assert!(!status.gate_check_passed());
     assert!(!status.ready);
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&render_release_status_json(&status)).expect("json");
+    let parsed = release_status_payload(&status);
     assert_eq!(parsed["gates_passed"], false);
     assert_eq!(parsed["gate_check_passed"], false);
 
@@ -1289,7 +1168,7 @@ fn write_nested_lockfile_release_repo(name: &str, sync_files: &str) -> PathBuf {
 }
 
 #[test]
-fn release_config_accepts_a_declared_nested_workspace_excluded_lockfile() {
+fn release_plan_accepts_a_declared_nested_workspace_excluded_lockfile() {
     let root = write_nested_lockfile_release_repo(
         "nested-lock-accepted",
         "\"prototypes/fixture/Cargo.lock\"",
@@ -1300,9 +1179,10 @@ fn release_config_accepts_a_declared_nested_workspace_excluded_lockfile() {
     )
     .expect("lockfile");
 
-    let config = load_release_config(&root).expect("nested lockfile should be a sync target");
+    let plan = plan_release_pipeline(&root).expect("nested lockfile should be a sync target");
     assert_eq!(
-        config
+        plan.primary_identity()
+            .expect("semver identity")
             .sync_files
             .iter()
             .map(|sync| (sync.path.clone(), sync.kind))
@@ -1317,9 +1197,9 @@ fn release_config_accepts_a_declared_nested_workspace_excluded_lockfile() {
 }
 
 #[test]
-fn release_config_refuses_sync_files_that_leave_the_release_root() {
+fn release_plan_refuses_sync_files_that_leave_the_release_root() {
     let root = write_nested_lockfile_release_repo("nested-lock-escape", "\"../Cargo.lock\"");
-    let error = load_release_config(&root).expect_err("`..` must be refused");
+    let error = plan_release_pipeline(&root).expect_err("`..` must be refused");
     assert!(
         error.to_string().contains("must not contain `..`"),
         "{error}"
@@ -1328,7 +1208,7 @@ fn release_config_refuses_sync_files_that_leave_the_release_root() {
     let probe = temp_repo("nested-lock-absolute-probe");
     let absolute = format!("\"{}\"", probe.join("Cargo.lock").display());
     let root = write_nested_lockfile_release_repo("nested-lock-absolute", &absolute);
-    let error = load_release_config(&root).expect_err("an absolute path must be refused");
+    let error = plan_release_pipeline(&root).expect_err("an absolute path must be refused");
     assert!(
         error
             .to_string()
@@ -1340,14 +1220,50 @@ fn release_config_refuses_sync_files_that_leave_the_release_root() {
 }
 
 #[test]
-fn release_config_refuses_a_symlinked_sync_directory_outside_the_root() {
+fn release_plan_refuses_a_tag_format_without_the_version() {
+    for (manifest, field) in [
+        ("[release]\ntag-format = \"release\"\n", "release.tag-format"),
+        (
+            "[release.identities.app]\nversion-file = \"VERSION\"\ntag-format = \"app\"\n",
+            "release.identities.app.tag-format",
+        ),
+        (
+            "[release]\ntag-format = \"release\"\n\n[release.identities.app]\nversion-file = \"VERSION\"\n",
+            "release.tag-format",
+        ),
+    ] {
+        let root = write_initial_release_repo("fixed-tag-format", false);
+        fs::write(root.join("effigy.toml"), manifest).expect("manifest");
+        let error = plan_release_pipeline(&root).expect_err("a fixed tag must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("{field} must contain `{{version}}`"),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn release_plan_refuses_an_empty_sync_entry() {
+    for entry in ["\"\"", "\"  \"", "\".\""] {
+        let root = write_nested_lockfile_release_repo("empty-sync-entry", entry);
+        let error = plan_release_pipeline(&root).expect_err("an empty entry must be refused");
+        assert!(
+            error.to_string().contains("entries must name a file"),
+            "{entry}: {error}"
+        );
+    }
+}
+
+#[test]
+fn release_plan_refuses_a_symlinked_sync_directory_outside_the_root() {
     let root = write_nested_lockfile_release_repo("nested-lock-symlink", "\"linked/Cargo.lock\"");
     let outside = temp_repo("nested-lock-symlink-outside");
     fs::write(outside.join("Cargo.toml"), "[workspace]\n").expect("outside manifest");
     fs::write(outside.join("Cargo.lock"), "version = 4\n").expect("outside lockfile");
     std::os::unix::fs::symlink(&outside, root.join("linked")).expect("symlink");
 
-    let error = load_release_config(&root).expect_err("a symlinked directory must be refused");
+    let error = plan_release_pipeline(&root).expect_err("a symlinked directory must be refused");
     assert!(
         error.to_string().contains("outside the release root"),
         "{error}"
@@ -1358,8 +1274,8 @@ fn release_config_refuses_a_symlinked_sync_directory_outside_the_root() {
 }
 
 #[test]
-fn release_config_refuses_a_nested_lockfile_without_a_sibling_manifest() {
-    let error = load_release_config(&write_nested_lockfile_release_repo(
+fn release_plan_refuses_a_nested_lockfile_without_a_sibling_manifest() {
+    let error = plan_release_pipeline(&write_nested_lockfile_release_repo(
         "nested-lock-no-manifest",
         "\"prototypes/fixture/nested/Cargo.lock\"",
     ))
@@ -1742,7 +1658,7 @@ fn package_lock_json_sync_fails_closed_on_invalid_json_or_missing_structure() {
         fs::write(root.join("package-lock.json"), contents).expect("package-lock.json");
         fs::write(root.join("CHANGELOG.md"), "# Changelog\n").expect("changelog");
 
-        let error = load_release_config(&root)
+        let error = plan_release_pipeline(&root)
             .expect_err("invalid package-lock.json must fail closed")
             .to_string();
         assert!(
@@ -1766,7 +1682,7 @@ fn package_lock_json_sync_fails_closed_on_invalid_json_or_missing_structure() {
     .expect("package.json");
     fs::write(root.join("yarn.lock"), "").expect("yarn.lock");
     fs::write(root.join("CHANGELOG.md"), "# Changelog\n").expect("changelog");
-    let error = load_release_config(&root)
+    let error = plan_release_pipeline(&root)
         .expect_err("unsupported sync file")
         .to_string();
     assert!(
@@ -1796,16 +1712,14 @@ fn status_reports_pending_settlement_with_its_settle_action() {
         ),
         "{text}"
     );
-    let json: serde_json::Value =
-        serde_json::from_str(&render_release_status_json(&status)).expect("status json");
+    let json = release_status_payload(&status);
     assert_eq!(json["run"]["active"], true);
     assert_eq!(json["run"]["settlement"], "pending");
 
     // Settled: the payload keeps its previous shape, and no run is active.
     status.run.settlement = None;
     status.run.status = Some("complete".into());
-    let json: serde_json::Value =
-        serde_json::from_str(&render_release_status_json(&status)).expect("status json");
+    let json = release_status_payload(&status);
     assert_eq!(json["run"]["active"], false);
     assert!(json["run"].get("settlement").is_none());
     assert!(!render_release_status_text(&status).contains("Settlement:"));

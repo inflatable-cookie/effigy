@@ -759,6 +759,17 @@ fn a_full_run_prepares_certifies_publishes_and_writes_a_receipt() {
     assert_eq!(tags.get("v0.2.5"), Some(&candidate));
     assert_eq!(effects.pushes, vec!["v0.2.5".to_owned()]);
     assert_eq!(
+        git(&fixture.remote, &["cat-file", "-t", "refs/tags/v0.2.5"]),
+        "tag"
+    );
+    assert_eq!(
+        git(
+            &fixture.remote,
+            &["for-each-ref", "--format=%(contents)", "refs/tags/v0.2.5"]
+        ),
+        "Release v0.2.5"
+    );
+    assert_eq!(
         outcome.record.target("tags").expect("tag target").state,
         RecordTargetState::Published
     );

@@ -298,14 +298,6 @@ pub fn gate_blockers(results: &[GateResult]) -> Vec<String> {
         .collect()
 }
 
-pub fn gate_blockers_if_checked(check_gates: bool, results: &[GateResult]) -> Vec<String> {
-    if check_gates {
-        gate_blockers(results)
-    } else {
-        Vec::new()
-    }
-}
-
 pub fn snapshot_mutation_paths(
     mutations: &[FileMutationPlan],
 ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, ReleaseError> {
@@ -331,11 +323,9 @@ pub fn snapshot_mutation_paths(
 
 /// Put every mutated path back as [`snapshot_mutation_paths`] found it.
 ///
-/// `release prepare` applies its mutations and *then* runs the gates. Without
-/// this, a failing gate left the version bump and changelog roll written to the
-/// working tree while reporting `Prepared: no` and `State file: not written` --
-/// a half-applied release the operator then had to spot and unpick by hand,
-/// with nothing in the output saying the tree had been touched.
+/// The `prepare` stage edits the working tree before it commits. When an edit
+/// or the commit fails, this puts the tree back, so no half-applied version
+/// bump or changelog roll is left for the operator to unpick by hand.
 ///
 /// A path the snapshot recorded as absent is removed rather than truncated, so
 /// a mutation that creates a file leaves no empty stub behind.

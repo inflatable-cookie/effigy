@@ -131,8 +131,8 @@
       "std::fs::write": 2
     },
     "crates/effigy-release/src/git.rs": {
-      "std.process.Command.new": 12,
-      "std.process.Command.output": 12
+      "std.process.Command.new": 5,
+      "std.process.Command.output": 5
     },
     "crates/effigy-release/src/lib.rs": {
       "std.process.Command.new": 1,
