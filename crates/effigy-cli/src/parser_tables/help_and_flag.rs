@@ -1,9 +1,10 @@
-use crate::tests::prelude::{
-    parse_command, strip_global_json_flag, Command, DoctorArgs, HelpGroup, HelpTopic, PathBuf,
+use std::path::PathBuf;
+use crate::{
+    parse_command, strip_global_json_flag, Command, DoctorArgs, HelpGroup, HelpTopic,
     TaskInvocation, TasksArgs,
 };
-use effigy_cli::builtin_names::BUILTIN_COMMAND_NAMES;
-use effigy_cli::{GlobalCliOptions, RunsAction, RunsArgs};
+use crate::builtin_names::BUILTIN_COMMAND_NAMES;
+use crate::{GlobalCliOptions, RunsAction, RunsArgs};
 
 fn parse(args: &[&str]) -> Command {
     parse_command(args.iter().map(|arg| (*arg).to_owned())).expect("parse should succeed")
@@ -193,9 +194,10 @@ fn parse_command_carries_the_run_id_key_only_to_a_selector() {
         "--no-fail-fast".into(),
     ])
     .expect("built-in test accepts a run key");
-    assert!(
-        matches!(test, Command::Task(TaskInvocation { name, options: Some(GlobalCliOptions { run_id: Some(key), .. }), .. }) if name == "test" && key == "ci-1234")
-    );
+    assert_eq!(test, Command::Task(TaskInvocation {
+        options: Some(GlobalCliOptions { run_id: Some("ci-1234".into()), ..Default::default() }),
+        name: "test".into(), args: vec!["--".into(), "--no-fail-fast".into()],
+    }));
     let error = parse_command(vec![
         "--run-id".to_owned(),
         "ci-1234".to_owned(),

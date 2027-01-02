@@ -1,3 +1,4 @@
+mod help_and_flag;
 mod catalog_and_container;
 mod json_mode;
 mod passthrough;
