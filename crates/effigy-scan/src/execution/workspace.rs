@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use super::super::support::{collect_scan_candidates, workspace_scan_roots, ScanCandidate};
 use super::ScanError;
@@ -65,6 +66,28 @@ where
     ))
 }
 
+/// What a doctor run asks of a text scan beyond the standalone command. The
+/// default is the standalone scan.
+#[derive(Clone, Copy, Default)]
+pub struct ScanLimits {
+    /// Stop between files once this instant has passed.
+    pub deadline: Option<Instant>,
+    /// Read a non-UTF-8 file as empty text instead of refusing it.
+    pub binary_as_empty: bool,
+}
+
+impl ScanLimits {
+    pub fn ensure_budget(self) -> Result<(), ScanError> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(ScanError::budget_exhausted("inventory"));
+        }
+        Ok(())
+    }
+}
+
 pub struct WorkspaceScan<'a, TStats> {
     pub target_root: &'a Path,
     pub scan_roots: &'a [PathBuf],
@@ -76,8 +99,9 @@ pub struct WorkspaceScan<'a, TStats> {
 ///
 /// `analyze` receives the relative path, its validated text form and the file
 /// contents. Unreadable files are typed read failures and non-UTF-8 contents
-/// are typed refusals. When several files fail, the first failure in
-/// relative-path order is returned, whichever worker hit it first.
+/// are typed refusals, unless `limits` reads them as empty text. When several
+/// files fail, the first failure in relative-path order is returned,
+/// whichever worker hit it first.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_text_scan_files<T, ShouldSkip, Analyze, Fold>(
     root: &Path,
@@ -86,6 +110,7 @@ pub fn analyze_text_scan_files<T, ShouldSkip, Analyze, Fold>(
     include_patterns: &[String],
     exclude_patterns: &[String],
     should_skip: ShouldSkip,
+    limits: ScanLimits,
     analyze: Analyze,
     mut fold: Fold,
 ) -> Result<(), ScanError>
@@ -104,17 +129,20 @@ where
         exclude_patterns,
         should_skip,
     )?;
+    limits.ensure_budget()?;
     let analyzed = map_candidates_in_parallel(&candidates, |candidate| {
+        limits.ensure_budget()?;
         // Text scans need text: unreadable files are typed read failures and
         // non-UTF-8 bytes are typed content refusals, never a generic
         // invocation string.
-        let contents = std::fs::read_to_string(&candidate.path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                ScanError::non_utf8_contents(&candidate.path)
-            } else {
-                ScanError::read_failed(candidate.path.display(), error)
-            }
-        })?;
+        let contents =
+            std::fs::read_to_string(&candidate.path).or_else(|error| match error.kind() {
+                std::io::ErrorKind::InvalidData if limits.binary_as_empty => Ok(String::new()),
+                std::io::ErrorKind::InvalidData => {
+                    Err(ScanError::non_utf8_contents(&candidate.path))
+                }
+                _ => Err(ScanError::read_failed(candidate.path.display(), error)),
+            })?;
         analyze(candidate.rel.as_path(), &candidate.rel_str, contents)
     });
     for result in analyzed {
@@ -188,6 +216,10 @@ mod tests {
     use super::*;
 
     fn collect(root: &std::path::Path) -> Result<Vec<String>, ScanError> {
+        collect_with(root, ScanLimits::default())
+    }
+
+    fn collect_with(root: &std::path::Path, limits: ScanLimits) -> Result<Vec<String>, ScanError> {
         let mut seen = Vec::new();
         analyze_text_scan_files(
             root,
@@ -196,6 +228,7 @@ mod tests {
             &[],
             &[],
             |_, _, _, _| false,
+            limits,
             |_, rel_str, _| Ok(rel_str.to_owned()),
             |rel_str| seen.push(rel_str),
         )?;
@@ -213,6 +246,27 @@ mod tests {
             matches!(error, ScanError::NonUtf8Contents { .. }),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn limits_read_non_utf8_as_empty_text_and_stop_at_the_deadline() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("binary.rs"), [0xff, 0xfe, 0x62]).expect("write");
+        let tolerant = ScanLimits {
+            binary_as_empty: true,
+            ..ScanLimits::default()
+        };
+        assert_eq!(
+            collect_with(temp.path(), tolerant).expect("walk"),
+            ["binary.rs"]
+        );
+
+        let expired = ScanLimits {
+            deadline: Some(Instant::now()),
+            ..tolerant
+        };
+        let error = collect_with(temp.path(), expired).expect_err("deadline must stop the scan");
+        assert!(error.is_budget_exhausted(), "{error}");
     }
 
     #[test]

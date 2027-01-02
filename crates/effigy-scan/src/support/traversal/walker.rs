@@ -7,7 +7,7 @@ use ignore::{WalkBuilder, WalkState};
 use super::super::ScanError;
 use super::paths::rel_path_str;
 
-pub fn compile_glob_set(patterns: &[String], label: &str) -> Result<Option<GlobSet>, ScanError> {
+fn compile_glob_set(patterns: &[String], label: &str) -> Result<Option<GlobSet>, ScanError> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -147,34 +147,6 @@ where
     Ok(candidates)
 }
 
-/// Walks files and calls `visit` on each one in relative-path order.
-pub fn walk_scan_files<ShouldSkip, Visit>(
-    root: &Path,
-    skipped_roots: &[PathBuf],
-    respect_gitignore: bool,
-    include_patterns: &[String],
-    exclude_patterns: &[String],
-    should_skip: ShouldSkip,
-    mut visit: Visit,
-) -> Result<(), ScanError>
-where
-    ShouldSkip: Fn(&Path, &str, Option<&GlobSet>, Option<&GlobSet>) -> bool + Sync,
-    Visit: FnMut(&Path, &Path, &str) -> Result<(), ScanError>,
-{
-    let candidates = collect_scan_candidates(
-        root,
-        skipped_roots,
-        respect_gitignore,
-        include_patterns,
-        exclude_patterns,
-        should_skip,
-    )?;
-    for candidate in &candidates {
-        visit(&candidate.path, &candidate.rel, &candidate.rel_str)?;
-    }
-    Ok(())
-}
-
 fn push_locked<T>(slot: &Mutex<Vec<T>>, value: T) {
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -194,16 +166,9 @@ mod tests {
         // A walk root that cannot even be listed must fail closed as a
         // typed `ReadFailed` naming the root, never a bare label.
         let missing = Path::new("/definitely/not/here/effigy-scan-walk-test");
-        let error = walk_scan_files(
-            missing,
-            &[],
-            false,
-            &[],
-            &[],
-            |_, _, _, _| false,
-            |_, _, _| Ok(()),
-        )
-        .expect_err("missing walk root must fail");
+        let error = collect_scan_candidates(missing, &[], false, &[], &[], |_, _, _, _| false)
+            .map(|_| ())
+            .expect_err("missing walk root must fail");
         assert!(
             matches!(error, ScanError::ReadFailed { .. }),
             "got: {error}"
