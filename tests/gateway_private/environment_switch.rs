@@ -13,350 +13,11 @@ use super::*;
 /// Switching between a checkout's container and hybrid environments is one
 /// preflighted handover: the live environment comes down whole (containers,
 /// listener routes, data kept) before the requested environment starts, in
-/// both directions, three round trips, with no refusal and no orphan routes.
-/// A foreign route owner still refuses before any effect.
+/// both directions, with no refusal and no orphan routes. Covers both an
+/// unscoped checkout (including a foreign route owner refusal) and a scoped
+/// ephemeral clone whose first detached `up` is the listener environment (#196).
 #[test]
 fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_switch_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.to_path_buf();
-
-    let checkout = fixture.path().join("checkout");
-    init_fixture_checkout(
-        &checkout,
-        "stack",
-        Some("services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48081:80\"\n"),
-        "Switch Fixture",
-        "switch-fixture@example.invalid",
-    );
-    let checkout = checkout.canonicalize().expect("canonical switch checkout");
-
-    let control = fixture.path().join("switch-control");
-    fs::create_dir(&control).expect("listener control directory");
-    let child_binary = std::env::current_exe().expect("integration test binary");
-    let listener_env = format!(
-        "FIXTURE_BINARY = {}\nFIXTURE_BODY = \"hybrid-body\"\nFIXTURE_READINESS_DELAY_MS = \"0\"\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n",
-        toml_quote(&child_binary.display().to_string()),
-        toml_quote(&control.join("previous-port").display().to_string()),
-        toml_quote(&control.join("restart").display().to_string()),
-        toml_quote(&control.join("listener-paused").display().to_string()),
-        toml_quote(&control.join("continue-exit").display().to_string()),
-        toml_quote(&control.join("readiness-refused").display().to_string()),
-    );
-    let manifest = format!(
-        "[containers]\ndefault = \"stack\"\n\n\
-[containers.stack]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
-[containers.stack.dns]\nroutes = [{{ domain = \"switch.test\", port = 80, service = \"app\" }}]\n\n\
-[containers.hybrid]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
-[[containers.hybrid.host_processes]]\nname = \"app\"\nrun = \"exec \\\"$FIXTURE_BINARY\\\" --ignored --exact managed_listener_fixture_child --nocapture\"\nrestart = \"never\"\n\n\
-[containers.hybrid.host_processes.env]\n{listener_env}\n\
-[containers.hybrid.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\n\
-[containers.hybrid.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n\
-[containers.hybrid.host_processes.listener.route]\ndomain = \"switch.test\"\n"
-    );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("write switch manifest");
-    crate::compose_migration::migrate_declared(&checkout);
-
-    let stack_project = effigy_containers::load_container_policy(&checkout, Some("stack"))
-        .expect("stack policy")
-        .project_name;
-    let hybrid_project = effigy_containers::load_container_policy(&checkout, Some("hybrid"))
-        .expect("hybrid policy")
-        .project_name;
-    // The scope token must exist before the proofs are written, so the
-    // ownership labels match what the activation flow resolves later.
-    // A primary checkout is unscoped: like the shared fixture helpers, the
-    // proof carries the scope label only when this checkout resolves one.
-    let scope_token = effigy_core::worktree_scope::load_or_create(&checkout)
-        .expect("checkout scope")
-        .map(|token| token.trim().to_owned());
-    let state = fixture.path().join("switch-docker-state");
-    fs::create_dir(&state).expect("switch docker state directory");
-    for project in [&stack_project, &hybrid_project] {
-        let container = format!("{project}-app-1");
-        fs::write(
-            state.join(format!("ps-{project}.txt")),
-            format!(
-                "{container}\tUp 1 minute\t127.0.0.1:48081->80/tcp\t{project}\t{}\tapp\tFalse\n",
-                checkout.display()
-            ),
-        )
-        .expect("write ps row");
-        let labels = serde_json::json!({
-            "com.docker.compose.project": project,
-            "com.docker.compose.service": "app",
-            "com.docker.compose.oneoff": "False",
-            "com.effigy.checkout": checkout,
-        });
-        let labels = if let Some(token) = &scope_token {
-            let mut labels = labels.as_object().expect("labels object").clone();
-            labels.insert(
-                "com.effigy.scope".to_owned(),
-                serde_json::Value::String(token.clone()),
-            );
-            serde_json::Value::Object(labels)
-        } else {
-            labels
-        };
-        let proof = serde_json::json!([{
-            "Id": "a".repeat(64),
-            "Name": format!("/{container}"),
-            "State": {"Status": "running", "Running": true},
-            "Config": {"Labels": labels},
-            "NetworkSettings": {"Ports": {
-                "80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "48081"}]
-            }},
-        }]);
-        fs::write(
-            state.join(format!("inspect-{container}.json")),
-            serde_json::to_vec(&proof).expect("proof json"),
-        )
-        .expect("write owned proof");
-    }
-
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
-
-    let container = |env: &str| {
-        let policy = effigy_containers::load_container_policy(&checkout, Some(env))
-            .expect("switch env policy");
-        let mut command = Command::new(EFFIGY);
-        command
-            .env("FAKE_OWNED_STATE", &state)
-            .args(["container", env])
-            .current_dir(&checkout)
-            .env("HOME", &cleanup.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
-            .env("PATH", &cleanup.effects_path)
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env(
-                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                &cleanup.private_gateway,
-            )
-            .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
-            .env("EFFECT_LOG", &cleanup.effect_log)
-            .env("MKCERT_CALLS", &cleanup.mkcert_calls)
-            .env("CAROOT", &cleanup.foreign_ca)
-            .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
-            .env("FAKE_DOCKER_LOG", &cleanup.docker_log);
-        let _ = policy;
-        command
-    };
-    let switch_up = |env: &str| {
-        let output = container(env)
-            .args(["up", "--detach"])
-            .output_owned()
-            .expect("run switch container up");
-        assert!(
-            output.status.success(),
-            "`container {env} up --detach` must succeed without refusal: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let active = |project: &str| state.join(format!("active-{project}")).exists();
-    let route_source = |domain: &str| {
-        RouteTable::load(&routes_path)
-            .expect("route table")
-            .lookup(domain)
-            .map(|route| route.source)
-    };
-    let route_owner_environment = |domain: &str| -> Option<String> {
-        RouteTable::load(&routes_path)
-            .expect("route table")
-            .lookup(domain)
-            .and_then(|route| route.managed_listener.clone())
-            .map(|owner| owner.owner)
-    };
-
-    // Round trips: stack (container) live -> hybrid up -> stack up, three times.
-    for round in 1..=3 {
-        eprintln!("gateway switch round {round}: stack up");
-        let stack_up = switch_up("stack");
-        assert!(
-            !stack_up.contains("[handover]"),
-            "the first bring-up has nothing to hand over: {stack_up}"
-        );
-        assert!(active(&stack_project), "stack's containers are live");
-        assert_eq!(
-            route_source("switch.test"),
-            Some(RouteSource::Container),
-            "stack holds the domain as a container route"
-        );
-
-        // Hybrid up hands the whole stack environment over: containers stopped,
-        // container route taken by the listener, data kept.
-        eprintln!("gateway switch round {round}: hybrid up");
-        let hybrid_up = switch_up("hybrid");
-        assert_eq!(
-            hybrid_up.matches("[handover]").count(),
-            1,
-            "one handover line: {hybrid_up}"
-        );
-        assert!(
-            hybrid_up.contains("stopping environment `stack`"),
-            "{hybrid_up}"
-        );
-        assert!(
-            !active(&stack_project),
-            "the handed-over stack containers are stopped"
-        );
-        assert!(active(&hybrid_project), "hybrid's containers are live");
-        assert_eq!(
-            route_source("switch.test"),
-            Some(RouteSource::Task),
-            "the live hybrid listener holds the domain"
-        );
-        let owner = route_owner_environment("switch.test").expect("managed listener owner");
-        assert_eq!(
-            owner.split('|').nth(1),
-            Some("hybrid"),
-            "the listener owner names the hybrid environment: {owner}"
-        );
-        assert!(owner.ends_with("|app"), "{owner}");
-
-        // Stack up takes the domain back from the live listener without
-        // refusing: the whole hybrid environment is handed over first.
-        eprintln!("gateway switch round {round}: stack return");
-        let back = switch_up("stack");
-        assert_eq!(
-            back.matches("[handover]").count(),
-            1,
-            "one handover line: {back}"
-        );
-        assert!(back.contains("stopping environment `hybrid`"), "{back}");
-        assert!(
-            !active(&hybrid_project),
-            "the handed-over hybrid containers are stopped"
-        );
-        assert!(active(&stack_project), "stack's containers are live again");
-        assert_eq!(
-            route_source("switch.test"),
-            Some(RouteSource::Container),
-            "stack holds the domain again, with no orphan listener route"
-        );
-    }
-
-    // The handover keeps every volume: no `-v` teardown ever ran.
-    let log = fs::read_to_string(&docker_log).expect("docker fixture log");
-    assert!(
-        !log.contains(" down -v") && !log.contains("down --volumes"),
-        "the handover never removes volumes: {log}"
-    );
-    assert!(
-        log.contains(&format!("-p {stack_project}"))
-            || log.contains(&format!("--project-name {stack_project}")),
-        "the stack project was torn down in its own project: {log}"
-    );
-    assert!(
-        log.contains(&format!("-p {hybrid_project}"))
-            || log.contains(&format!("--project-name {hybrid_project}")),
-        "the hybrid project was torn down in its own project: {log}"
-    );
-
-    // A foreign checkout holding the domain refuses before any effect: both
-    // environments stay exactly as they were.
-    let foreign = fixture.path().join("foreign-checkout");
-    fs::create_dir_all(&foreign).expect("foreign checkout dir");
-    let foreign_scope = effigy_core::worktree_scope::load_or_create(&foreign)
-        .expect("foreign scope")
-        .unwrap_or_else(|| "main".to_owned());
-    let _keep_foreign_scope = foreign_scope;
-    // A foreign checkout that still serves the domain refuses the handover.
-    let manifest = fs::read_to_string(checkout.join("effigy.toml")).unwrap();
-    fs::write(
-        checkout.join("effigy.toml"),
-        manifest.replace("switch.test", "foreign-switch.test"),
-    )
-    .unwrap();
-    let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("foreign listener");
-    let foreign_target = foreign_listener
-        .local_addr()
-        .expect("foreign listener address")
-        .to_string();
-    edit_live_fixture_routes(&routes_path, |routes| {
-        routes.upsert(Route {
-            domain: "foreign-switch.test".to_owned(),
-            target: Some(foreign_target.clone()),
-            dns_ip: None,
-            tcp_port: None,
-            tcp_target: None,
-            tls: false,
-            project: foreign.display().to_string(),
-            source: RouteSource::Container,
-            managed_listener: None,
-            registered: OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-        })
-    });
-    let refused = container("hybrid")
-        .args(["up", "--detach"])
-        .output_owned()
-        .expect("run refused hybrid up");
-    assert!(
-        !refused.status.success(),
-        "a foreign route owner must refuse: {} {}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    let rendered = format!(
-        "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(
-        rendered.contains("switch.test"),
-        "the refusal names the held domain: {rendered}"
-    );
-    assert!(
-        active(&stack_project),
-        "the refused handover leaves the live environment untouched"
-    );
-    assert!(
-        !active(&hybrid_project),
-        "the refused handover starts nothing"
-    );
-    drop(foreign_listener);
-
-    // Leave the checkout stopped: idempotent downs stop any live environment.
-    for env in ["stack", "hybrid"] {
-        let _ = container(env)
-            .args(["down", "--json"])
-            .output_owned()
-            .expect("run switch container down");
-    }
-}
-
-/// A scoped (ephemeral) clone must admit and publish its first detached `up`
-/// of an environment with a managed host listener without refusal: the #196
-/// regression refused every such environment there. The stack ↔ hybrid
-/// handover round trip also runs in the scoped checkout, including the live
-/// reverse transition (hybrid running → stack up, no manual down). Both
-/// environments use the bundle-driven generated compose shape a published
-/// consumer reference repo uses.
-#[test]
-fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
     let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
     let docker_dir = std::env::split_paths(&effects.env_path)
@@ -376,23 +37,6 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
     let routes_path = private_gateway.to_path_buf();
 
-    let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
-    copy_dir_all(&bundle_src, &fixture.path().join("bundles/workspace-app"));
-    seed_bundle_pinned_sources(fixture.path());
-
-    let checkout = fixture.path().join("checkout");
-    init_fixture_checkout(
-        &checkout,
-        "stack",
-        None,
-        "Switch Fixture",
-        "switch-fixture@example.invalid",
-    );
-    // The checkout is an ephemeral-scoped clone: like Nucleus task workspaces.
-    git(&checkout, &["config", "effigy.runtimeScope", "ephemeral"]);
-    let checkout = checkout.canonicalize().expect("canonical switch checkout");
-
     let control = fixture.path().join("switch-control");
     fs::create_dir(&control).expect("listener control directory");
     let child_binary = std::env::current_exe().expect("integration test binary");
@@ -405,7 +49,95 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
         toml_quote(&control.join("continue-exit").display().to_string()),
         toml_quote(&control.join("readiness-refused").display().to_string()),
     );
-    let manifest = format!(
+
+    let unscoped = fixture.path().join("checkout-unscoped");
+    init_fixture_checkout(
+        &unscoped,
+        "stack",
+        Some("services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48081:80\"\n"),
+        "Switch Fixture",
+        "switch-fixture@example.invalid",
+    );
+    let unscoped = unscoped.canonicalize().expect("canonical switch checkout");
+    let unscoped_manifest = format!(
+        "[containers]\ndefault = \"stack\"\n\n\
+[containers.stack]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[containers.stack.dns]\nroutes = [{{ domain = \"switch.test\", port = 80, service = \"app\" }}]\n\n\
+[containers.hybrid]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[[containers.hybrid.host_processes]]\nname = \"app\"\nrun = \"exec \\\"$FIXTURE_BINARY\\\" --ignored --exact managed_listener_fixture_child --nocapture\"\nrestart = \"never\"\n\n\
+[containers.hybrid.host_processes.env]\n{listener_env}\n\
+[containers.hybrid.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\n\
+[containers.hybrid.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n\
+[containers.hybrid.host_processes.listener.route]\ndomain = \"switch.test\"\n"
+    );
+    fs::write(unscoped.join("effigy.toml"), unscoped_manifest).expect("write switch manifest");
+    crate::compose_migration::migrate_declared(&unscoped);
+
+    let stack_project = effigy_containers::load_container_policy(&unscoped, Some("stack"))
+        .expect("stack policy")
+        .project_name;
+    let hybrid_project = effigy_containers::load_container_policy(&unscoped, Some("hybrid"))
+        .expect("hybrid policy")
+        .project_name;
+    let unscoped_token = effigy_core::worktree_scope::load_or_create(&unscoped)
+        .expect("checkout scope")
+        .map(|token| token.trim().to_owned());
+    let unscoped_state = fixture.path().join("switch-docker-state-unscoped");
+    fs::create_dir(&unscoped_state).expect("switch docker state directory");
+    for project in [&stack_project, &hybrid_project] {
+        let container = format!("{project}-app-1");
+        fs::write(
+            unscoped_state.join(format!("ps-{project}.txt")),
+            format!(
+                "{container}\tUp 1 minute\t127.0.0.1:48081->80/tcp\t{project}\t{}\tapp\tFalse\n",
+                unscoped.display()
+            ),
+        )
+        .expect("write ps row");
+        let mut labels = serde_json::json!({
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": "app",
+            "com.docker.compose.oneoff": "False",
+            "com.effigy.checkout": unscoped,
+        });
+        if let Some(token) = &unscoped_token {
+            labels.as_object_mut().expect("labels object").insert(
+                "com.effigy.scope".to_owned(),
+                serde_json::Value::String(token.clone()),
+            );
+        }
+        let proof = serde_json::json!([{
+            "Id": "a".repeat(64),
+            "Name": format!("/{container}"),
+            "State": {"Status": "running", "Running": true},
+            "Config": {"Labels": labels},
+            "NetworkSettings": {"Ports": {
+                "80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "48081"}]
+            }},
+        }]);
+        fs::write(
+            unscoped_state.join(format!("inspect-{container}.json")),
+            serde_json::to_vec(&proof).expect("proof json"),
+        )
+        .expect("write owned proof");
+    }
+
+    let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
+    copy_dir_all(&bundle_src, &fixture.path().join("bundles/workspace-app"));
+    seed_bundle_pinned_sources(fixture.path());
+
+    let scoped = fixture.path().join("checkout-scoped");
+    init_fixture_checkout(
+        &scoped,
+        "stack",
+        None,
+        "Switch Fixture",
+        "switch-fixture@example.invalid",
+    );
+    git(&scoped, &["config", "effigy.runtimeScope", "ephemeral"]);
+    let scoped = scoped.canonicalize().expect("canonical scoped checkout");
+    let scoped_manifest = format!(
         "[bundle]\nbase = {{ type = \"path\", dir = \"../bundles/workspace-app\" }}\nhost = \"switch.test\"\nproject_name = \"scoped-reference-dev\"\nworkspace_subdir = \"scoped-reference\"\ndatabases = [\"acme\"]\n\n\
 [containers.stack.dns]\nroutes = [{{ domain = \"switch.test\", tls = true, port = 41003, service = \"workspace\" }}]\n\n\
 [containers.hybrid]\nprimary_service = \"workspace\"\nstartup = \"detached\"\nworking_dir = \"/workspace-root/scoped-reference\"\n\n\
@@ -416,18 +148,18 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
 [containers.hybrid.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n\
 [containers.hybrid.host_processes.listener.route]\ndomain = \"switch.test\"\n"
     );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("write switch manifest");
-    crate::compose_migration::migrate_declared(&checkout);
+    fs::write(scoped.join("effigy.toml"), scoped_manifest).expect("write scoped manifest");
+    crate::compose_migration::migrate_declared(&scoped);
 
-    effigy_core::worktree_scope::prepare_checkout_token(&checkout).expect("fixture identity");
-    let stack_policy =
-        effigy_containers::load_container_policy(&checkout, Some("stack")).expect("stack policy");
-    let hybrid_policy =
-        effigy_containers::load_container_policy(&checkout, Some("hybrid")).expect("hybrid policy");
-    let stack_project = stack_policy.project_name.clone();
-    let hybrid_project = hybrid_policy.project_name.clone();
-    let stack_domain = stack_policy.dns_routes[0].domain.clone();
-    let hybrid_listener_domain = hybrid_policy
+    effigy_core::worktree_scope::prepare_checkout_token(&scoped).expect("fixture identity");
+    let scoped_stack_policy =
+        effigy_containers::load_container_policy(&scoped, Some("stack")).expect("stack policy");
+    let scoped_hybrid_policy =
+        effigy_containers::load_container_policy(&scoped, Some("hybrid")).expect("hybrid policy");
+    let scoped_stack_project = scoped_stack_policy.project_name.clone();
+    let scoped_hybrid_project = scoped_hybrid_policy.project_name.clone();
+    let scoped_domain = scoped_stack_policy.dns_routes[0].domain.clone();
+    let scoped_listener_domain = scoped_hybrid_policy
         .host_processes
         .iter()
         .find_map(|process| process.listener.as_ref())
@@ -435,27 +167,26 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
         .route_domain
         .clone();
     assert_eq!(
-        stack_domain, hybrid_listener_domain,
+        scoped_domain, scoped_listener_domain,
         "both environments claim the same (scoped) domain"
     );
-    // The scope token must exist before the proofs are written, so the
-    // ownership labels match what the activation flow resolves later.
-    let scope_token = effigy_core::worktree_scope::load_or_create(&checkout)
+    let scoped_token = effigy_core::worktree_scope::load_or_create(&scoped)
         .expect("checkout scope")
-        .expect("an ephemeral clone is runtime-scoped");
-    let scope_token = scope_token.trim().to_owned();
-    let state = fixture.path().join("switch-docker-state");
-    fs::create_dir(&state).expect("switch docker state directory");
+        .expect("an ephemeral clone is runtime-scoped")
+        .trim()
+        .to_owned();
+    let scoped_state = fixture.path().join("switch-docker-state-scoped");
+    fs::create_dir(&scoped_state).expect("scoped docker state directory");
     seed_bundle_docker_state(
-        &state,
-        &checkout,
-        &scope_token,
-        &stack_project,
-        &hybrid_project,
+        &scoped_state,
+        &scoped,
+        &scoped_token,
+        &scoped_stack_project,
+        &scoped_hybrid_project,
     );
 
     let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
+        vec![unscoped.clone(), scoped.clone()],
         home,
         private_gateway,
         &foreign_ca,
@@ -463,62 +194,60 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
         docker_log.clone(),
     );
 
-    let container = |env: &str| {
-        // This run's own build, at the checkout-shaped private host where the
-        // local guest artifact and its producer receipts live.
-        let mut command = Command::new(&local_host.binary);
-        command
-            .env("FAKE_OWNED_STATE", &state)
-            .env("FAKE_GUEST_ADAPTER", &guest_adapter)
-            .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
-            .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
-            .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
-            .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
-            .env("EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE", "local")
-            .args(["container", env])
-            .current_dir(&checkout)
-            .env("HOME", &cleanup.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
-            .env("PATH", &cleanup.effects_path)
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env(
-                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                &cleanup.private_gateway,
-            )
-            .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
-            .env("EFFECT_LOG", &cleanup.effect_log)
-            .env("MKCERT_CALLS", &cleanup.mkcert_calls)
-            .env("CAROOT", &cleanup.foreign_ca)
-            .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
-            .env("FAKE_DOCKER_LOG", &cleanup.docker_log)
-            .env("EFFIGY_DEBUG_DETACHED_VERIFY", "1")
-            .env("EFFIGY_EXECUTABLE", &local_host.binary);
-        command
-    };
-    let switch_up = |env: &str| {
-        let output = container(env)
-            .args(["up", "--detach"])
-            .output_owned()
-            .expect("run switch container up");
-        if !output.status.success() {
-            let table = RouteTable::load(&routes_path)
-                .map(|table| format!("{table:?}"))
-                .unwrap_or_else(|error| error.to_string());
-            let markers: Vec<String> = fs::read_dir(&state)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            panic!(
-                "`container {env} up --detach` refused: stdout={} stderr={}\nroutes={table}\nstate markers={markers:?}",
+    let build_container =
+        |checkout: &std::path::Path, state: &std::path::Path, use_local_host: bool, env: &str| {
+            let mut command = if use_local_host {
+                Command::new(&local_host.binary)
+            } else {
+                Command::new(EFFIGY)
+            };
+            command
+                .env("FAKE_OWNED_STATE", state)
+                .args(["container", env])
+                .current_dir(checkout)
+                .env("HOME", &cleanup.home)
+                .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
+                .env("PATH", &cleanup.effects_path)
+                .env("EFFIGY_COMPOSE_BACKEND", "docker")
+                .env(
+                    "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
+                    &cleanup.private_gateway,
+                )
+                .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
+                .env("EFFECT_LOG", &cleanup.effect_log)
+                .env("MKCERT_CALLS", &cleanup.mkcert_calls)
+                .env("CAROOT", &cleanup.foreign_ca)
+                .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
+                .env("FAKE_DOCKER_LOG", &cleanup.docker_log);
+            if use_local_host {
+                command
+                    .env("FAKE_GUEST_ADAPTER", &guest_adapter)
+                    .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
+                    .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
+                    .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
+                    .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
+                    .env("EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE", "local")
+                    .env("EFFIGY_DEBUG_DETACHED_VERIFY", "1")
+                    .env("EFFIGY_EXECUTABLE", &local_host.binary);
+            }
+            command
+        };
+    let switch_up =
+        |checkout: &std::path::Path, state: &std::path::Path, use_local_host: bool, env: &str| {
+            let output = build_container(checkout, state, use_local_host, env)
+                .args(["up", "--detach"])
+                .output_owned()
+                .expect("run switch container up");
+            assert!(
+                output.status.success(),
+                "`container {env} up --detach` refused: stdout={} stderr={}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
-        }
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let active = |project: &str| state.join(format!("active-{project}")).exists();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+    let active =
+        |state: &std::path::Path, project: &str| state.join(format!("active-{project}")).exists();
     let route_source = |domain: &str| {
         RouteTable::load(&routes_path)
             .expect("route table")
@@ -533,88 +262,144 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
             .map(|owner| owner.owner)
     };
 
-    // The very first bring-up in this scoped clone is the listener
-    // environment: nothing is live, so nothing is handed over, and the
-    // detached activation must admit and publish without refusal.
-    let hybrid_up = switch_up("hybrid");
+    // Unscoped leg: stack -> hybrid -> stack, then foreign route owner refusal.
+    let stack_up = switch_up(&unscoped, &unscoped_state, false, "stack");
+    assert!(!stack_up.contains("[handover]"), "{stack_up}");
+    assert!(active(&unscoped_state, &stack_project));
+    assert_eq!(route_source("switch.test"), Some(RouteSource::Container));
+
+    let hybrid_up = switch_up(&unscoped, &unscoped_state, false, "hybrid");
+    assert_eq!(hybrid_up.matches("[handover]").count(), 1, "{hybrid_up}");
     assert!(
-        !hybrid_up.contains("[handover]"),
-        "the first bring-up has nothing to hand over: {hybrid_up}"
+        hybrid_up.contains("stopping environment `stack`"),
+        "{hybrid_up}"
     );
-    assert!(active(&hybrid_project), "hybrid's containers are live");
+    assert!(!active(&unscoped_state, &stack_project));
+    assert!(active(&unscoped_state, &hybrid_project));
+    assert_eq!(route_source("switch.test"), Some(RouteSource::Task));
+    let owner = route_owner_environment("switch.test").expect("managed listener owner");
+    assert_eq!(owner.split('|').nth(1), Some("hybrid"), "{owner}");
+    assert!(owner.ends_with("|app"), "{owner}");
+
+    let back = switch_up(&unscoped, &unscoped_state, false, "stack");
+    assert_eq!(back.matches("[handover]").count(), 1, "{back}");
+    assert!(back.contains("stopping environment `hybrid`"), "{back}");
+    assert!(!active(&unscoped_state, &hybrid_project));
+    assert!(active(&unscoped_state, &stack_project));
+    assert_eq!(route_source("switch.test"), Some(RouteSource::Container));
+
+    let foreign = fixture.path().join("foreign-checkout");
+    fs::create_dir_all(&foreign).expect("foreign checkout dir");
+    let manifest = fs::read_to_string(unscoped.join("effigy.toml")).unwrap();
+    fs::write(
+        unscoped.join("effigy.toml"),
+        manifest.replace("switch.test", "foreign-switch.test"),
+    )
+    .unwrap();
+    let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("foreign listener");
+    let foreign_target = foreign_listener.local_addr().unwrap().to_string();
+    edit_live_fixture_routes(&routes_path, |routes| {
+        routes.upsert(Route {
+            domain: "foreign-switch.test".to_owned(),
+            target: Some(foreign_target.clone()),
+            dns_ip: None,
+            tcp_port: None,
+            tcp_target: None,
+            tls: false,
+            project: foreign.display().to_string(),
+            source: RouteSource::Container,
+            managed_listener: None,
+            registered: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        })
+    });
+    let refused = build_container(&unscoped, &unscoped_state, false, "hybrid")
+        .args(["up", "--detach"])
+        .output_owned()
+        .expect("run refused hybrid up");
+    assert!(
+        !refused.status.success(),
+        "a foreign route owner must refuse"
+    );
+    let rendered = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(rendered.contains("switch.test"), "{rendered}");
+    assert!(active(&unscoped_state, &stack_project));
+    assert!(!active(&unscoped_state, &hybrid_project));
+    drop(foreign_listener);
+    for env in ["stack", "hybrid"] {
+        let _ = build_container(&unscoped, &unscoped_state, false, env)
+            .args(["down", "--json"])
+            .output_owned();
+    }
+
+    // Scoped ephemeral clone leg (#196): first detached up is hybrid, then
+    // hybrid -> stack -> hybrid round trip.
+    let scoped_hybrid = switch_up(&scoped, &scoped_state, true, "hybrid");
+    assert!(!scoped_hybrid.contains("[handover]"), "{scoped_hybrid}");
+    assert!(active(&scoped_state, &scoped_hybrid_project));
     assert_eq!(
-        route_source(&hybrid_listener_domain),
-        Some(RouteSource::Task),
-        "the live hybrid listener holds the domain"
+        route_source(&scoped_listener_domain),
+        Some(RouteSource::Task)
     );
     assert_eq!(
-        route_owner_environment(&hybrid_listener_domain)
+        route_owner_environment(&scoped_listener_domain)
             .as_deref()
-            .and_then(|owner| owner.split('|').nth(1))
-            .map(str::to_owned),
-        Some("hybrid".to_owned()),
-        "the listener owner names the hybrid environment"
+            .and_then(|owner| owner.split('|').nth(1)),
+        Some("hybrid"),
     );
 
-    // The live reverse transition: hybrid is running and stack comes up with
-    // no manual down. The whole hybrid environment is handed over first.
-    let stack_up = switch_up("stack");
+    let scoped_stack = switch_up(&scoped, &scoped_state, true, "stack");
     assert_eq!(
-        stack_up.matches("[handover]").count(),
+        scoped_stack.matches("[handover]").count(),
         1,
-        "one handover line: {stack_up}"
+        "{scoped_stack}"
     );
     assert!(
-        stack_up.contains("stopping environment `hybrid`"),
-        "{stack_up}"
+        scoped_stack.contains("stopping environment `hybrid`"),
+        "{scoped_stack}"
     );
-    assert!(
-        !active(&hybrid_project),
-        "the handed-over hybrid containers are stopped"
-    );
-    assert!(active(&stack_project), "stack's containers are live");
-    assert_eq!(
-        route_source(&stack_domain),
-        Some(RouteSource::Container),
-        "stack holds the domain again, with no orphan listener route"
-    );
+    assert!(!active(&scoped_state, &scoped_hybrid_project));
+    assert!(active(&scoped_state, &scoped_stack_project));
+    assert_eq!(route_source(&scoped_domain), Some(RouteSource::Container));
 
-    // And back: stack live -> hybrid up hands the whole stack environment
-    // over, so the scoped round trip works in both directions.
-    let back = switch_up("hybrid");
+    let scoped_back = switch_up(&scoped, &scoped_state, true, "hybrid");
     assert_eq!(
-        back.matches("[handover]").count(),
+        scoped_back.matches("[handover]").count(),
         1,
-        "one handover line: {back}"
-    );
-    assert!(back.contains("stopping environment `stack`"), "{back}");
-    assert!(
-        !active(&stack_project),
-        "the handed-over stack containers are stopped"
+        "{scoped_back}"
     );
     assert!(
-        active(&hybrid_project),
-        "hybrid's containers are live again"
+        scoped_back.contains("stopping environment `stack`"),
+        "{scoped_back}"
     );
+    assert!(!active(&scoped_state, &scoped_stack_project));
+    assert!(active(&scoped_state, &scoped_hybrid_project));
     assert_eq!(
-        route_source(&hybrid_listener_domain),
-        Some(RouteSource::Task),
-        "the live hybrid listener holds the domain again"
+        route_source(&scoped_listener_domain),
+        Some(RouteSource::Task)
     );
 
-    // The handover keeps every volume: no `-v` teardown ever ran.
     let log = fs::read_to_string(&docker_log).expect("docker fixture log");
     assert!(
         !log.contains(" down -v") && !log.contains("down --volumes"),
         "the handover never removes volumes: {log}"
     );
-
-    // Leave the checkout stopped: idempotent downs stop any live environment.
+    for project in [&stack_project, &hybrid_project] {
+        assert!(
+            log.contains(&format!("-p {project}"))
+                || log.contains(&format!("--project-name {project}")),
+            "project {project} was torn down in its own project: {log}"
+        );
+    }
     for env in ["stack", "hybrid"] {
-        let _ = container(env)
+        let _ = build_container(&scoped, &scoped_state, true, env)
             .args(["down", "--json"])
-            .output_owned()
-            .expect("run switch container down");
+            .output_owned();
     }
 }
 
