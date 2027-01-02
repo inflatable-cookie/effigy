@@ -258,9 +258,6 @@ Result rendering:
 - default is compact per-target status only,
 - `--verbose-results` includes runner/root/cargo-env-match/command details per target.
 
-TUI diagnostics:
-- set `EFFIGY_TUI_DIAGNOSTICS=1` when running `effigy test --tui` to emit post-run runtime diagnostics and recent trace lines for emulator/debug troubleshooting.
-
 ## Locked Focused Runs
 
 Passthrough reaches the runner verbatim, so a focused Rust run can require a

@@ -19,19 +19,6 @@ use effigy_core::managed_waits::{should_publish, EntryState, EntryWaits, HostOrd
 use crate::runner::error::RunnerError;
 use crate::runner::managed_wait::{WaitLedger, WaitPublisher};
 
-/// The first dependency this activation already withheld, if this process
-/// declared one.
-fn withheld_dependency(
-    dependencies: &[String],
-    withheld: &BTreeMap<String, (String, Option<u16>)>,
-) -> Option<(String, String, Option<u16>)> {
-    dependencies.iter().find_map(|dependency| {
-        withheld
-            .get(dependency.as_str())
-            .map(|(detail, status)| (dependency.clone(), detail.clone(), *status))
-    })
-}
-
 /// The attribution a withheld entry names: the process or prerequisite and the
 /// first line of why its readiness was never verified, bounded so a diagnostic
 /// never becomes a tab title (effigy#458).
@@ -384,12 +371,6 @@ pub(in crate::runner) trait HostActivation {
         process: &EffectiveHostProcess,
     ) -> Result<Option<ReadinessOutcome>, RunnerError>;
 
-    /// Reconciles a previous generation after the activation budget expires.
-    fn reconcile(
-        &mut self,
-        process: &EffectiveHostProcess,
-    ) -> Result<ReadinessOutcome, RunnerError>;
-
     /// Settles any generation of an entry this activation will not start.
     fn withdraw(
         &mut self,
@@ -417,7 +398,6 @@ pub(in crate::runner) fn run_host_activation(
     selection: Option<&BTreeSet<String>>,
     graph: &mut HostWaitGraph,
     kernel: &mut dyn HostActivation,
-    deadline: Option<Instant>,
     now: &dyn Fn() -> Instant,
 ) -> Result<(), RunnerError> {
     let mut entries = ordered
@@ -459,9 +439,7 @@ pub(in crate::runner) fn run_host_activation(
                 *stage,
                 LaunchStage::Queued | LaunchStage::CheckingDependencies
             ) {
-                let budget_spent = deadline.is_some_and(|deadline| now() >= deadline);
-                let launch_held =
-                    !budget_spent && (earlier_plain_unfinished || (plain && earlier_unfinished));
+                let launch_held = earlier_plain_unfinished || (plain && earlier_unfinished);
                 // A selected reader must finish this activation. Its previous
                 // generation may still be published while its replacement is queued.
                 let reader_pending = process
@@ -469,13 +447,7 @@ pub(in crate::runner) fn run_host_activation(
                     .iter()
                     .any(|dependency| unresolved.contains(dependency.as_str()));
                 if !launch_held && !reader_pending {
-                    if budget_spent && *stage == LaunchStage::Queued {
-                        reconcile_queued_host(process, kernel, graph, &mut withheld, now)?;
-                        *stage = LaunchStage::Complete;
-                    } else {
-                        *stage =
-                            try_launch_host(process, kernel, graph, &mut withheld, deadline, now)?;
-                    }
+                    *stage = try_launch_host(process, kernel, graph, &mut withheld, now)?;
                 }
             }
             if *stage == LaunchStage::Probing {
@@ -517,59 +489,11 @@ pub(in crate::runner) fn run_host_activation(
     Ok(())
 }
 
-fn reconcile_queued_host(
-    process: &EffectiveHostProcess,
-    kernel: &mut dyn HostActivation,
-    graph: &mut HostWaitGraph,
-    withheld: &mut BTreeMap<String, (String, Option<u16>)>,
-    now: &dyn Fn() -> Instant,
-) -> Result<(), RunnerError> {
-    if let Some((dependency, detail, status)) = withheld_dependency(&process.depends_on, withheld) {
-        let detail = kernel.withdraw(
-            process,
-            format!("its dependency `{dependency}` was withheld by this activation: {detail}"),
-            status,
-        )?;
-        graph.withheld(
-            &process.name,
-            withheld_attribution(&dependency, &detail),
-            now(),
-        );
-        withheld.insert(process.name.clone(), (detail, status));
-    } else if process.listener.is_none() {
-        graph.withheld(
-            &process.name,
-            withheld_attribution(
-                &process.name,
-                "the activation's observation budget expired before this process was reached",
-            ),
-            now(),
-        );
-    } else {
-        match kernel.reconcile(process)? {
-            ReadinessOutcome::Ready => graph.ready(&process.name, now()),
-            ReadinessOutcome::Withheld {
-                diagnostic,
-                observed_status,
-            } => {
-                graph.withheld(
-                    &process.name,
-                    withheld_attribution(&process.name, &diagnostic),
-                    now(),
-                );
-                withheld.insert(process.name.clone(), (diagnostic, observed_status));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn try_launch_host(
     process: &EffectiveHostProcess,
     kernel: &mut dyn HostActivation,
     graph: &mut HostWaitGraph,
     withheld: &mut BTreeMap<String, (String, Option<u16>)>,
-    deadline: Option<Instant>,
     now: &dyn Fn() -> Instant,
 ) -> Result<LaunchStage, RunnerError> {
     kernel.discard_dependencies();
@@ -607,10 +531,6 @@ fn try_launch_host(
         return Ok(LaunchStage::Complete);
     }
 
-    if deadline.is_some_and(|deadline| now() >= deadline) {
-        reconcile_queued_host(process, kernel, graph, withheld, now)?;
-        return Ok(LaunchStage::Complete);
-    }
     kernel.launch(process)?;
     graph.started(&process.name, now());
     if let Some(listener) = &process.listener {
@@ -833,14 +753,6 @@ mod tests {
             Ok(Some(ReadinessOutcome::Ready))
         }
 
-        fn reconcile(
-            &mut self,
-            _process: &EffectiveHostProcess,
-        ) -> Result<ReadinessOutcome, RunnerError> {
-            // This script never spends the activation's observation budget.
-            Ok(ReadinessOutcome::Ready)
-        }
-
         fn withdraw(
             &mut self,
             process: &EffectiveHostProcess,
@@ -860,7 +772,7 @@ mod tests {
         launcher: &mut FakeLauncher<'_>,
         clock: &Clock,
     ) -> Result<(), RunnerError> {
-        run_host_activation(ordered, selection, graph, launcher, None, &|| clock.at())
+        run_host_activation(ordered, selection, graph, launcher, &|| clock.at())
     }
 
     #[test]

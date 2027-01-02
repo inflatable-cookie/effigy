@@ -26,9 +26,7 @@ pub(super) fn run_event_loop_with_control(
         drain_process_events(
             runtime.supervisor.as_ref(),
             &mut runtime.state,
-            &mut runtime.diagnostics,
             MAX_EVENTS_PER_TICK,
-            runtime.vt_emulator_enabled,
         );
         // The session's own entry state is authoritative: it names what each
         // entry waits for, so the tab never borrows another entry's label. The
@@ -59,12 +57,7 @@ pub(super) fn run_event_loop_with_control(
         // Keep the scrollbar in its own column so output and the VT screen do
         // not lose their final character to the thumb.
         let output_width = output_area.width.saturating_sub(1) as usize;
-        let active_view = build_active_view_model(
-            &mut runtime.state,
-            output_height,
-            output_width,
-            runtime.vt_emulator_enabled,
-        );
+        let active_view = build_active_view_model(&mut runtime.state, output_height, output_width);
 
         let drawn = runtime.terminal.draw(|frame| {
             render_ui(
@@ -117,7 +110,6 @@ pub(super) fn run_event_loop_with_control(
             }
             return Err(error.into());
         }
-        runtime.diagnostics.record_frame();
         if shutdown_settled(&runtime.state, runtime.supervisor.startup_finished()) {
             break;
         }
@@ -147,7 +139,6 @@ pub(super) fn run_event_loop_with_control(
                 KeyEventContext {
                     supervisor: runtime.supervisor.as_ref(),
                     state: &mut runtime.state,
-                    diagnostics: &mut runtime.diagnostics,
                     options,
                     max_offset: active_view.max_offset,
                 },
@@ -336,7 +327,6 @@ mod tab_switch_tests {
 
     use super::*;
     use crate::core::{LogEntry, LogEntryKind};
-    use crate::multiprocess::diagnostics::RuntimeDiagnostics;
     use crate::multiprocess::events::{handle_key_event, KeyEventContext};
     use crate::multiprocess::state::SessionState;
     use crate::multiprocess::view_model::build_active_view_model;
@@ -358,7 +348,7 @@ mod tab_switch_tests {
                 kind: LogEntryKind::Stdout,
                 line: format!("history-{idx}"),
             }));
-        let short_view = build_active_view_model(&mut state, 5, 20, false);
+        let short_view = build_active_view_model(&mut state, 5, 20);
         assert_eq!(short_view.max_offset, 0);
 
         let previous = state.active_index;
@@ -367,7 +357,6 @@ mod tab_switch_tests {
             KeyEventContext {
                 supervisor: &supervisor,
                 state: &mut state,
-                diagnostics: &mut RuntimeDiagnostics::from_env(),
                 options: Default::default(),
                 max_offset: short_view.max_offset,
             },
@@ -377,14 +366,13 @@ mod tab_switch_tests {
 
         // The runtime yields the key batch here, rebuilds the selected view,
         // then handles the still-queued Down key with its fresh range.
-        let history_view = build_active_view_model(&mut state, 5, 20, false);
+        let history_view = build_active_view_model(&mut state, 5, 20);
         assert!(history_view.max_offset > 3);
         handle_key_event(
             &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
             KeyEventContext {
                 supervisor: &supervisor,
                 state: &mut state,
-                diagnostics: &mut RuntimeDiagnostics::from_env(),
                 options: Default::default(),
                 max_offset: history_view.max_offset,
             },

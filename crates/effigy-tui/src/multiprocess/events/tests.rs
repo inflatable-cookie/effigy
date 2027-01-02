@@ -58,14 +58,12 @@ fn draining_stops_only_after_an_event_once_the_budget_elapsed() {
 #[test]
 fn fake_hybrid_progress_reaches_the_services_frame_during_startup() {
     use super::process::handle_stderr_event;
-    use crate::multiprocess::diagnostics::RuntimeDiagnostics;
     use crate::multiprocess::render::{render_snapshot_frame, FrameSnapshot};
     use crate::multiprocess::state::SessionState;
     use effigy_process::{ProcessEvent, ProcessEventKind};
 
     let names = ["front", "admin", "api", "jobs", "services"].map(str::to_owned);
     let mut state = SessionState::new(names.to_vec(), 40, 140, 500);
-    let mut diagnostics = RuntimeDiagnostics::from_env();
     let mut emit = |line: &str| {
         let event = ProcessEvent {
             process: "services".into(),
@@ -73,7 +71,7 @@ fn fake_hybrid_progress_reaches_the_services_frame_during_startup() {
             payload: line.into(),
             chunk: None,
         };
-        handle_stderr_event(&event, &mut state, &mut diagnostics, false);
+        handle_stderr_event(&event, &mut state);
     };
     emit("Started: running dev:hybrid step 1/2: container hybrid up --detach; waiting for step `1` to exit; 0s elapsed");
     let before_logs: Vec<_> = state
@@ -100,7 +98,7 @@ fn fake_hybrid_progress_reaches_the_services_frame_during_startup() {
         "[host process] listener `api` ready; route published",
     ] {
         let event = ProcessEvent { process: "services".into(), kind: ProcessEventKind::Stderr, payload: line.into(), chunk: None };
-        handle_stderr_event(&event, &mut state, &mut diagnostics, false);
+        handle_stderr_event(&event, &mut state);
     }
     let after_logs: Vec<_> = state
         .logs_for("services")
@@ -134,7 +132,6 @@ fn fake_hybrid_progress_reaches_the_services_frame_during_startup() {
 #[test]
 fn drain_pending_events_reads_past_startup_transitions_into_logs() {
     use super::drain_pending_events;
-    use crate::multiprocess::diagnostics::RuntimeDiagnostics;
     use crate::multiprocess::state::SessionState;
     use crate::multiprocess::{SessionEntryState, SessionProcesses};
     use effigy_process::{ProcessEvent, ProcessEventKind, ProcessManagerError, ShutdownProgress};
@@ -205,9 +202,8 @@ fn drain_pending_events_reads_past_startup_transitions_into_logs() {
         styled("lifecycle", "  Next: fix it\n"),
     ])));
     let mut state = SessionState::new(vec!["lifecycle".to_owned()], 40, 120, 500);
-    let mut diagnostics = RuntimeDiagnostics::from_env();
 
-    drain_pending_events(&source, &mut state, &mut diagnostics, false);
+    drain_pending_events(&source, &mut state);
 
     let joined: String = state
         .logs_for("lifecycle")

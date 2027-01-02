@@ -98,15 +98,15 @@ fn rendered_cursor_position(view: &ActiveViewModel, active_process: &str) -> Pos
 
 #[test]
 fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
-    fn assert_endpoints(state: &mut SessionState, vt: bool, process: &str, bottom_marker: &str) {
+    fn assert_endpoints(state: &mut SessionState, process: &str, bottom_marker: &str) {
         state.set_follow_for(process, false);
         state.set_scroll_offset_for(process, 0);
-        let top_view = build_active_view_model(state, 5, 10, vt);
+        let top_view = build_active_view_model(state, 5, 10);
         let (_, top_bar) = render_view(&top_view, process);
         assert_eq!(top_bar[1], "█", "top track: {top_bar:?}");
 
         state.set_scroll_offset_for(process, top_view.max_offset / 2);
-        let middle_view = build_active_view_model(state, 5, 10, vt);
+        let middle_view = build_active_view_model(state, 5, 10);
         let (_, middle_bar) = render_view(&middle_view, process);
         let middle_thumb = middle_bar
             .iter()
@@ -118,7 +118,7 @@ fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
         );
 
         state.set_follow_for(process, true);
-        let bottom_view = build_active_view_model(state, 5, 10, vt);
+        let bottom_view = build_active_view_model(state, 5, 10);
         let (bottom_output, bottom_bar) = render_view(&bottom_view, process);
         assert!(bottom_view.max_offset > 0);
         assert_eq!(bottom_bar[3], "█", "bottom track: {bottom_bar:?}");
@@ -146,7 +146,7 @@ fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
             line: "NEWEST".to_owned(),
         },
     ]);
-    assert_endpoints(&mut plain, false, "plain", "NEWEST");
+    assert_endpoints(&mut plain, "plain", "NEWEST");
 
     let mut vt = SessionState::new(vec!["vt".to_owned()], 3, 40, 500);
     vt.output_seen.insert("vt".to_owned(), true);
@@ -160,7 +160,7 @@ fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
         kind: LogEntryKind::Exit,
         line: "final exit".to_owned(),
     });
-    assert_endpoints(&mut vt, true, "vt", "final exit");
+    assert_endpoints(&mut vt, "vt", "final exit");
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn fitting_content_renders_a_full_track_thumb() {
         kind: LogEntryKind::Stdout,
         line: "short".to_owned(),
     });
-    let view = build_active_view_model(&mut state, 5, 10, false);
+    let view = build_active_view_model(&mut state, 5, 10);
     assert_eq!(view.max_offset, 0);
     let (_, bar) = render_view(&view, "plain");
     assert_eq!(&bar[1..4], &["█", "█", "█"]);
@@ -181,7 +181,7 @@ fn fitting_content_renders_a_full_track_thumb() {
     vt.output_seen.insert("vt".to_owned(), true);
     vt.vt_saw_chunk.insert("vt".to_owned(), true);
     vt.vt_parsers.get_mut("vt").unwrap().process(b"short");
-    let vt_view = build_active_view_model(&mut vt, 5, 10, true);
+    let vt_view = build_active_view_model(&mut vt, 5, 10);
     assert_eq!(vt_view.max_offset, 0);
     let (_, vt_bar) = render_view(&vt_view, "vt");
     assert_eq!(&vt_bar[1..4], &["█", "█", "█"]);
@@ -198,12 +198,12 @@ fn wrapped_vt_history_remains_reachable_across_visual_scroll_rows() {
         .unwrap()
         .process(b"BEGIN--1234567890--MIDDLE--abcdefghij--END\r\nNEWEST\r\n");
 
-    let max_offset = build_active_view_model(&mut state, 5, 10, true).max_offset;
+    let max_offset = build_active_view_model(&mut state, 5, 10).max_offset;
     let mut all_frames = String::new();
     for offset in 0..=max_offset {
         state.set_follow_for("vt", false);
         state.set_scroll_offset_for("vt", offset);
-        let view = build_active_view_model(&mut state, 5, 10, true);
+        let view = build_active_view_model(&mut state, 5, 10);
         let (rows, _) = render_view(&view, "vt");
         all_frames.push_str(&rows.join(""));
     }
@@ -241,7 +241,7 @@ fn vt_follow_renders_history_above_u16_range_from_a_cached_window() {
         .unwrap()
         .process(output.as_bytes());
 
-    let view = build_active_view_model(&mut state, 5, 10, true);
+    let view = build_active_view_model(&mut state, 5, 10);
     assert!(view.max_offset > u16::MAX as usize);
     assert!(view.render_scroll_offset <= u16::MAX as usize);
     assert_eq!(view.scroll_offset, view.max_offset);
@@ -251,7 +251,7 @@ fn vt_follow_renders_history_above_u16_range_from_a_cached_window() {
 
     let cache = state.vt_history_cache.get("vt").expect("VT history cache");
     assert_eq!(cache.history_build_count(), 1);
-    let next_frame = build_active_view_model(&mut state, 5, 10, true);
+    let next_frame = build_active_view_model(&mut state, 5, 10);
     assert_eq!(next_frame.max_offset, view.max_offset);
     assert_eq!(
         state
@@ -282,7 +282,7 @@ fn plain_follow_renders_history_above_u16_range_from_a_bounded_window() {
         line: "LATEST".to_owned(),
     });
 
-    let view = build_active_view_model(&mut state, 5, 10, false);
+    let view = build_active_view_model(&mut state, 5, 10);
     assert!(view.max_offset > u16::MAX as usize);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert!(view.render_scroll_offset <= u16::MAX as usize);
@@ -303,7 +303,7 @@ fn plain_follow_slices_a_single_line_past_the_u16_visual_offset_limit() {
         line,
     });
 
-    let view = build_active_view_model(&mut state, 5, 10, false);
+    let view = build_active_view_model(&mut state, 5, 10);
     assert!(view.max_offset > u16::MAX as usize);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.render_scroll_offset, 0);
@@ -325,7 +325,7 @@ fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
     shell_output.push_str("PROMPT> ");
     parser.process(shell_output.as_bytes());
 
-    let view = build_active_view_model(&mut state, 5, 10, true);
+    let view = build_active_view_model(&mut state, 5, 10);
     let (rows, _) = render_view(&view, "shell");
     let cursor = rendered_cursor_position(&view, "shell");
     let local_cursor = view.shell_cursor.expect("visible shell cursor");
@@ -342,7 +342,7 @@ fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
 
     state.set_follow_for("shell", false);
     state.set_scroll_offset_for("shell", 0);
-    let scrolled_view = build_active_view_model(&mut state, 5, 10, true);
+    let scrolled_view = build_active_view_model(&mut state, 5, 10);
     assert_eq!(scrolled_view.scroll_offset, 0);
     assert_eq!(scrolled_view.shell_cursor, None);
 }
@@ -358,14 +358,14 @@ fn shell_capture_cursor_tracks_home_after_scrollback_is_cleared() {
         shell_output.push_str(&format!("old-{index}\r\n"));
     }
     parser.process(shell_output.as_bytes());
-    let _ = build_active_view_model(&mut state, 5, 10, true);
+    let _ = build_active_view_model(&mut state, 5, 10);
 
     state
         .vt_parsers
         .get_mut("shell")
         .unwrap()
         .process(b"\x1b[2J\x1b[HPROMPT>");
-    let view = build_active_view_model(&mut state, 5, 10, true);
+    let view = build_active_view_model(&mut state, 5, 10);
     let (rows, _) = render_view(&view, "shell");
     let cursor = rendered_cursor_position(&view, "shell");
     let local_cursor = view.shell_cursor.expect("home cursor remains visible");

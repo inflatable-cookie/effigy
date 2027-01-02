@@ -1,4 +1,3 @@
-use crate::multiprocess::diagnostics::RuntimeDiagnostics;
 use crate::multiprocess::state::SessionState;
 use effigy_process::{ProcessEvent, ProcessEventKind};
 
@@ -10,10 +9,6 @@ pub(super) fn state_with_vt_process(name: &str) -> SessionState {
     let mut state = state_with_process(name);
     state.vt_enabled_processes.insert(name.to_owned());
     state
-}
-
-pub(super) fn diagnostics() -> RuntimeDiagnostics {
-    RuntimeDiagnostics::from_env()
 }
 
 pub(super) fn process_event(

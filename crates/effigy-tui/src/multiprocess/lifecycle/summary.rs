@@ -6,7 +6,6 @@ use effigy_core::widgets::KeyValue;
 use effigy_ui::theme::{resolve_color_enabled, Theme};
 use effigy_ui::{OutputMode, PlainRenderer, Renderer};
 
-use super::super::diagnostics::RuntimeDiagnostics;
 use super::super::terminal_text::{format_elapsed, styled_text};
 use super::super::{MultiProcessTuiError, SessionEntry, SessionEntryState};
 use crate::core::{LogEntry, LogEntryKind};
@@ -21,7 +20,6 @@ pub(super) fn render_process_summary(
     entries: &[SessionEntry],
     process_logs: &HashMap<String, VecDeque<LogEntry>>,
     process_started_at: &HashMap<String, Instant>,
-    diagnostics: &RuntimeDiagnostics,
 ) -> Result<(), MultiProcessTuiError> {
     let mut renderer = PlainRenderer::stdout(OutputMode::from_env());
     renderer.section("Process Results")?;
@@ -42,8 +40,6 @@ pub(super) fn render_process_summary(
     }
     renderer.text("")?;
     render_failure_output_section(&mut renderer, entries, process_logs)?;
-
-    render_diagnostics_section(&mut renderer, diagnostics)?;
     Ok(())
 }
 
@@ -240,35 +236,6 @@ fn bounded_log_tail(lines: &[String], max_lines: usize, max_bytes: usize) -> Vec
     }
     kept.reverse();
     kept
-}
-
-fn render_diagnostics_section(
-    renderer: &mut PlainRenderer<effigy_core::output_cap::ProcessStdout>,
-    diagnostics: &RuntimeDiagnostics,
-) -> Result<(), MultiProcessTuiError> {
-    if !diagnostics.enabled() {
-        return Ok(());
-    }
-
-    renderer.section("TUI Diagnostics")?;
-    renderer.key_values(&[
-        KeyValue::new("elapsed-ms", diagnostics.elapsed_ms().to_string()),
-        KeyValue::new("frames", diagnostics.frame_count().to_string()),
-        KeyValue::new("keypresses", diagnostics.keypress_count().to_string()),
-        KeyValue::new("stdout-chunks", diagnostics.stdout_chunks().to_string()),
-        KeyValue::new("stderr-chunks", diagnostics.stderr_chunks().to_string()),
-        KeyValue::new("stdout-lines", diagnostics.stdout_lines().to_string()),
-        KeyValue::new("stderr-lines", diagnostics.stderr_lines().to_string()),
-        KeyValue::new("exit-events", diagnostics.exit_events().to_string()),
-        KeyValue::new("vt-resets", diagnostics.vt_resets().to_string()),
-    ])?;
-    renderer.text("")?;
-    let traces = diagnostics.traces();
-    if !traces.is_empty() {
-        renderer.bullet_list("trace", &traces)?;
-        renderer.text("")?;
-    }
-    Ok(())
 }
 
 fn format_process_status(

@@ -33,7 +33,6 @@ pub fn build_active_view_model(
     state: &mut SessionState,
     output_height: usize,
     output_width: usize,
-    vt_emulator_enabled: bool,
 ) -> ActiveViewModel {
     let snapshot = active_snapshot(state);
     let now = Instant::now();
@@ -58,13 +57,12 @@ pub fn build_active_view_model(
         &snapshot,
         output_height.saturating_sub(banner_rows),
         output_width,
-        vt_emulator_enabled,
         active_elapsed,
         active_restart_count,
     );
     let shell_cursor = if scroll.shell_cursor.is_some() || snapshot.vt_has_chunks {
         scroll.shell_cursor
-    } else if snapshot.name == "shell" && vt_emulator_enabled {
+    } else if snapshot.name == "shell" {
         state
             .vt_parser_for(&snapshot.name)
             .map(|parser| parser.screen().cursor_position())
@@ -75,7 +73,7 @@ pub fn build_active_view_model(
         active_process: snapshot.name,
         active_logs: scroll.logs,
         active_output_lines: scroll.output_lines,
-        active_vt: vt_emulator_enabled && snapshot.vt_has_chunks,
+        active_vt: snapshot.vt_has_chunks,
         scroll_offset: scroll.scroll_offset,
         max_offset: scroll.max_offset,
         render_scroll_offset: scroll.render_scroll_offset,

@@ -109,100 +109,6 @@ pub(super) fn listener_result(
     }
 }
 
-/// One observation of whatever generation a previous activation published for
-/// this listener, without starting a replacement. `Ready` only when that exact
-/// generation is ready and its route is published now; anything else is
-/// withheld with the reason, because the spent budget cannot be spent again on
-/// a start.
-pub(super) fn reconcile_published_listener(
-    source: &HostLifecycleSource,
-    state_path: &Path,
-    name: &str,
-    owner: &str,
-    route_home: Option<&Path>,
-    listener: &EffectiveManagedHostListener,
-) -> host::ListenerWait {
-    let withheld =
-        |diagnostic: String, observed_status: Option<u16>| host::ListenerWait::Withheld {
-            diagnostic,
-            observed_status,
-            budget_expired: false,
-        };
-    let Some(route_home) = route_home else {
-        return withheld(
-            "the environment has no gateway route table".to_owned(),
-            None,
-        );
-    };
-    let state = match host::wait_for_listener_state(
-        Some(source),
-        state_path,
-        name,
-        owner,
-        route_home,
-        Some(Instant::now()),
-        &mut |_| {},
-    ) {
-        Ok(host::ListenerWait::Ready(state)) => state,
-        Ok(host::ListenerWait::Withheld {
-            diagnostic,
-            observed_status,
-            ..
-        }) => return withheld(diagnostic, observed_status),
-        Err(error) => {
-            return withheld(
-                format!("no verified generation is published: {error}"),
-                None,
-            )
-        }
-    };
-    // The published generation must serve *this* declaration: a route domain,
-    // TLS mode or bind that changed since that generation started is a
-    // different declared target, and the activation has no verified route for
-    // it (effigy#455).
-    let declared_target = state.route_domain.as_deref() == Some(listener.route_domain.as_str())
-        && state.address.as_deref() == Some(listener.bind.as_str())
-        && state
-            .route_owner
-            .as_ref()
-            .is_some_and(|route| route.route_tls == listener.route_tls);
-    if !declared_target {
-        return withheld(
-            format!(
-                "its published generation serves {}, {}, which is not the current declaration ({}); the current route stays withheld",
-                state.route_domain.as_deref().unwrap_or("<no route>"),
-                state.address.as_deref().unwrap_or("<no address>"),
-                listener.route_domain
-            ),
-            None,
-        );
-    }
-    // Readiness is a live fact: the published generation counts as exposed only
-    // while it still answers the current declared readiness request.
-    let Ok(address) = listener.bind.parse::<std::net::SocketAddr>() else {
-        return withheld(
-            format!(
-                "its declared bind `{}` is not an address to probe",
-                listener.bind
-            ),
-            None,
-        );
-    };
-    let probe = host::probe_http_readiness(address, &listener.route_domain, listener);
-    if probe.outcome != host::HttpReadinessOutcome::Ready {
-        return withheld(
-            format!(
-                "its published generation no longer answers {} with {} ({})",
-                listener.readiness_path,
-                listener.readiness_status,
-                probe.outcome.as_str()
-            ),
-            probe.status,
-        );
-    }
-    host::ListenerWait::Ready(state)
-}
-
 /// Settle one listener's generation under the fenced kernel stop, before the
 /// activation reports that listener's route withheld: a generation the command
 /// no longer waits for must not publish (or keep serving) a route the report
@@ -270,7 +176,6 @@ fn declared_bind_is_dynamic(bind: &str) -> bool {
 /// Only a listener with no recorded address - a first start, or one whose
 /// terminal `stopped` record cleared it - asks the OS for a port.
 pub(super) fn reserve_listener_binds(
-    dir: &Path,
     policy: &EffectiveContainerPolicy,
     facts: &mut HostProcessEnvFacts,
 ) -> Result<BTreeMap<String, String>, RunnerError> {
@@ -288,7 +193,7 @@ pub(super) fn reserve_listener_binds(
         let bind = if !dynamic {
             listener.bind.clone()
         } else {
-            match recorded_listener_bind(dir, policy, &process.name)? {
+            match recorded_listener_bind(policy, &process.name)? {
                 Some(recorded) => recorded,
                 None => {
                     let port = free_loopback_port(address.ip())?;
@@ -306,15 +211,12 @@ pub(super) fn reserve_listener_binds(
 
 /// The address a listener published, if it published one.
 fn recorded_listener_bind(
-    dir: &Path,
     policy: &EffectiveContainerPolicy,
     name: &str,
 ) -> Result<Option<String>, RunnerError> {
     let source = HostLifecycleSource::for_policy(&policy.repo_root, policy, name)?;
-    Ok(
-        read_lifecycle(Some(&source), &host_process_state_path(dir, name))?
-            .and_then(|state| state.address.filter(|address| !address.is_empty())),
-    )
+    Ok(read_lifecycle(&source)?
+        .and_then(|state| state.address.filter(|address| !address.is_empty())))
 }
 
 /// A port the OS reports as free on `ip`, released before it is handed over.

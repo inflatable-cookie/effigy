@@ -1,16 +1,10 @@
 use crate::core::{LogEntry, LogEntryKind, ProcessExitState};
 use effigy_process::ProcessEvent;
 
-use super::super::super::diagnostics::RuntimeDiagnostics;
 use super::super::super::state::SessionState;
 use super::super::super::terminal_text::{push_entry, sanitize_log_text};
 
-pub(super) fn handle_exit_event_impl(
-    event_item: &ProcessEvent,
-    state: &mut SessionState,
-    diagnostics: &mut RuntimeDiagnostics,
-) {
-    diagnostics.record_exit_event(&event_item.process, &event_item.payload);
+pub(super) fn handle_exit_event_impl(event_item: &ProcessEvent, state: &mut SessionState) {
     // A restart is already replacing this attempt: its exit carries no verdict
     // for the entry, which the restarted process will report.
     if state.restart_pending_for(&event_item.process) {

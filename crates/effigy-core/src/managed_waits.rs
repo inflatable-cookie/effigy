@@ -262,11 +262,6 @@ impl EntryState {
         }
     }
 
-    /// Whether this entry has not started and is waiting for someone else.
-    pub fn is_waiting(&self) -> bool {
-        self.phase == EntryPhase::Waiting
-    }
-
     /// Whether this state is a wait a front end renders, rather than a phase
     /// the entry's own process state already tells: it has not started, it
     /// never will, or it is starting against a named wait.
@@ -685,16 +680,6 @@ impl EntryWaits {
             }
         }
         self.end_launch(entry);
-    }
-
-    /// The plan aborted. Every entry it never started is terminal and names
-    /// what ended the plan — not an invented dependency, and not a wait that
-    /// outlives the plan (effigy#458).
-    pub fn abandon_unstarted(&mut self, failed: &str, detail: &str, now: Instant) {
-        self.abandon(
-            Attribution::new("plan", format!("stopped after {failed} {detail}")),
-            now,
-        );
     }
 
     /// The plan aborted before reaching every entry: each one it never started

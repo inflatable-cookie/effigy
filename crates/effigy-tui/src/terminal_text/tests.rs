@@ -1,19 +1,11 @@
 use std::collections::VecDeque;
-use std::num::NonZeroU16;
 use std::time::Duration;
 
 use ratatui::style::{Color, Style};
-use vt100::Parser as VtParser;
 
 use crate::core::LogEntryKind;
 
-use super::{
-    ansi_line, format_elapsed, ingest_log_payload, runtime_meta_line, sanitize_log_text, vt_logs,
-};
-
-fn nonzero(value: u16) -> NonZeroU16 {
-    NonZeroU16::new(value).expect("test dimensions are non-zero")
-}
+use super::{ansi_line, format_elapsed, ingest_log_payload, runtime_meta_line, sanitize_log_text};
 
 /// Every SGR colour class the panes render keeps its own parsed form: basic
 /// foreground colours, 256-indexed colours and truecolor RGB each produce
@@ -134,52 +126,6 @@ fn ansi_line_ignores_non_sgr_escape_sequences() {
         .map(|span| span.content.as_ref())
         .collect::<String>();
     assert_eq!(rendered, "hello red");
-}
-
-#[test]
-fn vt_logs_clamps_overscroll_without_panicking() {
-    let mut parser = VtParser::new(nonzero(8), nonzero(40), 200);
-    for i in 0..200 {
-        parser.process(format!("line-{i}\n").as_bytes());
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        vt_logs(&mut parser, 8, 40, usize::MAX / 2, false)
-    }));
-    assert!(result.is_ok(), "overscroll should be clamped safely");
-}
-
-#[test]
-fn vt_logs_reports_full_scrollback_range_not_one_screen_only() {
-    let mut parser = VtParser::new(nonzero(8), nonzero(40), 200);
-    for i in 0..40 {
-        parser.process(format!("line-{i}\n").as_bytes());
-    }
-
-    let (_, _, max_offset) = vt_logs(&mut parser, 8, 40, 0, false);
-
-    assert!(
-        max_offset > 7,
-        "expected scrollback beyond one visible screen, got {max_offset}"
-    );
-}
-
-#[test]
-fn vt_logs_do_not_rewrap_terminal_rows_to_narrow_panel_width() {
-    let mut parser = VtParser::new(nonzero(8), nonzero(80), 100);
-    parser.process(b"progress: 1234567890123456789012345678901234567890");
-
-    let (rows, _, _) = vt_logs(&mut parser, 8, 20, 0, true);
-
-    let rendered = rows
-        .iter()
-        .map(|line| line.line.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("progress: 1234567890123456789012345678901234567890")),
-        "expected full terminal row to survive narrow pane rendering: {rendered:?}"
-    );
 }
 
 #[test]

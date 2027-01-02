@@ -79,7 +79,7 @@ fn insert_mode_scroll_down_to_bottom_reenables_follow() {
     let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
     state.input_mode = InputMode::Insert;
     seed_scrollable_output(&mut state);
-    let initial_max = build_active_view_model(&mut state, 5, 80, false).max_offset;
+    let initial_max = build_active_view_model(&mut state, 5, 80).max_offset;
     assert!(initial_max > 10);
     handle_insert_key(
         &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
@@ -103,7 +103,7 @@ fn insert_mode_scroll_down_to_bottom_reenables_follow() {
     assert!(state.follow_for("api"));
 
     append_output(&mut state, "page-down head", 12);
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.render_scroll_offset, 0);
@@ -117,7 +117,7 @@ fn insert_mode_down_to_bottom_reenables_follow_for_incoming_output() {
     let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
     state.input_mode = InputMode::Insert;
     seed_scrollable_output(&mut state);
-    let initial_max = build_active_view_model(&mut state, 5, 80, false).max_offset;
+    let initial_max = build_active_view_model(&mut state, 5, 80).max_offset;
     assert!(initial_max > 0);
     handle_insert_key(
         &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
@@ -140,7 +140,7 @@ fn insert_mode_down_to_bottom_reenables_follow_for_incoming_output() {
     assert!(state.follow_for("api"));
 
     append_output(&mut state, "down head", 12);
-    let view = build_active_view_model(&mut state, 5, 80, false);
+    let view = build_active_view_model(&mut state, 5, 80);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.render_scroll_offset, 0);

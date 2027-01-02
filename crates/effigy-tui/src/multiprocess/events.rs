@@ -6,7 +6,6 @@ use super::SessionProcesses;
 use std::time::Instant;
 
 use super::config::{EVENT_DRAIN_WAIT, MAX_EVENT_DRAIN_TIME};
-use super::diagnostics::RuntimeDiagnostics;
 use super::state::{ProcessStartupState, SessionState};
 use super::{MultiProcessTuiError, MultiProcessTuiOptions};
 
@@ -27,7 +26,6 @@ pub(super) enum LoopControl {
 pub(super) struct KeyEventContext<'a> {
     pub(super) supervisor: &'a dyn SessionProcesses,
     pub(super) state: &'a mut SessionState,
-    pub(super) diagnostics: &'a mut RuntimeDiagnostics,
     pub(super) options: MultiProcessTuiOptions,
     pub(super) max_offset: usize,
 }
@@ -37,9 +35,7 @@ const MAX_FINAL_DRAIN_EVENTS: usize = 4096;
 pub(super) fn drain_process_events(
     supervisor: &dyn SessionProcesses,
     state: &mut SessionState,
-    diagnostics: &mut RuntimeDiagnostics,
     max_events: usize,
-    vt_emulator_enabled: bool,
 ) {
     let started_at = Instant::now();
     let mut drained_events = 0usize;
@@ -51,7 +47,7 @@ pub(super) fn drain_process_events(
             break;
         };
         drained_events += 1;
-        if apply_process_event(event_item, state, diagnostics, vt_emulator_enabled) {
+        if apply_process_event(event_item, state) {
             break;
         }
     }
@@ -60,26 +56,16 @@ pub(super) fn drain_process_events(
 /// Drain already-queued events after shutdown without blocking or breaking on
 /// startup transitions, so output written just before closing reaches the
 /// summary.
-pub(super) fn drain_pending_events(
-    supervisor: &dyn SessionProcesses,
-    state: &mut SessionState,
-    diagnostics: &mut RuntimeDiagnostics,
-    vt_emulator_enabled: bool,
-) {
+pub(super) fn drain_pending_events(supervisor: &dyn SessionProcesses, state: &mut SessionState) {
     for _ in 0..MAX_FINAL_DRAIN_EVENTS {
         let Some(event_item) = supervisor.next_event_timeout(std::time::Duration::ZERO) else {
             break;
         };
-        apply_process_event(event_item, state, diagnostics, vt_emulator_enabled);
+        apply_process_event(event_item, state);
     }
 }
 
-fn apply_process_event(
-    event_item: effigy_process::ProcessEvent,
-    state: &mut SessionState,
-    diagnostics: &mut RuntimeDiagnostics,
-    vt_emulator_enabled: bool,
-) -> bool {
+fn apply_process_event(event_item: effigy_process::ProcessEvent, state: &mut SessionState) -> bool {
     let render_startup_state = match event_item.kind {
         ProcessEventKind::Starting => {
             state.record_startup_state(&event_item.process, ProcessStartupState::Starting);
@@ -123,7 +109,7 @@ fn apply_process_event(
         | ProcessEventKind::Started
         | ProcessEventKind::StartupFailed => {}
         ProcessEventKind::StdoutChunk | ProcessEventKind::StderrChunk => {
-            handle_chunk_event(&event_item, state, diagnostics, vt_emulator_enabled)
+            handle_chunk_event(&event_item, state)
         }
         ProcessEventKind::Styled => {
             if let Ok(chunk) =
@@ -136,12 +122,12 @@ fn apply_process_event(
             }
         }
         ProcessEventKind::Stdout => {
-            let _ = handle_stdout_event(&event_item, state, diagnostics, vt_emulator_enabled);
+            let _ = handle_stdout_event(&event_item, state);
         }
         ProcessEventKind::Stderr => {
-            let _ = handle_stderr_event(&event_item, state, diagnostics, vt_emulator_enabled);
+            let _ = handle_stderr_event(&event_item, state);
         }
-        ProcessEventKind::Exit => handle_exit_event(&event_item, state, diagnostics),
+        ProcessEventKind::Exit => handle_exit_event(&event_item, state),
     }
     false
 }
@@ -157,11 +143,9 @@ pub(super) fn handle_key_event(
     let KeyEventContext {
         supervisor,
         state,
-        diagnostics,
         options,
         max_offset,
     } = context;
-    diagnostics.record_keypress(key);
     let active_process = state.active_process().to_owned();
     let active_is_shell = active_process == "shell";
 

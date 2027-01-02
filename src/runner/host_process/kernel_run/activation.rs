@@ -31,60 +31,16 @@ fn report_listener_completion(name: &str, phase: &str, elapsed: Duration, log: &
 /// failure that is not the listener's own - a start, a state record or a stop
 /// request - still ends the whole start.
 ///
-/// Container startup and restart wait on the supervisor's own readiness and
-/// pass no deadline. Tests may impose an explicit observation bound to exercise
-/// settlement: a bounded wait must settle before reporting a route withheld.
 #[cfg(test)]
 pub(in crate::runner) fn start_host_processes_for_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    deadline: Option<Instant>,
 ) -> Result<HostProcessListenerReport, RunnerError> {
     with_activation_waits(
         repo_root,
         &policy.name,
         crate::runner::environment::requested_holder(),
-        |publisher| {
-            start_host_processes_in_activation(repo_root, policy, &[], deadline, &publisher)
-        },
-    )
-}
-
-// The observation budget a test measures from each listener's own launch.
-// The activation's deadline is an absolute instant, so a test that names it
-// before the call races everything the call does first (preflight, socket
-// reservation, spawn): on a loaded machine the budget can pass before the
-// listener is launched at all, which is a different branch. Measuring it from
-// the launch pins the branch under test and leaves production untouched.
-#[cfg(test)]
-thread_local! {
-    static BUDGET_FROM_LAUNCH: std::cell::Cell<Option<Duration>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Like [`start_host_processes_for_container`], but the observation budget
-/// starts when each listener launches, so it always expires while the
-/// activation is waiting on a launched listener.
-#[cfg(test)]
-pub(in crate::runner) fn start_host_processes_with_budget_from_launch(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    budget: Duration,
-) -> Result<HostProcessListenerReport, RunnerError> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            BUDGET_FROM_LAUNCH.set(None);
-        }
-    }
-    BUDGET_FROM_LAUNCH.set(Some(budget));
-    let _reset = Reset;
-    // The absolute deadline only has to be later than any launch; the budget
-    // above replaces it the moment a listener launches.
-    start_host_processes_for_container(
-        repo_root,
-        policy,
-        Some(Instant::now() + Duration::from_secs(24 * 60 * 60)),
+        |publisher| start_host_processes_in_activation(repo_root, policy, &[], &publisher),
     )
 }
 
@@ -92,7 +48,6 @@ pub(in crate::runner) fn start_host_processes_in_activation(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     secrets: &[(String, SecretString)],
-    deadline: Option<Instant>,
     publisher: &WaitPublisher,
 ) -> Result<HostProcessListenerReport, RunnerError> {
     let HostProcessStart {
@@ -105,7 +60,6 @@ pub(in crate::runner) fn start_host_processes_in_activation(
         secrets,
         None,
         ReplaceGate::Unheld,
-        deadline,
         publisher,
     )?;
     detach_started(repo_root, policy, started, None)?;
@@ -168,7 +122,6 @@ pub(in crate::runner) fn restart_host_processes_for_container(
                 &secrets,
                 Some(&selected),
                 ReplaceGate::HeldForReplace,
-                None,
                 &publisher,
             )
         },
@@ -434,7 +387,6 @@ pub(in crate::runner::host_process) fn start_plain_host_process(
         gate: ReplaceGate::Unheld,
         cx: &cx,
         launch_cx: &launch_cx,
-        deadline: None,
         by_name: &by_name,
         pending: Vec::new(),
         listener_waits: BTreeMap::new(),
@@ -515,7 +467,6 @@ pub(in crate::runner::host_process) fn start_host_processes_owning(
                 &[],
                 None,
                 ReplaceGate::Unheld,
-                None,
                 &publisher,
             )
         },
@@ -570,7 +521,6 @@ struct KernelActivation<'a> {
     cx: &'a EffectContext,
     /// Bounds the wait for a plain workload's launch decision.
     launch_cx: &'a EffectContext,
-    deadline: Option<Instant>,
     by_name: &'a std::collections::HashMap<&'a str, &'a effigy_containers::EffectiveHostProcess>,
     /// The dependency records the process about to launch observed.
     pending: Vec<host::HostProcessDependency>,
@@ -614,16 +564,13 @@ fn await_plain_launch(
     process: &str,
     cx: &EffectContext,
     source: &HostLifecycleSource,
-    state_path: &Path,
     generation: &str,
 ) -> Result<(), RunnerError> {
     loop {
         let event = client.event(cx.operation());
-        if let Some(decision) = plain_launch_observation(
-            read_lifecycle(Some(source), state_path)?,
-            generation,
-            process,
-        ) {
+        if let Some(decision) =
+            plain_launch_observation(read_lifecycle(source)?, generation, process)
+        {
             return decision;
         }
         match event {
@@ -671,19 +618,12 @@ impl host::HostActivation for KernelActivation<'_> {
         let owner = managed_host_process_owner(self.project_path, self.policy, process);
         let source = HostLifecycleSource::for_policy(self.repo_root, self.policy, dependency)?;
         let route_home = self.route_home()?;
-        let state = read_lifecycle(Some(&source), &state_path)?;
+        let state = read_lifecycle(&source)?;
         let observation = self
             .dependency_waits
             .entry(dependency.to_owned())
             .or_insert_with(|| host::ListenerReadiness::new(Instant::now()));
-        let Some(outcome) = observation.poll(
-            state,
-            &state_path,
-            dependency,
-            &owner,
-            route_home,
-            self.deadline,
-        )?
+        let Some(outcome) = observation.poll(state, &state_path, dependency, &owner, route_home)?
         else {
             return Ok(None);
         };
@@ -898,15 +838,10 @@ impl host::HostActivation for KernelActivation<'_> {
                 &process.name,
                 self.launch_cx,
                 &source,
-                &state_path,
                 &generation,
             )?;
         } else {
             let launched_at = Instant::now();
-            #[cfg(test)]
-            if let Some(budget) = BUDGET_FROM_LAUNCH.get() {
-                self.deadline = Some(launched_at + budget);
-            }
             self.listener_waits.insert(
                 process.name.clone(),
                 ListenerActivation {
@@ -943,7 +878,7 @@ impl host::HostActivation for KernelActivation<'_> {
                 process.name
             ))
         })?;
-        let state = read_lifecycle(Some(&source), &state_path)?;
+        let state = read_lifecycle(&source)?;
         if activation.readiness.is_some()
             && state
                 .as_ref()
@@ -966,14 +901,8 @@ impl host::HostActivation for KernelActivation<'_> {
         let observation = activation
             .readiness
             .get_or_insert_with(|| host::ListenerReadiness::new(Instant::now()));
-        let Some(waited) = observation.poll(
-            state,
-            &state_path,
-            &process.name,
-            &owner,
-            route_home,
-            self.deadline,
-        )?
+        let Some(waited) =
+            observation.poll(state, &state_path, &process.name, &owner, route_home)?
         else {
             return Ok(None);
         };
@@ -1028,82 +957,6 @@ impl host::HostActivation for KernelActivation<'_> {
         }
     }
 
-    fn reconcile(
-        &mut self,
-        process: &EffectiveHostProcess,
-    ) -> Result<host::ReadinessOutcome, RunnerError> {
-        let listener = self.listener(process).ok_or_else(|| {
-            RunnerError::task_invocation(format!(
-                "host process `{}` declares no listener to reconcile",
-                process.name
-            ))
-        })?;
-        let state_path = host_process_state_path(self.dir, &process.name);
-        let log_file = self
-            .dir
-            .join(format!("{}.log", host::sanitize(&process.name)));
-        let owner = managed_host_process_owner(self.project_path, self.policy, process);
-        let source = HostLifecycleSource::for_policy(self.repo_root, self.policy, &process.name)?;
-        match reconcile_published_listener(
-            &source,
-            &state_path,
-            &process.name,
-            &owner,
-            self.route_home,
-            &listener,
-        ) {
-            host::ListenerWait::Ready(state) => {
-                self.result
-                    .listeners
-                    .push(listener_result(&process.name, &listener, &state));
-                Ok(host::ReadinessOutcome::Ready)
-            }
-            host::ListenerWait::Withheld {
-                diagnostic,
-                observed_status,
-                budget_expired,
-            } => {
-                // Nothing verified is exposed for this listener, so a
-                // generation that still owns a route for it must not keep
-                // serving it: settle the exact owned generation under the same
-                // fenced stop a withheld start uses, so the reported route and
-                // the store agree (effigy#455).
-                let stale_generation = !budget_expired;
-                let detail = if budget_expired {
-                    "not started: the activation's observation budget expired before this listener was reached, and no generation from a previous activation is published".to_owned()
-                } else {
-                    format!(
-                        "not started: the activation's observation budget expired before this listener was reached, and its published generation is not verified now ({diagnostic})"
-                    )
-                };
-                let detail = if stale_generation {
-                    settle_listener_generation(
-                        self.repo_root,
-                        self.policy,
-                        &process.name,
-                        "reconciliation",
-                    )?;
-                    format!(
-                        "{detail}; that generation was settled so it no longer serves a route this activation does not expose"
-                    )
-                } else {
-                    detail
-                };
-                self.result.failures.push(listener_failure(
-                    process,
-                    &listener,
-                    &log_file,
-                    detail.clone(),
-                    observed_status,
-                ));
-                Ok(host::ReadinessOutcome::Withheld {
-                    diagnostic: detail,
-                    observed_status,
-                })
-            }
-        }
-    }
-
     fn withdraw(
         &mut self,
         process: &EffectiveHostProcess,
@@ -1150,7 +1003,6 @@ fn start_host_processes_inner(
     secrets: &[(String, SecretString)],
     selection: Option<&BTreeSet<String>>,
     gate: ReplaceGate,
-    deadline: Option<Instant>,
     publisher: &WaitPublisher,
 ) -> Result<HostProcessStart, RunnerError> {
     if policy.host_processes.is_empty() {
@@ -1185,7 +1037,7 @@ fn start_host_processes_inner(
     let mut facts = HostProcessEnvFacts::for_policy(policy)
         .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
     facts.set_gateway_https_port(crate::runner::gateway_client::gateway_https_port());
-    let listener_binds = reserve_listener_binds(&dir, policy, &mut facts)?;
+    let listener_binds = reserve_listener_binds(policy, &mut facts)?;
     let ordered = order_host_processes(&policy.host_processes)?;
     let by_name = policy
         .host_processes
@@ -1222,21 +1074,14 @@ fn start_host_processes_inner(
         gate,
         cx: &cx,
         launch_cx: &cx,
-        deadline,
         by_name: &by_name,
         pending: Vec::new(),
         listener_waits: BTreeMap::new(),
         dependency_waits: BTreeMap::new(),
         result: HostProcessStart::default(),
     };
-    let start_result = host::run_host_activation(
-        &ordered,
-        selection,
-        &mut graph,
-        &mut kernel,
-        deadline,
-        &Instant::now,
-    );
+    let start_result =
+        host::run_host_activation(&ordered, selection, &mut graph, &mut kernel, &Instant::now);
     if let Err(error) = start_result {
         graph.abandon_plan(
             &format!(
