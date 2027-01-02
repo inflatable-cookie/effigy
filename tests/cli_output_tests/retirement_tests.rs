@@ -8,16 +8,28 @@ fn retirement_commands_emit_json_errors_without_effects() {
         effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
     fs::write(
         fixture.path().join("effigy.toml"),
-        "[tasks.build]\nrun = \"touch started\"\n",
+        "[defer]\nrun = \"touch deferred\"\n\n[tasks.build]\nrun = \"touch started\"\n",
     )
     .unwrap();
     for args in [
         vec!["watch", "--once", "build"],
-        vec!["tasks", "migrate", "--apply"],
-        vec!["gateway", "recover", "--yes"],
-        vec!["docs", "qualified", "resolve"],
+        vec!["catalog", "list"],
         vec!["demo", "list"],
-        vec!["demo", "run", "build"],
+        vec!["deploy", "production"],
+        vec!["graph", "explore", "x"],
+        vec!["artifact", "inspect", "seed.sql"],
+        vec!["drafts"],
+        vec!["system", "up"],
+        vec!["tasks", "migrate", "--apply"],
+        vec!["docs", "qualified", "resolve"],
+        vec!["gateway", "recover", "--yes"],
+        vec!["service", "pack", "status"],
+        vec!["container", "eject"],
+        vec!["state", "plan"],
+        vec!["release", "simulate"],
+        vec!["run", "prepare"],
+        vec!["bootstrap", "--start"],
+        vec!["--host-run-request-id", "x", "build"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
             .current_dir(fixture.path())
@@ -26,13 +38,14 @@ fn retirement_commands_emit_json_errors_without_effects() {
             .env("NO_COLOR", "1")
             .output_owned()
             .expect("retirement command");
-        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         let packet: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("one JSON envelope");
         assert_eq!(packet["schema"], "effigy.command.v1");
         assert_eq!(packet["ok"], false);
-        assert!(packet.to_string().contains("retired"), "{packet}");
+        assert!(packet.to_string().contains("was removed in v"), "{packet}");
         assert!(!fixture.path().join("started").exists());
+        assert!(!fixture.path().join("deferred").exists());
     }
 }
 
@@ -329,65 +342,6 @@ fn a_nested_effigy_invocation_keeps_a_manifest_warning_quiet() {
 }
 
 #[test]
-fn retired_demo_command_gives_the_task_recipe() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
-    fs::write(
-        fixture.path().join("effigy.toml"),
-        "[tasks.build]\nrun = \"true\"\n",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .current_dir(fixture.path())
-        .arg("demo")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("retired demo command");
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("`effigy demo` is retired in v0.15"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("`[tasks.\"demo:<name>\"]`"),
-        "the retirement must give the conversion recipe: {stderr}"
-    );
-    assert!(
-        !stderr.contains("external tool"),
-        "recording sessions elsewhere is no longer the answer: {stderr}"
-    );
-    assert!(stderr.contains("CHANGELOG.md"), "{stderr}");
-}
-
-#[test]
-fn retired_deploy_command_explains_removal_and_project_task() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
-    fs::write(
-        fixture.path().join("effigy.toml"),
-        "[tasks.build]\nrun = \"true\"\n",
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .current_dir(fixture.path())
-        .arg("deploy")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("retired deploy command");
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("`effigy deploy` was removed"),
-        "expected removal notice: {stderr}"
-    );
-    assert!(
-        stderr.contains("[tasks.deploy]"),
-        "expected project task guidance: {stderr}"
-    );
-}
-
-#[test]
 fn project_defined_deploy_task_runs_and_receives_arguments() {
     let fixture =
         effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
@@ -501,9 +455,8 @@ fn retired_compose_file_is_refused_before_any_write_or_runtime_call() {
         String::from_utf8_lossy(&migrate.stderr)
     );
     assert!(
-        text.contains(
-            "`effigy container migrate` was removed with `compose_file`: v0.21.0 is the last version"
-        ),
+        text.contains("`effigy container migrate` was removed in v0.22")
+            && text.contains("v0.21.0 is the last version that can convert `compose_file`"),
         "{text}"
     );
     assert!(!fake.root.join(".effigy").exists());

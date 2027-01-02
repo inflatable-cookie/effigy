@@ -1976,7 +1976,7 @@ fn retired_v015_switches_refuse_with_one_actionable_message() {
     let message = text(&prepare);
     assert!(!prepare.status.success(), "{message}");
     assert!(
-        message.contains("`effigy run prepare` was retired in v0.16"),
+        message.contains("`effigy run prepare` was removed in v0.16"),
         "{message}"
     );
 }

@@ -50,9 +50,7 @@ pub fn strip_global_cli_flags(
                 )?));
             }
             "--host-run-request-id" => {
-                return Err(CliParseError::InvalidArguments(
-                    crate::RETIRED_HOST_RUN_REQUEST_ID.to_owned(),
-                ));
+                return Err(crate::retired::error_for("--host-run-request-id").expect("table row"));
             }
             "--run-id" => {
                 if options.run_id.is_some() {

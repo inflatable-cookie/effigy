@@ -180,4 +180,4 @@ fn v0_2_13_repo_owned_smoke_task_runs_against_the_binary() {
 // - core help/tasks/test-plan surfaces are covered by the help, tasks and
 //   builtin test suites;
 // - `release verify-install` retirement is covered by
-//   `effigy_cli::parser_tables::retired::retired_spellings_refuse_with_exact_messages`.
+//   `effigy_cli::parser_tables::retired::retired_spellings_refuse_from_one_table`.

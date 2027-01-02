@@ -11,10 +11,6 @@ use super::{unknown_argument, CliParseError};
 
 const FS_RELAY: &str = "__fs-relay";
 
-const CONTAINER_EJECT_RETIRED_ERROR: &str = "`effigy container eject` is retired in v0.15 with `compose_file`: generated Compose stays internal. Run `effigy container render <NAME>` to read the exact render, and customise a service with a project catalog fragment under `infra/dev/catalog/`";
-
-const CONTAINER_MIGRATE_REMOVED_ERROR: &str = "`effigy container migrate` was removed with `compose_file`: v0.21.0 is the last version that can convert a Compose file. Declare the services under `[containers.<NAME>.services]` with project catalog fragments under `infra/dev/catalog/`";
-
 const NAMED_CONTAINER_RETIRE_ERROR: &str = "`effigy container <NAME> retire` is unsupported; use `effigy container retire` for the checkout or `effigy container retire --scope <TOKEN>` for one recorded scope";
 
 pub(super) fn parse_container_command<I>(args: I) -> Result<Command, CliParseError>
@@ -52,9 +48,6 @@ where
         FS_RELAY => {
             parse_container_render(name, args, |name| ContainerSubcommand::FsRelay { name })
         }
-        "migrate" => Err(CliParseError::InvalidArguments(
-            CONTAINER_MIGRATE_REMOVED_ERROR.to_owned(),
-        )),
         "up" => parse_container_up(name, args),
         "down" => parse_container_down(name, args),
         "status" => parse_container_status(name, args),
@@ -67,14 +60,12 @@ where
         "volume" => parse_container_volume(name, args),
         "profile" => parse_container_profile(name, args),
         "data" => parse_container_data(name, args),
-        "eject" => Err(CliParseError::InvalidArguments(
-            CONTAINER_EJECT_RETIRED_ERROR.to_owned(),
-        )),
         "scope" => parse_container_scope(name, args),
         "hosts" => parse_container_hosts(name, args),
         "retire" => parse_container_retire(name, args),
         "prune" => parse_container_prune(name, args),
-        other => Err(unknown_argument(other)),
+        other => Err(crate::retired::error_for(&format!("container {other}"))
+            .unwrap_or_else(|| unknown_argument(other))),
     }
 }
 

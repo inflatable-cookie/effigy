@@ -1682,7 +1682,7 @@ fn cli_release_plan_replaces_the_retired_simulate_command() {
     );
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     for needle in [
-        "effigy release simulate` is retired in v0.15",
+        "effigy release simulate` was removed in v0.15",
         "effigy release --plan",
         "effigy release accepts here: abort, approve, decide, gates, receipt, resume, run, settle, status",
     ] {
@@ -3347,7 +3347,7 @@ mode = "tui"
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(output.status.success(), "recovery routing: {text}");
-                assert!(!text.contains("retired in v0.15"), "{text}");
+                assert!(!text.contains("removed in v0.15"), "{text}");
                 if flag == "--headless" {
                     assert!(text.contains("collision-ok"), "{text}");
                 }
@@ -3367,7 +3367,7 @@ mode = "tui"
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("retired in v0.15"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("removed in v0.15"));
 }
 
 /// Headless `dev` with a container lifecycle on a healthy stack: concurrent

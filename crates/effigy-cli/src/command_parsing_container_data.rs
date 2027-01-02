@@ -29,11 +29,11 @@ where
         "export" => parse_container_data_export(name, args),
         "dump" => parse_container_data_dump(name, args),
         "import" => parse_container_data_import(name, args),
-        "pull-production" => Err(CliParseError::InvalidArguments(
-            "`effigy container data pull-production` was removed. Use an ordinary task.".to_owned(),
-        )),
         "seed" => parse_container_data_seed(name, args),
-        other => Err(unknown_argument(other)),
+        other => Err(
+            crate::retired::error_for(&format!("container data {other}"))
+                .unwrap_or_else(|| unknown_argument(other)),
+        ),
     }
 }
 

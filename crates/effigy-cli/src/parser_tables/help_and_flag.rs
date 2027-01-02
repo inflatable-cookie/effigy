@@ -164,14 +164,6 @@ fn help_and_flag_argv_refuses() {
             "`effigy run status` requires a run id or `--run-id` key",
         ),
         (
-            "run release ci-1234 --wait-ms 250",
-            "`effigy run release` was removed; use `effigy run stop <run>` (add `--abandon-pipe-holders` only to abandon an escaped process that still holds the run's pipe)",
-        ),
-        (
-            "run acknowledge ci-1234 --json",
-            "`effigy run acknowledge` was removed; use `effigy run stop <run>`",
-        ),
-        (
             "help repo docs",
             &format!("`effigy help` accepts one topic; drop `docs` and {HELP_TOPICS_GUIDANCE}"),
         ),
