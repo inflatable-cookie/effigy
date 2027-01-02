@@ -37,28 +37,24 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .expect("run effigy")
 }
 
-fn parse_stdout(output: &Output) -> Value {
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    serde_json::from_str(&stdout).expect("stdout is one JSON document")
-}
-
 fn assert_suppressed_header(output: &Output, label: &str) {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stdout.contains(HEADER_GLYPH),
-        "{label}: the header must stay suppressed on stdout: {stdout}"
-    );
-    assert!(
-        !stderr.contains(HEADER_GLYPH),
-        "{label}: the header must stay suppressed on stderr: {stderr}"
-    );
+    for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains(HEADER_GLYPH),
+            "{label}: header on {stream}: {text}"
+        );
+    }
 }
 
-fn assert_envelope(parsed: &Value, kind: &str, label: &str) {
+fn checked_envelope(output: &Output, kind: &str, label: &str) -> Value {
+    assert_suppressed_header(output, label);
+    let parsed: Value =
+        serde_json::from_slice(&output.stdout).expect("stdout is one JSON document");
     assert_eq!(parsed["schema"], "effigy.command.v1", "{label}: {parsed}");
     assert_eq!(parsed["schema_version"], 1, "{label}: {parsed}");
     assert_eq!(parsed["command"]["kind"], kind, "{label}: {parsed}");
+    parsed
 }
 
 fn workspace_with_task(name: &str) -> std::path::PathBuf {
@@ -71,39 +67,7 @@ fn workspace_with_task(name: &str) -> std::path::PathBuf {
     root
 }
 
-#[test]
-fn the_internal_header_marker_never_strips_a_tasks_json_envelope() {
-    for (name, args) in [
-        ("local", &["tasks", "--json"][..]),
-        ("global", &["--json", "tasks"][..]),
-    ] {
-        let root = workspace_with_task(&format!("cli-json-marker-tasks-{name}"));
-        let output = run(&root, args);
-        assert!(output.status.success(), "{name}: {output:?}");
-        let parsed = parse_stdout(&output);
-        assert_envelope(&parsed, "tasks", name);
-        assert_eq!(parsed["ok"], true, "{name}");
-        assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1", "{name}");
-        assert_suppressed_header(&output, name);
-    }
-}
-
-#[test]
-fn the_internal_header_marker_never_strips_the_doctor_envelope() {
-    let root = workspace_with_task("cli-json-marker-doctor");
-
-    let output = run(&root, &["doctor", "--json"]);
-
-    assert!(output.status.success(), "{output:?}");
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "doctor", "doctor --json");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["schema"], "effigy.doctor.v1");
-    assert_suppressed_header(&output, "doctor --json");
-}
-
-#[test]
-fn the_internal_header_marker_never_strips_a_container_hosts_envelope() {
+fn container_hosts_workspace() -> std::path::PathBuf {
     let root = temp_workspace("cli-json-marker-container-hosts");
     fs::write(
         root.join("compose.yml"),
@@ -120,30 +84,60 @@ fn the_internal_header_marker_never_strips_a_container_hosts_envelope() {
     .expect("write manifest");
     crate::compose_migration::migrate_declared(&root);
 
-    let output = run(&root, &["container", "web", "hosts", "--json"]);
-
-    assert!(output.status.success(), "{output:?}");
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "container", "container web hosts --json");
-    assert_eq!(parsed["result"]["schema"], "effigy.container.hosts.v1");
-    assert_suppressed_header(&output, "container web hosts --json");
+    root
 }
 
 #[test]
-fn the_internal_header_marker_never_strips_a_run_status_envelope() {
-    let root = workspace_with_task("cli-json-marker-run-status");
-
-    // A status read for a run that does not exist is still one envelope: the
-    // refusal must be machine-readable under the marker as anywhere else.
-    let output = run(&root, &["--json", "run", "status", "missing-run"]);
-
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "runs", "--json run status");
-    if !output.status.success() {
-        assert_eq!(parsed["ok"], false, "{parsed}");
-        assert!(!parsed["error"]["message"].is_null(), "{parsed}");
+fn the_internal_header_marker_never_strips_json_envelopes() {
+    for (label, args, kind, schema) in [
+        (
+            "tasks-local",
+            &["tasks", "--json"][..],
+            "tasks",
+            Some("effigy.tasks.v1"),
+        ),
+        (
+            "tasks-global",
+            &["--json", "tasks"][..],
+            "tasks",
+            Some("effigy.tasks.v1"),
+        ),
+        (
+            "doctor",
+            &["doctor", "--json"][..],
+            "doctor",
+            Some("effigy.doctor.v1"),
+        ),
+        (
+            "hosts",
+            &["container", "web", "hosts", "--json"][..],
+            "container",
+            Some("effigy.container.hosts.v1"),
+        ),
+        (
+            "missing-run",
+            &["--json", "run", "status", "missing-run"][..],
+            "runs",
+            None,
+        ),
+    ] {
+        let root = if kind == "container" {
+            container_hosts_workspace()
+        } else {
+            workspace_with_task(&format!("cli-json-marker-{label}"))
+        };
+        let output = run(&root, args);
+        let parsed = checked_envelope(&output, kind, label);
+        if let Some(schema) = schema {
+            assert!(output.status.success(), "{label}: {output:?}");
+            assert_eq!(parsed["ok"], true, "{label}");
+            assert_eq!(parsed["result"]["schema"], schema, "{label}");
+        } else {
+            assert!(!output.status.success(), "{label}: {output:?}");
+            assert_eq!(parsed["ok"], false, "{label}: {parsed}");
+            assert!(!parsed["error"]["message"].is_null(), "{label}: {parsed}");
+        }
     }
-    assert_suppressed_header(&output, "--json run status");
 }
 
 /// A workload inherits whatever environment its supervisor was started with.
@@ -164,10 +158,8 @@ fn a_workload_that_inherits_the_marker_still_gets_the_envelope() {
         .expect("run the workload");
 
     assert!(output.status.success(), "{output:?}");
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "tasks", "workload tasks --json");
+    let parsed = checked_envelope(&output, "tasks", "workload tasks --json");
     assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1");
-    assert_suppressed_header(&output, "workload tasks --json");
 }
 
 /// The marker's documented job survives: a nested invocation that did not ask
