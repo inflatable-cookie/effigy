@@ -999,7 +999,7 @@ fn workspace_host_alias_render_is_pure_frozen_idempotent_and_refuses_conflicts()
                     .iter()
                     .map(|name| render.path.join(name))
                     .collect::<Vec<_>>(),
-                "the alias append and the sealed publisher must agree on every argv input"
+                "the alias append must record every Compose input in order"
             );
             let override_path = next.compose_files.last().expect("override");
             let document: serde_yaml::Value =

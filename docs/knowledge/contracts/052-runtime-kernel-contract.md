@@ -2813,7 +2813,7 @@ nor holder records are added to the machine database.
 | 2 | Gates | owning checkout's `state/gates/`; truly shared resources alone in machine `state/gates/`; never unlink a held scope |
 | 3 | Control sockets | checkout `state/sock/`; removed at durable close; gateway socket remains in `~/.effigy/gateway/` |
 | 4 | Immutable objects | checkout `state/objects/`; referenced closures plus 3 superseded per environment |
-| 5 | Staging | checkout `state/staging/`; a run's tree is removed only by its owning durable settle, an unowned `preflight-*` seal tree only by the fenced publisher that consumed its receipt or by recovery of a dead lease |
+| 5 | Staging | checkout `state/staging/`; a run's tree is removed only by its owning durable settle |
 | 6 | Run logs | checkout `state/runs/`; 1 MiB segments, newest 4 per stream; 2 GiB per checkout, oldest settled first |
 | 7 | Leaf certificates | `~/.effigy/gateway/certs/`; gateway `atomic_replace`, reissued on expiry or CA change |
 | 8 | Preserved CA | mkcert `CAROOT`; external, read-only to Effigy, never touched |
@@ -2825,57 +2825,6 @@ nor holder records are added to the machine database.
 | 14 | Reports and exports | explicit user-owned paths, engine `atomic_replace` |
 | 15 | Platform setup outputs | resolver, launchd, completion; setup verifies ownership before changing (R3), retained until explicit removal |
 | 16 | Machine facts | `~/.effigy/state/machine.db`; §7.5 only |
-
-Family 5 also holds `state/staging/preflight-*` trees that no run owns. A
-preflight seal (§7.1–§7.4, effigy#509) **never publishes**: one helper thread
-mints a random token, creates and locks the owner lease
-(`preflight-<token>.lock`, `flock`) **before** creating the tree, writes
-`preflight-<token>/` (`O_EXCL`/0600, content and directories synced), verifies it
-with the kernel closure verifier inside the caller's deadline, and hands back
-`SealedPreflight { digest, token, verified_at, inventory }`. The sealing thread
-performs no filesystem work at all — it only spawns that helper and waits with a
-bounded receive — so the deadline bounds every wait and decision it takes, and a
-stalled syscall can finish late only inside that private tree. The seal takes no
-gate and no `Gate(Env)`.
-
-Because the lease is created and locked before the tree exists, and only a
-publisher that already holds the objects gate ever unlinks a lease, a tree is
-dead exactly when its lease is acquirable; a live helper's or a live returned
-receipt's tree always carries a held lease and is never removed or raced.
-Recovery never inspects a lease that has no tree, so it cannot unlink one a
-helper is about to lock. The token also records the minting process's pid and
-process incarnation *before* any file exists, so liveness never depends on the
-lease: a live helper is skipped even in the instant between creating its lease
-and locking it, and a crash in that instant leaves a bare lease that a later
-publication provably reclaims (its pid is gone or names another incarnation)
-instead of accumulating. Removal otherwise needs positive proof: the lease is
-absent, or present and acquirable; a lease it cannot open or inspect — a trust
-failure, a hard link or symlink, an I/O error, descriptor exhaustion — proves
-nothing, so that tree is left untouched for a later publication.
-
-Canonical promotion stays exactly where it was: the fenced publisher.
-`publish_sealed_desired` is that same publisher — one journalled intent, one
-objects gate, one reference transaction — consuming a receipt as its source: it
-re-verifies the private tree under the gate against the receipt's verified
-inventory (bytes, digest and every entry's private mode, so a tree whose modes
-drifted is refused even though its digest still matches), moves it with one
-exclusive no-replace rename, and verifies the canonical byte/mode inventory
-against the receipt even for existing objects and concurrent winners. Any
-still-present seal is verified before consumption even when the canonical
-object already exists; replay with a consumed seal verifies the canonical
-inventory too. The publisher records
-the object row and desired reference exactly as `publish_desired` does. There is no second
-publisher, no direct preflight promotion and no revocable-rename primitive. It
-refuses any run whose owner is not an environment or whose owner gate is not
-held, so a receipt is only ever consumed by its environment's activation under
-`Gate(Env)`; the objects gate and a run fence never substitute for that
-authority. That publisher also reclaims **one** provably dead seal tree per
-publication, under the same gate and after its own fenced commit. Recovery is
-infallible: an over-full or unreadable staging family, a trust refusal, an I/O
-error or a stalled removal leaves residue for a later publication and can never
-turn a committed publication into a failure. Both together keep recovery one
-bounded, post-commit gate-held critical section (§5.5). Seal trees never name a run and a run's own staging tree is
-still removed only by its durable settle.
 
 Families 1–6 are host-only; family 4 may be mounted read-only by the
 backend. Certificate, source, vault, cache, report and platform families do not
@@ -3277,111 +3226,19 @@ records; the guest reads them and never regenerates them.
 | R2 Pure reads | A local `version` and `tasks` read the immutable context and the pinned snapshots and write nothing: they admit no run, token or log entry. `--plan` writes nothing. Context publication and the guest binary are Prepare effects. |
 | R3 A refusal is final | A context that names another container, boot or version refuses before any local read or effect, and nothing falls back to guest state that disagrees with it. |
 
-### 8.7 Gate-scoped creation inference (effigy#510)
+### 8.7 Journalled environment apply
 
-The v0.15 receipt is a complete before/after full-ID project inventory difference
-under the exclusive `Gate(Env)`, not an engine create response. Another checkout,
-project or stale generation must never be adopted. A same-user engine actor
-creating identically labelled containers inside the gate window is outside this
-narrowed guarantee: Operator ruling (Tom, 2026-10-31, on the Supervisor’s recommendation); Q-017.
+An environment apply records one required `environment:apply` effect under
+the owning run's `Gate(Env)`. The effect uses `Retain` settlement, which
+records the disposition without dispatching a backend command. If an
+interruption prevents the backend response from being recorded, the outcome
+remains unknown. A later `up` can reconcile the observed stack in its own run
+(see [contract 053](053-environment-reconciler-contract.md#3-transitions)).
 
-Resolve each frozen service's image-inspect ID before activation and recheck
-under the gate, after apply and before target binding, including attached services.
-Receipts name the actual backend capability for each service:
-
-- `container_image_id`: the container's immutable `Image` ID matches the frozen
-  image-inspect resolution.
-- `reference_resolved_id`: only a new full ID created in this gate window may
-  infer the stable pre/post image-inspect resolution from a nerdctl reference.
-  Both container reference fields must equal the rendered reference after Docker's
-  familiar-name expansion. It is explicitly not a container-attested ID.
-- `attached_reference_config_hash`: an existing reference-only container records
-  its reference and `com.docker.compose.config-hash`, matched against Compose's
-  own `config --hash` over the ordered frozen files. Its image identity has
-  `resolved_id: null`: the tag's current lookup must never be attributed to that
-  container. Independent reference-resolution observations still detect moves
-  during this activation. A tag moved X→Y before activation may leave a running
-  container on X with the same reference/config hash; that move is undetectable
-  on this engine, so the receipt never claims the old container runs Y
-  (Supervisor under Tom’s standing delegation, 2026-10-31; [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-- `digest_reference`: the same exact repository/digest reference is immutable;
-  its image-inspect resolution is still recorded and rechecked.
-
-Observed tag moves refuse. Same-user retag/restore inside the gate is excluded
-by the Supervisor under Tom’s standing delegation, 2026-10-31; forged
-identical labels are excluded by the Operator ruling (Tom, 2026-10-31, on the Supervisor’s recommendation)
-([Q-017 and amendments](../questions.md#q-017-workspace-client-and-operator-feedback-at-v015)).
-The gate excludes competing Effigy activations, not foreign same-user engine activity. These capability rules replace the reference-only
-Colima refusal; Docker still requires its container image ID.
-
-The observations verify every row's exact full ID, Compose project/service,
-managed, scope and checkout labels and name. Docker's one-off flag must be false
-when supplied. Nerdctl may omit it only when the actual Compose project/service
-membership and name match and `nerdctl/name` plus the exact `nerdctl/networks`
-list corroborate the effective frozen network mode/names. Ordered Compose
-fragments merge network declarations before applying defaults; an extra-hosts-only
-override does not replace a custom network with default. Missing or ambiguous name/network
-corroboration refuses; no label is synthesized. Normal Compose apply, networks,
-volumes and cleanup remain unchanged.
-The post-apply service set must equal the frozen declared set; missing, extra,
-duplicate or foreign inventory rows refuse. Before apply, the expectation records
-missing services as requiring fresh IDs and non-workspace image-reference changes
-as requiring replacements of their exact old IDs. Other attached dependencies
-retain their exact IDs. The existing workspace service may retain its predecessor
-ID or replace it for any Compose recreation reason, including environment,
-mount and entrypoint changes at the same image reference. A replacement must be
-absent from the entire pre-apply ID set, its predecessor must disappear, and
-exactly one verified workspace row must remain. The complete new-ID difference
-must equal the required creations plus that one workspace replacement, if any.
-No extra service or foreign ID is adopted. Zero-change re-up stays attached.
-This replaces the image-reference-only prediction that refused routine workspace
-configuration changes (Supervisor under Tom’s standing delegation, 2026-10-31;
-[Q-017 amendments](../questions.md#workspace-activation-amendments)).
-Container-attested image IDs must match their reference lookups before and after
-apply. For reference-only predecessors, those lookups prove reference stability,
-not the old container's actual image; attached rows use the scoped reference/config-hash
-capability above. Receipt schema v5 records scoped image capabilities, independent
-reference lookups, required new services and the workspace's pre-apply predecessor
-separately; earlier receipt schemas are not upgraded.
-Isolated journal-case reproduction uses `effigy test:focused:journal-heavy` with
-`-j 1`, retaining the covering selector's 600-second per-test budget. Image tag
-moves, unproved image identity, partial or failed apply, unknown
-journal state, expired deadlines, cancellation and gate loss grant no receipt.
-
-The sealed render records its exact Compose file inventory and order, backend
-ID and context in `inputs/environment.json`. Only those materialized files are
-Compose inputs; captured source fragments are not additional Compose documents.
-The owner verifies the checkout token, frozen metadata and input paths before
-apply. Ordinary unsealed container applies carry an explicit unproven outcome;
-they cannot mint this receipt. Missing managed/scope labels refuse workspace
-attribution, including environments configured to share runtime identity.
-
-The environment effect is `environment:gate-scoped-id-difference`. Its result
-retains the complete observed inventory and the reservation's environment
-generation. Retry reads this result without another apply. The publication owner
-rechecks that inventory under the gate and refuses a stale reservation before
-binding; the reserved-input boundary reobserves target/platform and the binding
-adapter rechecks the complete project/image inventory immediately before
-`bind_target`. Each of those rechecks is an independent fresh backend read on the
-activation's one absolute deadline, fenced to the exact full ID; none reuses an
-earlier observation, and unknown, changed or missing evidence refuses as `Unknown`
-(Supervisor under Tom’s standing delegation, 2026-11-01;
-[Q-017 amendments](../questions.md#workspace-activation-amendments)).
-Only this run's created workspace ID can satisfy an absent target; a caller-supplied creator run ID is never authority. Attached IDs remain attached.
-Missing attribution is Unknown, not proof of no creator. The original activation
-deadline bounds the final observation callback and the pinned backend runs the
-ordinary Compose apply.
-
-The opt-in native Colima fixture transports sealed Compose bytes to a private
-VM directory and compares them byte for byte. Its second authorized window must
-prove positive creator attribution and real current-generation `Absent`
-successor binding for fresh and same-image config-replacement phases. It must
-record each new ID and creating run, preserve the non-live predecessor rule, and
-clean only its exact-owned IDs/directories. Native qualification on Colima,
-Docker Desktop and Linux Docker remains a separate release gate; historical
-native refusal packets remain historical, and fake adapters are not native
-qualification.
-
+Existing journals can contain the retired
+`environment:gate-scoped-id-difference` kind and its creation receipts.
+The kernel reads those payloads and receipts as opaque JSON and preserves them
+as historical evidence.
 
 ## 9. Authority map
 
@@ -3702,7 +3559,7 @@ implemented signatures.
 | --- | --- |
 | Guest placement, the local dispatch and the one refusal | §8.1–§8.2, §8.6 |
 | Materialised context, its version lock and the guest's provisioning | §8.2, §8.5 |
-| Creation attribution and publication recovery | §8.7 |
+| Journalled environment apply and legacy receipts | §8.7 |
 | Placement, supervisor, sentinel and helper frames | §5.7–§5.8 |
 | Remote workload custody (never guest authority) | §5.10 |
 | Host and guest placement model | §8.1–§8.2 |

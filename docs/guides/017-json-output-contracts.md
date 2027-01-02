@@ -220,6 +220,9 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.artifact.inspect.v1` (`state artifact inspect --json`)
 - `effigy.artifact.stage.v1` (`state artifact stage --json`)
 - `effigy.artifact.capture.v1` (`state artifact capture --json`)
+- `effigy.container.up.v1` (detached `container up --json`), with the
+  environment record, named persistent volume dispositions in `volumes`, and
+  Barge lease evidence in `barge_lease`
 - `effigy.container.restart.v1` (`container <NAME> restart --json`)
 - `effigy.container.status.v1` (`container <NAME> status --json`), including
   the additive `fs_events` object (`mode`, `state`, `reason`, `owner`, `pid`,

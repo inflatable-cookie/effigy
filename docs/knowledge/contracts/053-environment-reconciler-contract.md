@@ -15,26 +15,17 @@ port facts use the machine store. No legacy family is imported (Q-012 §3).
 The later workflows named in §9 remain separate from
 this relocation.
 
-### Attribution and cleanup claims (effigy#901, 2026-11-11)
+### Apply receipts and cleanup
 
-A frozen render may name its image by content digest (`image: sha256:<digest>`) rather
-than by repository. A bare digest names content, so an engine that reports that same
-immutable digest under the repository spelling it imported the image with still names
-the declared content: nerdctl answers `import@sha256:<digest>` for an OCI layout it
-loaded without a reference name, while the container's own `Image` field is the exact
-resolved id. `ImageIdentity::observe` and the window's row validation therefore bind a
-created row whose reported reference carries the declared digest, and still address the
-identity by id — the container's image id must equal this backend's lookup for the
-declared digest. A tag, another digest, or that spelling against a tagged render
-refuses exactly as before.
+The retired private activation route attributed container creation through
+before and after inventories of exact container IDs (effigy#901). Its receipts
+remain readable as historical evidence. Ordinary activation journals the
+backend apply and its outcome
+([052 §8.7](052-runtime-kernel-contract.md#87-journalled-environment-apply)).
 
-Settling a failed activation's Env run releases process custody and journalled effects;
-it does not remove the Compose project the apply may already have created. The failure
-sentence may therefore claim "exact owner cleanup settled" only when a fresh bounded
-read-only inventory of the owned project answers empty. Otherwise it reports the exact
-number and names of the owned containers that remain (or that their absence is
-unproven) and names the one down authority, `effigy container down`. Custody settlement
-is never reported as resource removal.
+Settling an apply records its disposition and releases any process custody
+owned by the run. Stopping the Compose project is a separate transition.
+Failed attached bring-up uses the down transition described in §3.
 
 Owner: environment reconciler (Queue lane `v015-environment`)
 Kernel: [052](052-runtime-kernel-contract.md) §5.9, §11
@@ -125,63 +116,15 @@ workspace guest context fence.
   backend and releases nobody, and it adds no JSON payload beyond the command's
   error: `HeldBy` (a live holder protects the environment) and kernel journal
   contention stay distinct refusals.
-- **Effects.** An ordinary or reserved apply is journalled
-  `environment:gate-scoped-id-difference` with `Retain` settlement; a stop is
-  `environment:stop`, `Irreversible`. Recording either
-  disposition calls no adapter, so it needs no holder check. A launch failure
-  is `Failed` with proof; any other backend failure is `Unknown`, never
-  manufactured success (R5).
-- **Creation inference.** That apply record uses the same permit, gate,
-  retention and one caller deadline. Ordinary unsealed applies produce an explicit
-  unproven
-  outcome; only the sealed workspace route may attribute creation. Complete
-  before/after project inventories bind exact
-  full IDs to frozen service, project, managed, scope and checkout labels and
-  explicit image capabilities (052 §8.7): container image ID; reference plus
-  stable resolved image-inspect ID only for IDs created in this gate; digest-pinned
-  reference; or attached reference/config-hash with no resolved container-image ID.
-  Attached reference-only rows must match Compose's config hash for the merged
-  frozen render. A pre-window tag move underneath an attached container is
-  undetectable on this engine: the current lookup is never claimed as that
-  container's actual image (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)). Nerdctl's absent one-off
-  flag requires actual project/service, name and frozen network corroboration.
-  Observed tag moves refuse; same-user retag/restore inside the gate is outside
-  the narrowed guarantee (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  The post-apply service set must equal the frozen
-  set. Before apply, the workspace predecessor is allowed to remain attached or
-  be replaced for any Compose reason, including environment, mount and entrypoint
-  changes at the same image reference. Replacement requires its predecessor to
-  disappear and one new full ID absent from the complete pre-apply set. The
-  new-ID difference must equal that optional workspace replacement plus the
-  required fresh/recreated services; other attached dependencies retain their
-  exact IDs (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments); 052 §8.7). The record is
-  explicitly a gate-scoped inference, never an engine create response. A same-user
-  actor forging identical labels inside this exclusive window is outside the
-  v0.15 guarantee (Operator ruling (Tom, 2026-10-31, on the Supervisor’s recommendation);
-  [Q-017](../questions.md#q-017-workspace-client-and-operator-feedback-at-v015)).
-  An `Absent` reservation names an unknown desired successor,
-  including an authorized non-live predecessor replacement, and binds only this
-  run's exact new ID; an `Observed` target must retain its exact ID. #506's gated
-  compatibility check must refuse recreation of a live protected predecessor. The
-  unmerged integration retains the activation's owned artifact, alias and boxed
-  probe and its one absolute deadline; the gated reobserve is an independent
-  fresh backend read on that same deadline, fenced to the exact ID, never a
-  pass-through of an earlier observation, and it fails closed on unknown, changed
-  or missing evidence (Supervisor under Tom’s standing delegation, 2026-11-01;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  Every actual Compose input, including the generated Compose file, belongs to
-  the frozen render closure. Before hashing/apply the adapter verifies the file
-  list and exact bytes against that closure; a missing input refuses rather than
-  extending the seal from containers (Supervisor under Tom's standing delegation,
-  2026-11-01; [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  Failed apply or incomplete observations produce no creation
-  receipt. A retry reads only this run's journalled result and never reapplies or
-  invents a later receipt. `created_by(project, full_id)` reads that journal;
-  missing evidence is Unknown, never a global NoCreator claim. Retained records
-  remain readable after settle (effigy#510, 052 §8.7).
+- **Effects.** An apply is journalled as `environment:apply` with `Retain`
+  settlement. A stop is journalled as `environment:stop` with
+  `Irreversible` settlement. Recording either disposition calls no adapter
+  and needs no holder check. A launch failure with proof of non-occurrence
+  is `Failed`. Other backend failures are `Unknown` (R5).
+  The apply runs under the permit, with the owning run's context and deadline.
+  A retry in the same run reads its recorded result and never repeats the
+  backend command. Older apply receipts remain readable in the journal
+  (052 §8.7).
 - **Failed admission.** Once admission owns a run, its refusal retains the
   original cause and the typed cleanup outcome, including residue and recovery
   commands. Cleanup-context and settlement errors are reported alongside the
@@ -220,63 +163,11 @@ workspace guest context fence.
   exposed, and the activation still publishes `active`. A detached command
   reports that partial exposure per route rather than the whole activation's
   readiness and exposure as unverified (effigy#455).
-- **Reserved workspace ordering.** Supervisor ruling, 2026-11-01:
-  Phase 0 is CLI read-only checkout/backend/profile identity prevalidation;
-  a mismatch has zero preparation effects. Phase 1 is ordinary idempotent
-  `prepare_sources`/`prepare_container_up` and generated Compose preparation
-  in the CLI, before any seal, reservation or gate. This adds no new timeout
-  to ordinary preparation; retry reruns it.
-
-  The CLI hands **only declarative post-prep inputs** (paths, closure
-  list/identities, expected hashes, profile/backend identity and deadlines)
-  to the detached supervisor. The supervisor repeats read-only prevalidation,
-  then constructs and retains the **one `SealedPreflight` lease and frozen
-  plan in its own process**. No lease is serialized, reconstructed or
-  transferred. A mismatch between declared post-prep facts and the sealed
-  hash/closure refuses by name before apply; any change after sealing fails
-  the closure/hash check.
-
-  Supervisor Phase A holds `Gate(Env)` for one apply, target observation,
-  creator attribution and reserved target/platform binding, then parks the
-  same run and releases Env. The same reservation owner journals and runs
-  readiness, permissions, secrets, routes and declared host integrations.
-  Ordinary `container up` uses the same ordered runtime effects. Attached
-  failures run lifecycle cleanup; detached failures preserve Compose and partial
-  exposure; workspace failures retain the journal and exact reservation owner.
-  Workspace handoff then provisions the guest and renders the transition without
-  repeating gateway startup or route registration.
-  Gate-free integrations have a separate explicit budget (generous internal
-  default: ten minutes), checked before each step and after it returns.
-  Supported helper timeouts are capped to remaining budget; an overrun by a
-  non-interruptible helper refuses with `integration budget exhausted`.
-  This is not an interruptible preparation or integration guarantee.
-
-  Before publication, Phase B requires the entire policy-required integration
-  plan completed, reacquires Env and freshly revalidates reservation, exact
-  environment/session owner/run/generation, backend/target/boot/platform,
-  creator receipt and created-ID set, selection inputs, original reservation
-  deadline and integration budget. An empty or partial set of completion
-  markers is not proof of a complete plan. Guest publication, commit and
-  selection use that same guarded owner. A mismatch or expired budget refuses.
-  Reverse unwind uses a fresh cleanup budget. An uncleared Attempted or
-  Completed integration journal entry prevents reservation cancellation even
-  after both runs have settled; Retain is not external cleanup. No second
-  apply or owner may stand in for the original activation.
-  Custody effects are journalled and crash-recoverable. Readiness, secrets,
-  routes and host integrations are idempotent reconciled effects: after a
-  crash the next `up` repeats them, reproducing the same runtime secret files
-  and routes for unchanged inputs (Supervisor, 2026-11-01). Before commit,
-  unwind follows the ordinary reverse best-effort order. An unknown external
-  effect leaves the reservation recoverable and reports `integration effects
-  unsettled; re-run up`; it never reports settlement based on an invented
-  receipt. Authenticated integration receipts are deferred beyond v0.15.
 - **One apply.** `compose up -d --build --remove-orphans`, with no recreate
   flag, from the render. Compose recreates exactly the services whose rendered
   configuration changed (its own `com.docker.compose.config-hash`), so an
   edited image, environment or mount is applied by the next `up` without a
-  `down`. Effigy adds no per-service digest label. Attached reference-only image
-  evidence requires a bounded read of Compose's own `config --hash` over the
-  ordered frozen files; this observation is not a second apply. Partial
+  `down`. Effigy adds no per-service digest label. Partial
   extra-hosts overrides inherit the base service's network declarations. An
   apply failure is an error naming the service and Compose's own output; no
   failure is logged as a warning and continued.
@@ -343,23 +234,23 @@ and ends persistence, so a later task start is held again.
 
 ## 6. Backend seam
 
-`EnvironmentBackend` is the seam ("reconcile this environment from its
-render", Q-004): `reconcile`, `stop` and an exact-identity `inventory`.
-`ColimaBackend` runs `colima nerdctl --profile <profile> -- compose …`;
-`DockerBackend` runs the host `docker` CLI on its resolved context (Docker
-Desktop on macOS, Docker Engine on Linux). An Apple Containers adapter
-implements the same trait; it must pass the strict-fake adapter suite and
-052 §5.10 before it is selectable.
+`BackendSelection` in `effigy_containers::environment` identifies the engine,
+its exact target and the reason it was selected. The runner supplies the
+apply and stop operations to the reconciler, which journals them under
+`Gate(Env)`. `BackendSelection::compose_invocation` resolves the program and
+arguments for Compose on that selection. Colima targets the selected profile
+through `colima nerdctl`. Docker targets the selected context or endpoint
+through the host `docker` CLI (Docker Desktop on macOS, Docker Engine on
+Linux). Process-level CLI fixtures exercise targeting for both engines (§10).
+The native Apple Containers backend remains deferred (Q-022).
 
-The engine and its precedence are one resolver,
-`effigy_containers::backend::exact_backend` (effigy#230). Highest first:
+`effigy_containers::backend::exact_backend` resolves the engine (effigy#230).
+Highest first:
 
-1. `EFFIGY_COMPOSE_BACKEND` for this invocation;
-2. the environment record;
-3. the v0.14.1 per-checkout metadata file, read only until Prepare records
-   the environment;
-4. the user preference in `~/.effigy/config.toml`;
-5. the manifest driver default.
+1. `EFFIGY_COMPOSE_BACKEND` for this invocation
+2. the environment record
+3. the user preference in `~/.effigy/config.toml`
+4. the manifest driver default
 
 When a Colima runtime read fails, Effigy checks the targeted profile's
 inventory, status and SSH reachability. A profile listed as running but
@@ -410,10 +301,8 @@ nothing from the host: host actions run in the host CLI (052 §8).
 split, the guest PTY and the session reservation are removed; a guest runs
 locally and host actions run in the host CLI
 ([052 §8](052-runtime-kernel-contract.md#8-host-and-guest-model)). An
-independently invoked host CLI remains subject to the owning engine's canonical
-gate,
-custody and authorization checks. The session-aware down and reserved
-outside-gate ordering in §3 remain mandatory.
+independently invoked host CLI follows the owning engine's gate, custody and
+authorization checks. §3 describes the ordinary bring-up and down transitions.
 
 ### 8.1 Host sidecars (adopted)
 
@@ -494,22 +383,16 @@ a projection, never authority (effigy#458).
 
 - `data_from` as a data claim (052 I-A3): current handover behaviour stays.
 - `container retire` removes resources by scope record, not as a transition.
-- The #512 workspace activation caller has an unmerged production-orchestration
-  implementation and a prior fake-backend end-to-end result. It is currently
-  guarded before preparation/admission until private-output runner and
-  workspace-preparation paths are qualified and connected; review of cleanup-only
-  guarded unwind and the integration-budget recheck after observation remains
-  required. This evidence does not qualify a real backend. The retired private
-  activation's command coverage no longer applies: a guest runs locally and host
-  actions run in the host CLI (052 §8). Native backend qualification remains
-  outstanding.
+- Native backend qualification remains outstanding. The prior fake-backend
+  evidence for #512 covered the retired private activation route. §10 lists
+  the proofs for ordinary activation.
 
 ## 10. Proofs
 
 | Proof | Selector |
 | --- | --- |
 | Record, stopped publication, apply-run attach, exempt permit | `test:kernel:environment` |
-| Strict-fake engine; transition matrix against live, interrupted and unknown holders; EPERM, ENOSPC and SIGKILL at every crossing of up, down and reset, with O2, O3, O5, O6, O7 oracles; process-level strict fakes for both adapters | `test:containers:environment` |
+| Strict-fake engine; transition matrix against live, interrupted and unknown holders; EPERM, ENOSPC and SIGKILL at every crossing of up, down and reset, with O2, O3, O5, O6, O7 oracles; process-level CLI fixtures for Colima and Docker | `test:containers:environment` |
 | Runner cutover: lifecycle, task activation, managed runs, handover, deferral, builder recovery | `test:environment:runner` |
 | Busy refusal diagnostics: the live exact-gate holder, terminal and successor observations, unreadable identity, the original wait deadline, explicit unknown/absent record semantics, held-by and journal-contention controls, with no backend call | `test:environment:busy-diagnostics` (the one-sentence refusal in `runner::environment::tests` and the refusal-command test) |
 | One apply: `up -d --remove-orphans` from task preparation, and a compose failure reported as an error | `test:containers:mount-prepare`, `test:containers:generations:callers` |
@@ -552,8 +435,8 @@ acknowledgement, client-claim and release-cause tombstones cannot expire while
 any related owner, claim or operation is live, unresolved or Unknown; only then
 may the N-day policy apply. Missing legacy evidence is Unknown. Rollback requires
 quiescence and identity/ownership checks, and refuses potential post-backup data
-loss or orphaned resources absent explicit operator-authorized recovery. The migration, data-loss review and backup/restore review remain
-future work and do not qualify the current workspace activation caller.
+loss or orphaned resources absent explicit operator-authorized recovery. Migration,
+data-loss review and backup/restore review belong to any future claim journal.
 
 ## 12. Gateway diagnostic disposition before v0.15 freeze
 
@@ -566,8 +449,6 @@ writing or handing the stream to the child. Existing bytes and append behavior
 are preserved. This repairs only a log opened during that normal operation; it
 does not sweep unopened legacy logs or repair directory and ancestor
 permissions. Raw diagnostic contents remain a separate exposure limit. The fix
-does not qualify native gateway behavior or release acceptance, and workspace
-Phase A apply and preparation still require qualified private or discarded
-output before their production path is accepted. Tom's v0.15 acceptance of the
-remaining raw-output and historical-file limits is recorded in the v0.15
-qualification receipts.
+does not qualify native gateway behavior or release acceptance. Tom's v0.15
+acceptance of the remaining raw-output and historical-file limits is recorded
+in the v0.15 qualification receipts.

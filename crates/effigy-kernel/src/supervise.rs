@@ -137,27 +137,6 @@ pub(crate) struct SentinelLease {
 }
 
 impl SentinelLease {
-    /// Read-only evidence that this exact retained lease still has its owner
-    /// pipe and the recorded process incarnation. This is not authority to
-    /// launch a workload or a guarantee that the process cannot exit later.
-    pub(crate) fn verify_retained(&self) -> Result<(), RunError> {
-        if self.writer.is_none()
-            || ident::process_identity(self.identity.pid).verified() != Some(&self.identity)
-            || !matches!(
-                ident::process_state(self.identity.pid),
-                Observed::Verified(
-                    ident::ProcessState::Active | ident::ProcessState::Stopped,
-                    _
-                )
-            )
-        {
-            return Err(RunError::unavailable(
-                "retained sentinel identity unavailable",
-            ));
-        }
-        Ok(())
-    }
-
     #[cfg(all(test, feature = "fault-injection"))]
     pub(crate) fn writer_fd(&self) -> RawFd {
         self.writer.as_ref().expect("live writer").as_raw_fd()
@@ -1529,9 +1508,8 @@ impl EngineSession {
             }
         }
     }
-    /// Flush after the last producer exits, before publishing a shell's terminal
-    /// outcome. Its final log read must not race the asynchronous pipe pump.
-    pub fn finish_output(&mut self) {
+    /// Flush captured output before announcing the settled outcome.
+    fn finish_output(&mut self) {
         if let Some(output) = self.output.take() {
             output.finish();
         }

@@ -18,22 +18,6 @@ const MAX_FILES: usize = 4096;
 const MAX_DEPTH: usize = 16;
 const MAX_BYTES: usize = 64 << 20;
 
-/// The permission bits of a stat mode, as the inventory stores them.
-///
-/// `st_mode` is `u16` on macOS and `u32` on Linux, so a single `as u32` is
-/// necessary on one platform and unnecessary (and a lint error) on the other.
-/// Neither arm casts: the narrow platform widens with `u32::from` and the wide
-/// one needs nothing. The stored value is identical on both (effigy#520).
-#[cfg(target_os = "linux")]
-fn permission_bits(mode: libc::mode_t) -> u32 {
-    mode & 0o777
-}
-
-#[cfg(not(target_os = "linux"))]
-fn permission_bits(mode: libc::mode_t) -> u32 {
-    u32::from(mode & 0o777)
-}
-
 /// A pure, canonical closure. Names are relative UTF-8 paths; publication
 /// keeps the private modes (files 0600, directories 0700) and the digest alone
 /// proves integrity. No host path or registry enters the digest.
@@ -110,29 +94,11 @@ impl Role {
         }
     }
 }
-/// One entry of a verified closure tree: its path relative to the tree root
-/// (`""` is the root), kind, private mode and byte length. It is the inventory
-/// a preflight receipt carries, and it is read from the same walk that proves
-/// the closure digest, so it can only ever describe entries that walk accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedEntry {
-    pub path: String,
-    pub kind: SealedKind,
-    pub mode: u32,
-    pub len: u64,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SealedKind {
-    Directory,
-    File,
-}
 /// A verified read snapshot, including the location engines give their backend.
 #[derive(Debug)]
 pub struct Object {
     pub path: PathBuf,
     pub closure: Closure,
-    /// Every entry of the verified tree, root first.
-    pub inventory: Vec<SealedEntry>,
 }
 #[derive(Debug)]
 pub struct Objects;
@@ -297,27 +263,17 @@ pub(crate) fn open(
         .child(name.as_str(), Trust::Private, false)?
         .ok_or_else(|| invalid("referenced object missing"))?;
     let mut files = BTreeMap::new();
-    let mut inventory = vec![SealedEntry {
-        path: String::new(),
-        kind: SealedKind::Directory,
-        mode: permission_bits(dir.stat()?.st_mode),
-        len: 0,
-    }];
     let mut left = MAX_BYTES;
     let mut entries_left = MAX_FILES * MAX_DEPTH;
     read_tree(
         &dir,
         "",
         &mut files,
-        &mut inventory,
         &mut left,
         &mut entries_left,
         MAX_DEPTH,
         cx,
     )?;
-    // A canonical order, so the inventory a receipt carries is comparable
-    // without depending on directory listing order.
-    inventory.sort_by(|left, right| left.path.cmp(&right.path));
     let closure = Closure::new(files)?;
     if closure.digest != digest {
         return Err(invalid("object digest mismatch"));
@@ -325,15 +281,12 @@ pub(crate) fn open(
     Ok(Object {
         path: dir.path().into(),
         closure,
-        inventory,
     })
 }
-#[allow(clippy::too_many_arguments)]
 fn read_tree(
     dir: &DirFd,
     prefix: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
-    inventory: &mut Vec<SealedEntry>,
     left: &mut usize,
     entries_left: &mut usize,
     depth: usize,
@@ -359,12 +312,6 @@ fn read_tree(
             .entry(&name)?
             .ok_or_else(|| invalid("object vanished"))?;
         if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            inventory.push(SealedEntry {
-                path: path.clone(),
-                kind: SealedKind::Directory,
-                mode: permission_bits(stat.st_mode),
-                len: 0,
-            });
             let child = dir
                 .child(name.as_str(), Trust::Private, false)?
                 .ok_or_else(|| invalid("object vanished"))?;
@@ -372,7 +319,6 @@ fn read_tree(
                 &child,
                 &format!("{path}/"),
                 files,
-                inventory,
                 left,
                 entries_left,
                 depth - 1,
@@ -391,12 +337,6 @@ fn read_tree(
                     limit: MAX_BYTES as u64,
                 })?;
             *left -= bytes.len();
-            inventory.push(SealedEntry {
-                path: path.clone(),
-                kind: SealedKind::File,
-                mode: permission_bits(stat.st_mode),
-                len: bytes.len() as u64,
-            });
             files.insert(path, bytes);
         }
     }
@@ -411,6 +351,3 @@ fn read_tree(
 
 #[cfg(test)]
 pub(crate) mod tests;
-
-pub(crate) mod preflight;
-pub use preflight::SealedPreflight;

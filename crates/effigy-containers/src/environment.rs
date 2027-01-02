@@ -6,7 +6,6 @@
 //! `Gate(Env)` through one `EnvRun`; holders attach through [`hold`].
 
 mod backend;
-mod creation;
 mod hold;
 mod ops;
 mod reconcile;
@@ -19,13 +18,8 @@ mod view;
 
 pub use backend::{
     effective as effective_backend, parse_inspect, project_resources, select as select_backend,
-    BackendError, BackendKind, BackendReason, BackendSelection, DockerTarget, EnvironmentBackend,
-    ProjectResources, Workload,
-};
-pub use creation::{
-    created_by, AttachedPrimaryImage, AttributedCreation, CreatedContainer, CreationOutcome,
-    CreationPreflight, CreationReceipt, CreationRefusal, CreationRequest, ImageCapability,
-    ImageIdentity, RecordedCreation, StoredCreation, CREATE_EFFECT, CREATION_SCHEMA,
+    BackendError, BackendKind, BackendReason, BackendSelection, DockerTarget, ProjectResources,
+    Workload,
 };
 pub use hold::{
     arm_idle_reap, hold, mode_for, reap_if_idle, reap_if_idle_due, Hold, HoldError, Idle, IdleArm,
@@ -33,7 +27,7 @@ pub use hold::{
 };
 pub use ops::{
     activate, activate_with, down, reconcile, reconcile_observing, reconcile_observing_owned,
-    reconcile_owned, reset, Applied, BringUp, Up,
+    reconcile_owned, reset, Applied, Up,
 };
 pub use reconcile::{
     EnvContext, EnvError, EnvRef, EnvRun, EnvSettlement, Operation, CLEANUP_BUDGET, GATE_WAIT,

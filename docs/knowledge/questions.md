@@ -664,6 +664,10 @@ direction was an operator ruling by Tom on 2026-10-30.
 
 ### Workspace activation amendments
 
+These rulings record the design that preceded the retirement of the private
+activation route. [Contract 052 §8.7](contracts/052-runtime-kernel-contract.md#87-journalled-environment-apply)
+describes the current apply and historical journal receipts.
+
 Tom's base creator-attribution ruling above and the Effigy Supervisor's
 implementation amendments are distinct. Sources: Queue-held effigy#510 brief,
 “Owner ruling on configuration-only recreation (2026-10-31)” and its subsequent
@@ -890,12 +894,16 @@ Evidence: `effigy#1161` spike on macOS 27.2.1 arm64 with `apple/container`
 `01a5cc08-425d-455b-bcde-9891fd681fe5`, lane `native-containers`.
 
 Defer an Apple Containers backend after the 1.7.1 spike. Model A, one Apple
-container per service, fits `EnvironmentBackend` cleanly: exact-ID JSON
-inventory, labels, `image inspect`, isolated per-stack networks, about 6 s
-teardown, 962 MB idle across three VMs, 11.4 s cold start and 7.4 s warm
-restart. It is the preferred shape if this is revisited. Model B, one project
-VM with guest-supervised `crun`, is rejected: `container machine` cannot mount
-checkouts outside `$HOME` (`-v` and `-p` are unavailable), while running
+container per service, supported exact-ID JSON inventory, labels, `image inspect`
+and isolated per-stack networks. The spike measured about 6 s teardown, 962 MB
+idle across three VMs, 11.4 s cold start and 7.4 s warm restart. Model A remains
+the preferred shape if this is revisited. The spike predates the retirement of
+`EnvironmentBackend`. The current backend selection boundary is described in
+[contract 053 §6](contracts/053-environment-reconciler-contract.md#6-backend-seam).
+
+Model B, one project VM with guest-supervised `crun`, is rejected because
+`container machine` cannot mount checkouts outside `$HOME` (`-v` and `-p` are
+unavailable), while running
 `crun` in a `container run` VM requires maintaining a custom runtime,
 `CAP_SYS_ADMIN` and `CAP_SYS_RESOURCE`, has broken `crun exec`, lacks child
 memory cgroup caps (`EIO`), and idles at 1,518 MB with 1.08 GB of unreclaimed

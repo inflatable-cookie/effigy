@@ -937,7 +937,7 @@ fn backup_start_fault_retains_partial_owner_with_same_sentinel() {
 }
 
 #[test]
-fn after_commit_fault_preserves_same_env_sentinel_for_readback() {
+fn after_commit_fault_preserves_same_env_sentinel_for_cleanup() {
     let home = effigy_test_support::short_tempdir("lf-").unwrap();
     let cx = super::super::tests::context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
@@ -966,46 +966,6 @@ fn after_commit_fault_preserves_same_env_sentinel_for_readback() {
     let fired = crate::fault::fired();
     crate::fault::arm(None);
     let exact = run.sentinel.as_ref().map(|lease| lease.identity.clone());
-    let readback = run.inspect_workspace_lifecycle();
-    let saved_sentinel: Option<String> = run
-        .store
-        .conn()
-        .query_row(
-            "SELECT sentinel_identity FROM runs WHERE run_id=?1",
-            [run.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    run.store
-        .conn()
-        .execute(
-            "UPDATE runs SET sentinel_identity=NULL WHERE run_id=?1",
-            [run.id.to_string()],
-        )
-        .unwrap();
-    let mismatch = run.inspect_workspace_lifecycle();
-    run.store
-        .conn()
-        .execute(
-            "UPDATE runs SET sentinel_identity=?2 WHERE run_id=?1",
-            rusqlite::params![run.id.to_string(), saved_sentinel],
-        )
-        .unwrap();
-    run.store
-        .conn()
-        .execute(
-            "UPDATE runs SET generation=generation+1 WHERE run_id=?1",
-            [run.id.to_string()],
-        )
-        .unwrap();
-    let wrong_generation = run.inspect_workspace_lifecycle();
-    run.store
-        .conn()
-        .execute(
-            "UPDATE runs SET generation=generation-1 WHERE run_id=?1",
-            [run.id.to_string()],
-        )
-        .unwrap();
     let retained = run.sentinel.as_ref().map(|lease| lease.identity.clone());
     let poisoned = run.can_effect().is_err();
     let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
@@ -1013,17 +973,8 @@ fn after_commit_fault_preserves_same_env_sentinel_for_readback() {
     assert!(fired, "the post-commit lifecycle fault must fire");
     assert!(exact.is_some());
     assert_eq!(retained, exact);
-    assert!(mismatch.is_err(), "missing sentinel identity must refuse");
-    assert!(
-        wrong_generation.is_err(),
-        "run generation mismatch must refuse"
-    );
-    assert!(poisoned, "readback alone must not restore effect authority");
+    assert!(poisoned, "an ambiguous commit must poison the run");
     assert!(cleanup.is_ok(), "the same Env Run must remain recoverable");
-    assert!(
-        readback.is_ok(),
-        "same-lease lifecycle readback must be available"
-    );
 }
 #[test]
 fn descriptor_closes_once_after_closed_commit_before_gate_release() {

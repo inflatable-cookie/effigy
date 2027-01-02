@@ -1410,7 +1410,9 @@ bring-up performs teardown.
 
 For automation, `up --detach --json` includes the selected backend,
 environment record, persistent named volume dispositions and Barge lease
-evidence. Check `barge_lease.status` and, for a lease, its `lease_id`,
+evidence. The retired container creation fields were
+`environment.creation_unproven`, `environment.created_container_ids` and
+`environment.creation_image_identities`. Check `barge_lease.status` and, for a lease, its `lease_id`,
 `revision`, `owner`, `fresh`, `borrowed` and `held` fields alongside
 `environment.record.retention` and `environment.record.holders`. Check
 `volumes` for each declared persistent named volume (`name`, `service`,

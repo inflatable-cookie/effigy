@@ -10,7 +10,6 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::Instant;
 
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::store::BackendMetadata;
@@ -147,13 +146,6 @@ impl BackendSelection {
         format!("{}: {}", self.label(), self.reason.describe())
     }
 
-    /// The adapter that targets exactly this selection.
-    pub fn adapter(&self) -> Box<dyn EnvironmentBackend> {
-        Box::new(ComposeBackend {
-            selection: self.clone(),
-        })
-    }
-
     /// The program and arguments for one Compose invocation on this backend.
     pub fn compose_invocation(
         &self,
@@ -286,225 +278,6 @@ pub struct Workload {
     /// Host sources of bind mounts: ownership evidence for pre-label stacks.
     #[serde(default)]
     pub binds: Vec<String>,
-    /// The image field the engine reports for the container (`Image`): the
-    /// immutable image id on Docker, and the resolved reference where an
-    /// engine reports only that (effigy#510).
-    #[serde(default)]
-    pub image: String,
-    /// The image reference the container was created from (`Config.Image`).
-    #[serde(default)]
-    pub image_reference: String,
-}
-
-/// The seam every engine adapter implements. Applying and stopping run
-/// through the caller's effect closure, so an adapter only observes.
-pub trait EnvironmentBackend {
-    fn selection(&self) -> &BackendSelection;
-    /// Exact-identity inventory of one Compose project, including stopped rows,
-    /// supervised by the caller's one absolute deadline,
-    /// so a runtime that stops answering fails the read instead of holding the
-    /// environment gate open (effigy#510).
-    fn inventory_until(
-        &mut self,
-        workdir: &Path,
-        project: &str,
-        deadline: Instant,
-    ) -> Observed<Vec<Workload>> {
-        let _ = (workdir, project, deadline);
-        Observed::Unknown(UnknownReason::ToolUnavailable(
-            "this backend cannot bound project inventory to a deadline".to_owned(),
-        ))
-    }
-    /// The exact image id `reference` resolves to in this backend's own image
-    /// table, read under the caller's absolute deadline (effigy#510).
-    ///
-    /// A render declares an image *reference*; the engine's image table is the
-    /// authority for its current lookup, not the actual image of an existing
-    /// reference-only container. Only a new ID created in this gate may infer
-    /// that lookup as its resolved image identity; attached reference-only rows
-    /// retain reference/config-hash evidence without an actual image-ID claim. `Verified` carries the engine's own id; `Absent` and
-    /// `Unknown` refuse the window rather than fall back to the reference alone.
-    fn image_id_until(
-        &mut self,
-        workdir: &Path,
-        reference: &str,
-        deadline: Instant,
-    ) -> Observed<String> {
-        let _ = (workdir, reference, deadline);
-        Observed::Unknown(UnknownReason::ToolUnavailable(
-            "this backend cannot bound image inspection to a deadline".to_owned(),
-        ))
-    }
-
-    /// Compose's own hashes for the ordered frozen files, on the caller deadline.
-    /// Required only for an attached reference-only container: a current tag
-    /// lookup is not evidence of the image that container was created from.
-    fn service_config_hashes_until(
-        &mut self,
-        workdir: &Path,
-        project: &str,
-        files: &[std::path::PathBuf],
-        deadline: Instant,
-    ) -> Observed<std::collections::BTreeMap<String, String>> {
-        let _ = (workdir, project, files, deadline);
-        Observed::Unknown(UnknownReason::ToolUnavailable(
-            "this backend cannot observe frozen Compose config hashes".into(),
-        ))
-    }
-
-    /// The exact containers these full ids name, read back for verification
-    /// (effigy#510). Each requested id must answer exactly one row; a missing,
-    /// duplicated or unexpected row is `Unknown`, because a partial answer
-    /// cannot say what one create returned.
-    fn containers_by_id(&mut self, workdir: &Path, ids: &[String]) -> Observed<Vec<Workload>> {
-        let _ = (workdir, ids);
-        Observed::Unknown(UnknownReason::ToolUnavailable(
-            "this backend adapter cannot read containers back by id".to_owned(),
-        ))
-    }
-}
-
-/// Compose observations use the selected engine and exact context.
-struct ComposeBackend {
-    selection: BackendSelection,
-}
-
-impl EnvironmentBackend for ComposeBackend {
-    fn selection(&self) -> &BackendSelection {
-        &self.selection
-    }
-    fn inventory_until(
-        &mut self,
-        workdir: &Path,
-        project: &str,
-        deadline: Instant,
-    ) -> Observed<Vec<Workload>> {
-        inventory_until(&self.selection, workdir, project, Some(deadline))
-    }
-    fn image_id_until(
-        &mut self,
-        workdir: &Path,
-        reference: &str,
-        deadline: Instant,
-    ) -> Observed<String> {
-        image_id_until(&self.selection, workdir, reference, Some(deadline))
-    }
-    fn service_config_hashes_until(
-        &mut self,
-        workdir: &Path,
-        project: &str,
-        files: &[std::path::PathBuf],
-        deadline: Instant,
-    ) -> Observed<std::collections::BTreeMap<String, String>> {
-        service_config_hashes_until(&self.selection, workdir, project, files, deadline)
-    }
-    fn containers_by_id(&mut self, workdir: &Path, ids: &[String]) -> Observed<Vec<Workload>> {
-        containers_by_id(&self.selection, workdir, ids)
-    }
-}
-
-/// The exact containers `ids` name, one row each.
-fn containers_by_id(
-    selection: &BackendSelection,
-    workdir: &Path,
-    ids: &[String],
-) -> Observed<Vec<Workload>> {
-    if ids.is_empty() {
-        return Verified::rows(Vec::new(), "backend created ids");
-    }
-    if let Err(reason) = unique_ids(ids) {
-        return Observed::Unknown(UnknownReason::Inconsistent(reason));
-    }
-    let mut inspect = vec![OsString::from("inspect")];
-    inspect.extend(ids.iter().map(OsString::from));
-    let (program, args) = runtime_invocation(selection, &inspect);
-    match capture(workdir, &program, &args, "inspect by id", None) {
-        Ok(output) => match parse_inspect(&output.stdout).and_then(|rows| exact_id_rows(ids, rows))
-        {
-            Ok(rows) => Verified::rows(rows, "backend inspect by id"),
-            Err(reason) => Observed::Unknown(UnknownReason::Inconsistent(reason)),
-        },
-        Err(error) => Observed::Unknown(read_reason("inspect by id", error)),
-    }
-}
-
-fn image_id_until(
-    selection: &BackendSelection,
-    workdir: &Path,
-    reference: &str,
-    deadline: Option<Instant>,
-) -> Observed<String> {
-    let args = ["image", "inspect", reference].map(OsString::from);
-    let (program, args) = runtime_invocation(selection, &args);
-    match capture(workdir, &program, &args, "inspect image", deadline) {
-        Ok(output) => match parse_image_inspect(&output.stdout) {
-            Ok(id) => Verified::value(id, "backend image inspect"),
-            Err(reason) => Observed::Unknown(UnknownReason::Inconsistent(reason)),
-        },
-        Err(error) => Observed::Unknown(read_reason("inspect image", error)),
-    }
-}
-
-fn service_config_hashes_until(
-    selection: &BackendSelection,
-    workdir: &Path,
-    project: &str,
-    files: &[std::path::PathBuf],
-    deadline: Instant,
-) -> Observed<std::collections::BTreeMap<String, String>> {
-    if files.is_empty() {
-        return Observed::Unknown(UnknownReason::Inconsistent(
-            "no frozen Compose files for config-hash observation".into(),
-        ));
-    }
-    let mut args: Vec<OsString> = vec!["compose".into(), "--project-name".into(), project.into()];
-    for file in files {
-        args.extend(["-f".into(), file.as_os_str().to_owned()]);
-    }
-    args.extend(["config".into(), "--hash".into(), "*".into()]);
-    let (program, args) = match selection.compose_invocation(&args) {
-        Ok(invocation) => invocation,
-        Err(error) => return Observed::Unknown(UnknownReason::Inconsistent(error.to_string())),
-    };
-    match capture(
-        workdir,
-        &program,
-        &args,
-        "frozen Compose config hashes",
-        Some(deadline),
-    ) {
-        Ok(output) => match parse_config_hashes(&output.stdout) {
-            Ok(hashes) => Verified::value(hashes, "frozen Compose config hashes"),
-            Err(error) => Observed::Unknown(UnknownReason::Inconsistent(error)),
-        },
-        Err(error) => Observed::Unknown(read_reason("frozen Compose config hashes", error)),
-    }
-}
-
-pub(crate) fn parse_config_hashes(
-    bytes: &[u8],
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    let mut hashes = std::collections::BTreeMap::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 2
-            || fields[1].len() != 64
-            || !fields[1].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err("Compose config hash is not one service and one full hash".into());
-        }
-        if hashes
-            .insert(fields[0].to_owned(), fields[1].to_ascii_lowercase())
-            .is_some()
-        {
-            return Err("Compose config hash repeats a service".into());
-        }
-    }
-    if hashes.is_empty() {
-        return Err("Compose config hash listing is empty".into());
-    }
-    Ok(hashes)
 }
 
 /// A small constructor for the one evidence line every exact backend read
@@ -577,67 +350,14 @@ pub(crate) fn full_container_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// The exact image id a value spells, or `None` when it is not one.
-///
-/// An image id is the engine's own `sha256:` and sixty-four hexadecimal
-/// digits. A bare sixty-four-digit spelling is normalised to the `sha256:`
-/// form; a short id, a reference or an empty value is not an image id, and
-/// nothing here treats a mutable reference as one.
-pub(crate) fn exact_image_id(value: &str) -> Option<String> {
-    let value = value.trim();
-    let digits = value.strip_prefix("sha256:").unwrap_or(value);
-    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(format!("sha256:{}", digits.to_ascii_lowercase()))
-}
-
-/// Parses `docker image inspect` / `nerdctl image inspect` JSON into the one
-/// exact image id it answers for the inspected reference. Empty, multiple or
-/// non-id answers are refused: the receipt binds an id, never a guess.
-pub(crate) fn parse_image_inspect(bytes: &[u8]) -> Result<String, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Row {
-        id: String,
-    }
-    let rows: Vec<Row> = serde_json::from_slice(bytes)
-        .map_err(|error| format!("unparsable image inspect: {error}"))?;
-    let [row] = rows.as_slice() else {
-        return Err(format!(
-            "the image inspect answered {} images where one reference names exactly one",
-            rows.len()
-        ));
-    };
-    exact_image_id(&row.id).ok_or_else(|| {
-        format!(
-            "the image inspect reported `{}`, which is not an image id",
-            row.id
-        )
-    })
-}
-
-fn inventory(
+pub(super) fn inventory(
     selection: &BackendSelection,
     workdir: &Path,
     project: &str,
-) -> Observed<Vec<Workload>> {
-    inventory_until(selection, workdir, project, None)
-}
-
-/// [`inventory`] under the caller's one absolute deadline (effigy#510): the
-/// listing and the inspect of its rows are supervised by the same deadline, so
-/// a runtime that stops answering reports a timeout instead of holding the
-/// caller.
-fn inventory_until(
-    selection: &BackendSelection,
-    workdir: &Path,
-    project: &str,
-    deadline: Option<Instant>,
 ) -> Observed<Vec<Workload>> {
     let ps = project_container_list_args(project);
     let (program, args) = runtime_invocation(selection, &ps);
-    let ids = match capture(workdir, &program, &args, "list project", deadline) {
+    let ids = match capture(workdir, &program, &args, "list project") {
         Ok(output) => String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
@@ -661,31 +381,26 @@ fn inventory_until(
     let mut inspect = vec![OsString::from("inspect")];
     inspect.extend(ids.iter().map(OsString::from));
     let (program, args) = runtime_invocation(selection, &inspect);
-    match capture(workdir, &program, &args, "inspect project", deadline) {
+    match capture(workdir, &program, &args, "inspect project") {
         Ok(output) => {
             match parse_inspect(&output.stdout).and_then(|rows| exact_id_rows(&ids, rows)) {
                 Ok(rows) => {
                     let (program, args) = runtime_invocation(selection, &ps);
-                    let closing = match capture(
-                        workdir,
-                        &program,
-                        &args,
-                        "recheck project membership",
-                        deadline,
-                    ) {
-                        Ok(output) => String::from_utf8_lossy(&output.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>(),
-                        Err(error) => {
-                            return Observed::Unknown(read_reason(
-                                "recheck project membership",
-                                error,
-                            ))
-                        }
-                    };
+                    let closing =
+                        match capture(workdir, &program, &args, "recheck project membership") {
+                            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>(),
+                            Err(error) => {
+                                return Observed::Unknown(read_reason(
+                                    "recheck project membership",
+                                    error,
+                                ))
+                            }
+                        };
                     if unique_ids(&closing).is_err()
                         || ids
                             .iter()
@@ -720,14 +435,11 @@ fn project_container_list_args(project: &str) -> [OsString; 7] {
     .map(OsString::from)
 }
 
-/// One backend read on the caller's deadline, or unbounded when the caller set
-/// none (the ordinary inventory).
 fn capture(
     workdir: &Path,
     program: &std::ffi::OsStr,
     args: &[OsString],
     label: &str,
-    deadline: Option<Instant>,
 ) -> Result<std::process::Output, crate::exec::ContainerExecError> {
     if args.windows(2).any(|pair| {
         (pair[0] == "--context" || pair[0] == "--profile" || pair[0] == "--host")
@@ -741,12 +453,7 @@ fn capture(
             ),
         });
     }
-    match deadline {
-        Some(deadline) => {
-            crate::exec::run_backend_invocation_until(workdir, program, args, label, &[], deadline)
-        }
-        None => crate::exec::run_backend_invocation(workdir, program, args, label, &[]),
-    }
+    crate::exec::run_backend_invocation(workdir, program, args, label, &[])
 }
 
 /// Why a backend read could not be taken. A read that timed out says so and
@@ -838,7 +545,7 @@ pub(super) fn project_has_no_resources(
     project: &str,
 ) -> bool {
     let (program, args) = runtime_invocation(selection, &project_container_list_args(project));
-    capture(workdir, &program, &args, "list project", None)
+    capture(workdir, &program, &args, "list project")
         .is_ok_and(|output| non_empty_lines(&output.stdout) == 0)
         && [
             ("network", COMPOSE_PROJECT_LABEL),
@@ -871,7 +578,7 @@ fn count_project_rows(
     ]
     .map(OsString::from);
     let (program, args) = runtime_invocation(selection, &args);
-    let output = capture(workdir, &program, &args, "list project rows", None)?;
+    let output = capture(workdir, &program, &args, "list project rows")?;
     Ok(non_empty_lines(&output.stdout))
 }
 
@@ -946,10 +653,6 @@ pub fn parse_inspect(bytes: &[u8]) -> Result<Vec<Workload>, String> {
     struct Row {
         id: String,
         name: String,
-        /// The image id (Docker) or resolved reference (nerdctl) the container
-        /// runs, and the reference it was created from.
-        #[serde(default)]
-        image: String,
         state: State,
         config: Config,
         #[serde(default)]
@@ -973,9 +676,6 @@ pub fn parse_inspect(bytes: &[u8]) -> Result<Vec<Workload>, String> {
     struct Config {
         #[serde(default)]
         labels: Option<std::collections::BTreeMap<String, String>>,
-        /// The image reference the container was created from.
-        #[serde(default)]
-        image: String,
     }
     let rows: Vec<Row> =
         serde_json::from_slice(bytes).map_err(|error| format!("unparsable inspect: {error}"))?;
@@ -986,8 +686,6 @@ pub fn parse_inspect(bytes: &[u8]) -> Result<Vec<Workload>, String> {
             name: row.name.trim_start_matches('/').to_owned(),
             running: row.state.running,
             labels: row.config.labels.unwrap_or_default(),
-            image: row.image,
-            image_reference: row.config.image,
             binds: row
                 .mounts
                 .into_iter()
@@ -1000,77 +698,7 @@ pub fn parse_inspect(bytes: &[u8]) -> Result<Vec<Workload>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        exact_id_rows, exact_image_id, non_empty_lines, parse_config_hashes, parse_image_inspect,
-        unique_ids, ProjectResources, Workload,
-    };
-
-    #[test]
-    fn compose_config_hashes_are_complete_named_full_hashes_without_duplicates() {
-        let hash = "d".repeat(64);
-        assert_eq!(
-            parse_config_hashes(format!("app {hash}\n").as_bytes()).unwrap()["app"],
-            hash
-        );
-        for invalid in [
-            String::new(),
-            "app short".into(),
-            format!("app {hash} extra"),
-            format!("app {hash}\napp {hash}\n"),
-        ] {
-            assert!(parse_config_hashes(invalid.as_bytes()).is_err());
-        }
-    }
-
-    /// An image id is the engine's `sha256:` and sixty-four hex digits; a short
-    /// id, a reference or an empty value is not one, and the bare spelling is
-    /// normalised rather than refused.
-    #[test]
-    fn an_image_id_is_exactly_one_image_id() {
-        let digits = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            exact_image_id(&format!("sha256:{digits}")),
-            Some(format!("sha256:{digits}"))
-        );
-        assert_eq!(exact_image_id(digits), Some(format!("sha256:{digits}")));
-        assert_eq!(
-            exact_image_id(&format!("  sha256:{}  ", digits.to_uppercase())),
-            Some(format!("sha256:{digits}"))
-        );
-        for value in [
-            "",
-            "postgres:16",
-            "0123456789abcdef",
-            &format!("sha256:{digits}0"),
-            "sha256:zz",
-        ] {
-            assert_eq!(exact_image_id(value), None, "{value}");
-        }
-    }
-
-    /// An image inspect is exact or it is nothing: one image row carrying an
-    /// exact image id.
-    #[test]
-    fn an_image_inspect_must_answer_exactly_one_image_id() {
-        let digits = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            parse_image_inspect(format!(r#"[{{"Id": "sha256:{digits}"}}]"#).as_bytes()),
-            Ok(format!("sha256:{digits}"))
-        );
-        for malformed in [
-            "[]".to_owned(),
-            format!(r#"[{{"Id": "sha256:{digits}"}}, {{"Id": "sha256:{digits}"}}]"#),
-            r#"[{"Id": "alpine:3.19"}]"#.to_owned(),
-            r#"[{"Id": "0123456789abcdef"}]"#.to_owned(),
-            "not json".to_owned(),
-            String::new(),
-        ] {
-            assert!(
-                parse_image_inspect(malformed.as_bytes()).is_err(),
-                "{malformed}"
-            );
-        }
-    }
+    use super::{exact_id_rows, non_empty_lines, unique_ids, ProjectResources, Workload};
 
     fn row(name: &str, id: &str, project: &str) -> Workload {
         Workload {
@@ -1081,8 +709,6 @@ mod tests {
                 .into_iter()
                 .collect(),
             binds: Vec::new(),
-            image: format!("sha256:{}", "a".repeat(64)),
-            image_reference: "fixture:latest".to_owned(),
         }
     }
 

@@ -85,13 +85,6 @@ prepare their missing parent directories inside the same verified guest and
 operation budget before replacement; creating immutable object directories does
 not establish the legacy entry or binary-selector directories.
 
-Nerdctl may inspect a container's digest-pinned image as a local tag. For a new
-full container ID in the guarded creation window, that observed spelling must
-independently resolve to the same config ID as the frozen rendered reference.
-The receipt records reference-resolution evidence, without claiming a container
-image ID. Reobservation checks both mappings again; an attached alias, changed
-resolution or unknown lookup refuses. Docker retains its container-ID comparison.
-
 A retained artifact builder keeps its strict ownership/capability witness across
 build phases. Each reinspection uses that operation's caller deadline unchanged;
 the initial inventory deadline is not a lifetime limit for a later source probe,
