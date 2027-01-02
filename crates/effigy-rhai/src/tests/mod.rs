@@ -22,13 +22,12 @@ mod git;
 mod host_surface;
 mod previous_binary_preservation;
 mod prompt;
+mod retired_modules;
 mod runtime;
-mod scan_retirement;
 mod script_policy;
 mod secrets;
 mod semver;
 mod signal;
-mod storage_retirement;
 mod string_values;
 mod utility;
 

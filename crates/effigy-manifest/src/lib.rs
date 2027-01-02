@@ -970,272 +970,201 @@ impl ManifestDefer {
 }
 
 #[cfg(test)]
-mod target_host_validation_tests {
+mod validation_tests {
     use super::*;
 
-    fn parse(text: &str) -> TaskManifest {
-        toml::from_str(text).expect("parse manifest")
+    /// One manifest and what validating it must say. An empty `expect` means
+    /// the manifest is accepted; otherwise every fragment must appear in the
+    /// refusal. The label names the row in every failure.
+    struct Case {
+        label: &'static str,
+        manifest: String,
+        expect: Vec<String>,
     }
 
-    fn err(manifest: &TaskManifest) -> String {
-        match manifest.validate(Path::new("/tmp/effigy.toml")) {
-            Ok(_) => panic!("expected validation error"),
-            Err(error) => error.to_string(),
+    fn rejects(label: &'static str, manifest: impl Into<String>, expect: &[&str]) -> Case {
+        Case {
+            label,
+            manifest: manifest.into(),
+            expect: expect
+                .iter()
+                .map(|fragment| (*fragment).to_owned())
+                .collect(),
         }
     }
 
-    #[test]
-    fn defaults_with_service_and_target_host_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-domains = ["a.test"]
-domain_defaults = { service = "tunnel", target_host = "127.0.0.1:8080" }
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(
-            detail.contains("declares both `service` and `target_host`"),
-            "got: {detail}"
-        );
+    fn accepts(label: &'static str, manifest: impl Into<String>) -> Case {
+        rejects(label, manifest, &[])
     }
 
-    #[test]
-    fn route_with_service_and_target_host_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-routes = [{ domain = "a.test", service = "tunnel", target_host = "127.0.0.1:8080" }]
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(
-            detail.contains("declares both `service` and `target_host`"),
-            "got: {detail}"
-        );
-    }
-
-    #[test]
-    fn target_host_must_be_host_colon_port() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-routes = [{ domain = "a.test", target_host = "127.0.0.1" }]
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(
-            detail.contains("must be in `host:port` form"),
-            "got: {detail}"
-        );
-    }
-
-    #[test]
-    fn target_host_port_must_be_u16() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-routes = [{ domain = "a.test", target_host = "127.0.0.1:99999" }]
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(detail.contains("does not parse as u16"), "got: {detail}");
-    }
-
-    #[test]
-    fn valid_target_host_passes() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-base_domain = "acme.test"
-domains = ["a.test"]
-domain_defaults = { tls = true, target_host = "127.0.0.1:8080" }
-"#,
-        );
-        manifest
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("expected valid manifest");
-    }
-
-    #[test]
-    fn dns_base_domain_must_contain_at_least_two_labels() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-base_domain = "localhost"
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(
-            detail.contains("base_domain must contain at least two labels"),
-            "got: {detail}"
-        );
-    }
-
-    #[test]
-    fn route_domain_rejects_path_characters() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-routes = [{ domain = "../escape", target_host = "127.0.0.1:8080" }]
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(detail.contains("contains an empty label"), "got: {detail}");
-    }
-
-    #[test]
-    fn sugar_domain_rejects_leading_dash_label() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[containers.web.dns]
-domains = ["-bad.example.test"]
-domain_defaults = { tls = true, target_host = "127.0.0.1:8080" }
-"#,
-        );
-        let detail = err(&manifest);
-        assert!(detail.contains("starts or ends with `-`"), "got: {detail}");
-    }
-}
-
-#[cfg(test)]
-mod host_process_validation_tests {
-    use super::*;
-
-    fn parse(text: &str) -> TaskManifest {
-        toml::from_str(text).expect("parse manifest")
-    }
-
-    fn err(manifest: &TaskManifest) -> String {
-        match manifest.validate(Path::new("/tmp/effigy.toml")) {
-            Ok(_) => panic!("expected validation error"),
-            Err(error) => error.to_string(),
+    fn check(cases: Vec<Case>) {
+        for case in cases {
+            let manifest: TaskManifest = toml::from_str(&case.manifest)
+                .unwrap_or_else(|error| panic!("{}: parse manifest: {error}", case.label));
+            let result = manifest.validate(Path::new("/tmp/effigy.toml"));
+            if case.expect.is_empty() {
+                result.unwrap_or_else(|error| {
+                    panic!("{}: expected a valid manifest, got: {error}", case.label)
+                });
+                continue;
+            }
+            let detail = match result {
+                Ok(_) => panic!("{}: expected a validation error", case.label),
+                Err(error) => error.to_string(),
+            };
+            for fragment in &case.expect {
+                assert!(
+                    detail.contains(fragment.as_str()),
+                    "{}: expected `{fragment}`, got: {detail}",
+                    case.label
+                );
+            }
         }
     }
 
-    #[test]
-    fn host_process_with_empty_name_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
+    const WEB: &str = "[containers.web]\nprimary_service = \"app\"\n\n";
 
-[[containers.web.host_processes]]
-name = ""
-run = "echo ok"
-"#,
-        );
-        assert!(err(&manifest).contains("name is empty"));
+    fn dns(body: &str) -> String {
+        format!("{WEB}[containers.web.dns]\n{body}\n")
+    }
+
+    fn host_process(body: &str) -> String {
+        format!("{WEB}[[containers.web.host_processes]]\n{body}\n")
+    }
+
+    fn listener(body: &str) -> String {
+        host_process(&format!(
+            "name = \"frontend\"\nrun = \"exec ./start-frontend\"\n\n[containers.web.host_processes.listener]\n{body}"
+        ))
     }
 
     #[test]
-    fn host_process_with_bad_name_chars_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "tunnel/bad"
-run = "echo ok"
-"#,
-        );
-        assert!(err(&manifest).contains("must contain only ASCII letters"));
+    fn dns_declarations_are_validated() {
+        check(vec![
+            rejects(
+                "defaults declare service and target_host",
+                dns(
+                    "domains = [\"a.test\"]\ndomain_defaults = { service = \"tunnel\", target_host = \"127.0.0.1:8080\" }",
+                ),
+                &["declares both `service` and `target_host`"],
+            ),
+            rejects(
+                "route declares service and target_host",
+                dns(
+                    "routes = [{ domain = \"a.test\", service = \"tunnel\", target_host = \"127.0.0.1:8080\" }]",
+                ),
+                &["declares both `service` and `target_host`"],
+            ),
+            rejects(
+                "target_host without a port",
+                dns("routes = [{ domain = \"a.test\", target_host = \"127.0.0.1\" }]"),
+                &["must be in `host:port` form"],
+            ),
+            rejects(
+                "target_host port above u16",
+                dns("routes = [{ domain = \"a.test\", target_host = \"127.0.0.1:99999\" }]"),
+                &["does not parse as u16"],
+            ),
+            rejects(
+                "single-label base_domain",
+                dns("base_domain = \"localhost\""),
+                &["base_domain must contain at least two labels"],
+            ),
+            rejects(
+                "route domain with path characters",
+                dns("routes = [{ domain = \"../escape\", target_host = \"127.0.0.1:8080\" }]"),
+                &["contains an empty label"],
+            ),
+            rejects(
+                "sugar domain with a leading dash label",
+                dns(
+                    "domains = [\"-bad.example.test\"]\ndomain_defaults = { tls = true, target_host = \"127.0.0.1:8080\" }",
+                ),
+                &["starts or ends with `-`"],
+            ),
+            accepts(
+                "valid target_host",
+                dns(
+                    "base_domain = \"acme.test\"\ndomains = [\"a.test\"]\ndomain_defaults = { tls = true, target_host = \"127.0.0.1:8080\" }",
+                ),
+            ),
+        ]);
     }
 
     #[test]
-    fn host_process_with_duplicate_name_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "tunnel"
-run = "echo ok"
-
-[[containers.web.host_processes]]
-name = "tunnel"
-run = "echo ok"
-"#,
+    fn host_process_declarations_are_validated() {
+        let cycle = host_process(
+            "name = \"one\"\nrun = \"exec ./one\"\ndepends_on = [\"two\"]\n\n[containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\nreadiness = { path = \"/health\" }\nroute = { domain = \"one.example.test\" }\n\n[[containers.web.host_processes]]\nname = \"two\"\nrun = \"exec ./two\"\ndepends_on = [\"one\"]\n\n[containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\nreadiness = { path = \"/health\" }\nroute = { domain = \"two.example.test\" }",
         );
-        assert!(err(&manifest).contains("duplicate name"));
-    }
-
-    #[test]
-    fn host_process_with_empty_run_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "tunnel"
-run = "   "
-"#,
-        );
-        assert!(err(&manifest).contains("run is empty"));
-    }
-
-    #[test]
-    fn host_process_with_unknown_signal_is_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "tunnel"
-run = "echo ok"
-shutdown_signal = "SIGUSR2"
-"#,
-        );
-        assert!(err(&manifest).contains("must be one of"));
-    }
-
-    #[test]
-    fn valid_host_process_passes() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "tunnel"
-run = "autossh -L 0.0.0.0:8080:127.0.0.1:80 bastion"
-restart = "always"
-restart_delay_ms = 2500
-shutdown_signal = "SIGTERM"
-shutdown_grace_secs = 10
-"#,
-        );
-        manifest
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("expected valid manifest");
+        check(vec![
+            rejects(
+                "empty name",
+                host_process("name = \"\"\nrun = \"echo ok\""),
+                &["name is empty"],
+            ),
+            rejects(
+                "name with bad characters",
+                host_process("name = \"tunnel/bad\"\nrun = \"echo ok\""),
+                &["must contain only ASCII letters"],
+            ),
+            rejects(
+                "duplicate name",
+                format!(
+                    "{}{}",
+                    host_process("name = \"tunnel\"\nrun = \"echo ok\""),
+                    "[[containers.web.host_processes]]\nname = \"tunnel\"\nrun = \"echo ok\"\n"
+                ),
+                &["duplicate name"],
+            ),
+            rejects(
+                "empty run",
+                host_process("name = \"tunnel\"\nrun = \"   \""),
+                &["run is empty"],
+            ),
+            rejects(
+                "unknown shutdown signal",
+                host_process("name = \"tunnel\"\nrun = \"echo ok\"\nshutdown_signal = \"SIGUSR2\""),
+                &["must be one of"],
+            ),
+            rejects(
+                "listener bound off loopback",
+                listener(
+                    "bind = \"0.0.0.0:4173\"\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\n\n[containers.web.host_processes.listener.route]\ndomain = \"frontend.example.test\"",
+                ),
+                &["unprivileged loopback address"],
+            ),
+            rejects(
+                "listener readiness path is not an HTTP path",
+                listener(
+                    "bind = \"127.0.0.1:4173\"\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health status=200\"\n\n[containers.web.host_processes.listener.route]\ndomain = \"frontend.example.test\"",
+                ),
+                &["absolute HTTP path"],
+            ),
+            rejects(
+                "listener readiness timeout above the bound",
+                listener(
+                    "bind = \"127.0.0.1:4173\"\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\ntimeout_secs = 3601\n\n[containers.web.host_processes.listener.route]\ndomain = \"frontend.example.test\"",
+                ),
+                &["timeout_secs from 1 through 3600"],
+            ),
+            rejects("listener dependency cycle", cycle, &["dependency cycle"]),
+            accepts(
+                "full host process",
+                host_process(
+                    "name = \"tunnel\"\nrun = \"autossh -L 0.0.0.0:8080:127.0.0.1:80 bastion\"\nrestart = \"always\"\nrestart_delay_ms = 2500\nshutdown_signal = \"SIGTERM\"\nshutdown_grace_secs = 10",
+                ),
+            ),
+            accepts(
+                "dynamic listener bind, readiness and dependent process",
+                format!(
+                    "{}{}",
+                    listener(
+                        "bind = \"127.0.0.1:0\"\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 204\ntimeout_secs = 30\n\n[containers.web.host_processes.listener.route]\ndomain = \"frontend.example.test\"\ntls = true"
+                    ),
+                    "\n[[containers.web.host_processes]]\nname = \"consumer\"\nrun = \"exec ./consume\"\ndepends_on = [\"frontend\"]\n"
+                ),
+            ),
+        ]);
     }
 
     #[test]
@@ -1252,154 +1181,6 @@ shutdown_grace_secs = 10
         );
         for other in ["\"optional\"", "\"\"", "true", "[\"database_url\"]"] {
             assert!(process(&format!("secrets = {other}")).is_err(), "{other}");
-        }
-    }
-
-    #[test]
-    fn managed_host_listener_dynamic_bind_and_readiness_pass() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "frontend"
-run = "exec ./start-frontend"
-
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:0"
-
-[containers.web.host_processes.listener.readiness]
-path = "/health"
-status = 204
-timeout_secs = 30
-
-[containers.web.host_processes.listener.route]
-domain = "frontend.example.test"
-tls = true
-
-[[containers.web.host_processes]]
-name = "consumer"
-run = "exec ./consume"
-depends_on = ["frontend"]
-"#,
-        );
-        manifest
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("valid listener and dependency declarations");
-    }
-
-    #[test]
-    fn managed_host_listener_rejects_non_loopback_bind_and_bad_path() {
-        let non_loopback = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "frontend"
-run = "exec ./start-frontend"
-
-[containers.web.host_processes.listener]
-bind = "0.0.0.0:4173"
-
-[containers.web.host_processes.listener.readiness]
-path = "/health"
-
-[containers.web.host_processes.listener.route]
-domain = "frontend.example.test"
-"#,
-        );
-        assert!(err(&non_loopback).contains("unprivileged loopback address"));
-
-        let bad_path = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "frontend"
-run = "exec ./start-frontend"
-
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:4173"
-
-[containers.web.host_processes.listener.readiness]
-path = "/health status=200"
-
-[containers.web.host_processes.listener.route]
-domain = "frontend.example.test"
-"#,
-        );
-        assert!(err(&bad_path).contains("absolute HTTP path"));
-
-        let unbounded_timeout = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "frontend"
-run = "exec ./start-frontend"
-
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:4173"
-
-[containers.web.host_processes.listener.readiness]
-path = "/health"
-timeout_secs = 3601
-
-[containers.web.host_processes.listener.route]
-domain = "frontend.example.test"
-"#,
-        );
-        assert!(err(&unbounded_timeout).contains("timeout_secs from 1 through 3600"));
-    }
-
-    #[test]
-    fn managed_host_listener_dependency_cycles_are_rejected() {
-        let manifest = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-
-[[containers.web.host_processes]]
-name = "one"
-run = "exec ./one"
-depends_on = ["two"]
-
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:0"
-readiness = { path = "/health" }
-route = { domain = "one.example.test" }
-
-[[containers.web.host_processes]]
-name = "two"
-run = "exec ./two"
-depends_on = ["one"]
-
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:0"
-readiness = { path = "/health" }
-route = { domain = "two.example.test" }
-"#,
-        );
-        assert!(err(&manifest).contains("dependency cycle"));
-    }
-}
-
-#[cfg(test)]
-mod container_data_from_validation_tests {
-    use super::*;
-
-    fn parse(text: &str) -> TaskManifest {
-        toml::from_str(text).expect("parse manifest")
-    }
-
-    fn err(manifest: &TaskManifest) -> String {
-        match manifest.validate(Path::new("/tmp/effigy.toml")) {
-            Ok(_) => panic!("expected validation error"),
-            Err(error) => error.to_string(),
         }
     }
 
@@ -1425,158 +1206,111 @@ catalog = "postgres"
     }
 
     #[test]
-    fn valid_data_from_pair_is_accepted() {
-        parse(&valid_pair())
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("valid data_from pair");
+    fn container_data_from_declarations_are_validated() {
+        check(vec![
+            accepts("valid data_from pair", valid_pair()),
+            rejects(
+                "unknown data_from target lists the available names",
+                valid_pair().replace("data_from = \"dev\"", "data_from = \"missing\""),
+                &["unknown container environment", "`dev`"],
+            ),
+            rejects(
+                "data_from names the environment itself",
+                valid_pair().replace("data_from = \"dev\"", "data_from = \"hybrid\""),
+                &["cannot name the environment itself"],
+            ),
+            rejects(
+                "chained data_from",
+                format!(
+                    "{}\n[containers.chain]\nprimary_service = \"app\"\ndata_from = \"hybrid\"\n\n[containers.chain.services.db]\ncatalog = \"postgres\"\n",
+                    valid_pair()
+                ),
+                &["would chain through"],
+            ),
+            // Both environments resolve to the same effective driver, so the
+            // explicit declaration stays valid. Only `ManifestContainerDriver`
+            // variants that can diverge can produce a mismatch refusal.
+            accepts(
+                "explicit matching driver",
+                valid_pair().replace(
+                    "[containers.hybrid]\nprimary_service",
+                    "[containers.hybrid]\ndriver = \"colima\"\nprimary_service",
+                ),
+            ),
+            rejects(
+                "blank data_from",
+                valid_pair().replace("data_from = \"dev\"", "data_from = \" \""),
+                &["must name another container environment"],
+            ),
+            rejects(
+                "data_from with share_runtime_identity",
+                valid_pair().replace(
+                    "[containers.hybrid]\nprimary_service = \"app\"",
+                    "[containers.hybrid]\nprimary_service = \"app\"\nshare_runtime_identity = true",
+                ),
+                &["share_runtime_identity"],
+            ),
+            rejects(
+                "checkout_scoped_identity with share_runtime_identity",
+                valid_pair().replace(
+                    "[containers.dev]\nprimary_service = \"app\"",
+                    "[containers.dev]\nprimary_service = \"app\"\nshare_runtime_identity = true\ncheckout_scoped_identity = true",
+                ),
+                &["checkout_scoped_identity", "share_runtime_identity"],
+            ),
+            rejects(
+                "same-name services with different catalogs",
+                valid_pair().replace(
+                    "[containers.hybrid.services.db]\ncatalog = \"postgres\"",
+                    "[containers.hybrid.services.db]\ncatalog = \"mariadb\"",
+                ),
+                &["cannot reconcile service `db`"],
+            ),
+        ]);
+    }
+
+    fn described(description: &str) -> String {
+        format!("[tasks.demo]\ndescription = \"{description}\"\nrun = \"printf demo\"\n")
     }
 
     #[test]
-    fn unknown_data_from_target_is_rejected_with_available_names() {
-        let mut manifest = valid_pair();
-        manifest = manifest.replace("data_from = \"dev\"", "data_from = \"missing\"");
-        let error = err(&parse(&manifest));
-        assert!(error.contains("unknown container environment"), "{error}");
-        assert!(error.contains("`dev`"), "{error}");
-    }
-
-    #[test]
-    fn self_referencing_data_from_is_rejected() {
-        let manifest = valid_pair().replace("data_from = \"dev\"", "data_from = \"hybrid\"");
-        let error = err(&parse(&manifest));
-        assert!(
-            error.contains("cannot name the environment itself"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn chained_data_from_is_rejected() {
-        let manifest = format!(
-            "{}\n[containers.chain]\nprimary_service = \"app\"\ndata_from = \"hybrid\"\n\n[containers.chain.services.db]\ncatalog = \"postgres\"\n",
-            valid_pair()
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("would chain through"), "{error}");
-    }
-
-    #[test]
-    fn explicit_matching_driver_is_accepted() {
-        let manifest = valid_pair().replace(
-            "[containers.hybrid]\nprimary_service",
-            "[containers.hybrid]\ndriver = \"colima\"\nprimary_service",
-        );
-        // Both environments resolve to the same effective driver, so the
-        // explicit declaration stays valid. Only `ManifestContainerDriver`
-        // variants that can diverge can produce a mismatch refusal.
-        parse(&manifest)
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("matching explicit driver");
-    }
-
-    #[test]
-    fn empty_data_from_value_is_rejected() {
-        let manifest = valid_pair().replace("data_from = \"dev\"", "data_from = \" \"");
-        let error = err(&parse(&manifest));
-        assert!(
-            error.contains("must name another container environment"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn data_from_with_share_runtime_identity_is_rejected() {
-        let manifest = valid_pair().replace(
-            "[containers.hybrid]\nprimary_service = \"app\"",
-            "[containers.hybrid]\nprimary_service = \"app\"\nshare_runtime_identity = true",
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("share_runtime_identity"), "{error}");
-    }
-
-    #[test]
-    fn checkout_scoped_identity_with_shared_identity_is_rejected() {
-        let manifest = valid_pair().replace(
-            "[containers.dev]\nprimary_service = \"app\"",
-            "[containers.dev]\nprimary_service = \"app\"\nshare_runtime_identity = true\ncheckout_scoped_identity = true",
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("checkout_scoped_identity"), "{error}");
-        assert!(error.contains("share_runtime_identity"), "{error}");
-    }
-
-    #[test]
-    fn conflicting_same_name_service_catalogs_are_rejected() {
-        let manifest = valid_pair().replace(
-            "[containers.hybrid.services.db]\ncatalog = \"postgres\"",
-            "[containers.hybrid.services.db]\ncatalog = \"mariadb\"",
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("cannot reconcile service `db`"), "{error}");
-    }
-}
-
-#[cfg(test)]
-mod task_description_validation_tests {
-    use super::{TaskManifest, TASK_DESCRIPTION_MAX_CHARS};
-    use std::path::Path;
-
-    fn error_for(text: &str) -> String {
-        let manifest: TaskManifest = toml::from_str(text).expect("parse manifest");
-        manifest
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect_err("description must be refused")
-            .to_string()
-    }
-
-    #[test]
-    fn an_empty_description_is_refused_with_the_fix() {
-        let detail = error_for("[tasks.demo]\ndescription = \"   \"\nrun = \"printf demo\"\n");
-        assert!(detail.contains("task `demo` description"), "{detail}");
-        assert!(
-            detail.contains("remove the key or write one line of context"),
-            "{detail}"
-        );
-    }
-
-    #[test]
-    fn a_multi_line_description_is_refused() {
-        let detail = error_for(
-            "[tasks.demo]\ndescription = \"first line\\nsecond line\"\nrun = \"printf demo\"\n",
-        );
-        assert!(
-            detail.contains("must be a single line"),
-            "a multi-line description must name the rule: {detail}"
-        );
-    }
-
-    #[test]
-    fn a_description_over_the_limit_names_the_length_and_limit() {
+    fn task_descriptions_are_validated() {
         let too_long = "x".repeat(TASK_DESCRIPTION_MAX_CHARS + 1);
-        let detail = error_for(&format!(
-            "[tasks.demo]\ndescription = \"{too_long}\"\nrun = \"printf demo\"\n"
-        ));
-        assert!(
-            detail.contains(&format!(
-                "{} characters; keep it to {} or fewer",
-                TASK_DESCRIPTION_MAX_CHARS + 1,
-                TASK_DESCRIPTION_MAX_CHARS
-            )),
-            "{detail}"
+        let length_and_limit = format!(
+            "{} characters; keep it to {} or fewer",
+            TASK_DESCRIPTION_MAX_CHARS + 1,
+            TASK_DESCRIPTION_MAX_CHARS
         );
+        check(vec![
+            rejects(
+                "empty description names the fix",
+                described("   "),
+                &[
+                    "task `demo` description",
+                    "remove the key or write one line of context",
+                ],
+            ),
+            rejects(
+                "multi-line description names the rule",
+                described("first line\\nsecond line"),
+                &["must be a single line"],
+            ),
+            rejects(
+                "description over the limit names the length and limit",
+                described(&too_long),
+                &[&length_and_limit],
+            ),
+            accepts(
+                "description at the limit, in multi-byte characters",
+                described(&"é".repeat(TASK_DESCRIPTION_MAX_CHARS)),
+            ),
+        ]);
     }
 
     #[test]
-    fn a_description_at_the_limit_and_a_unicode_one_are_accepted() {
+    fn a_description_at_the_limit_is_kept_verbatim() {
         let at_limit = "é".repeat(TASK_DESCRIPTION_MAX_CHARS);
-        let manifest: TaskManifest = toml::from_str(&format!(
-            "[tasks.demo]\ndescription = \"{at_limit}\"\nrun = \"printf demo\"\n"
-        ))
-        .expect("parse manifest");
-        manifest
-            .validate(Path::new("/tmp/effigy.toml"))
-            .expect("a 200-character description is accepted");
-
+        let manifest: TaskManifest = toml::from_str(&described(&at_limit)).expect("parse manifest");
         assert_eq!(
             manifest.tasks["demo"].description.as_deref(),
             Some(at_limit.as_str())

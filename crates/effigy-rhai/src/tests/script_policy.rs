@@ -65,149 +65,96 @@ fn host_log_message_leaves_plain_text_unchanged_without_color() {
     assert_eq!(rendered, "plain\n[warn] careful\n");
 }
 
+/// One rule over the first-party script inventory. `violates` gets the
+/// repo-relative path and the script text.
+struct ScriptRule {
+    label: &'static str,
+    message: &'static str,
+    violates: Box<dyn Fn(&str, &str) -> bool>,
+}
+
 #[test]
-fn first_party_rhai_scripts_do_not_recursively_invoke_effigy() {
+fn first_party_rhai_scripts_follow_the_script_rules() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("repo root")
         .to_path_buf();
+    let module_call = regex::Regex::new(
+        r"\b(?:time|path|fs|process|http|json|toml|str|regex|random|search|config|task|container|scan|docs|deploy|system|demo|changelog|cache|gateway|bundle|service|catalog|doctor|contracts|unlock|test|effigy)\.[A-Za-z_][A-Za-z0-9_]*\s*\(",
+    )
+    .expect("module regex");
+    let rules = [
+        ScriptRule {
+            label: "no recursive effigy",
+            message: "first-party Rhai scripts must use typed host helpers instead of recursive Effigy escape hatches",
+            violates: Box::new(|_, contents| {
+                [
+                    "process::run(\"effigy\"",
+                    "process::run(`effigy`",
+                    "process::stream(\"effigy\"",
+                    "process::stream(`effigy`",
+                    "process::tee(\"effigy\"",
+                    "process::tee(`effigy`",
+                    "effigy::run(",
+                    "effigy::run_json(",
+                ]
+                .iter()
+                .any(|needle| contents.contains(needle))
+            }),
+        },
+        ScriptRule {
+            label: "process calls allowlisted",
+            message: "first-party Rhai process helper usage must be explicitly allowlisted or replaced with typed host helpers",
+            violates: Box::new(|relative, contents| {
+                ["process::run(", "process::stream(", "process::tee("]
+                    .iter()
+                    .any(|needle| contents.contains(needle))
+                    && !allowed_first_party_process_script(relative, contents)
+            }),
+        },
+        ScriptRule {
+            label: "container commands use exec::run",
+            message: "first-party Rhai scripts must use exec::run(..., #{ run_in: \"container\", ... }) for container commands",
+            violates: Box::new(|_, contents| contents.contains("container::exec(")),
+        },
+        ScriptRule {
+            label: "no module dot calls",
+            message: "first-party Rhai scripts must use `module::func(...)` syntax, not `module.func(...)`",
+            violates: Box::new(move |_, contents| {
+                module_call.is_match(&strip_rhai_string_literals(contents))
+            }),
+        },
+    ];
+
     let scripts = collect_rhai_scripts(&repo_root);
     assert!(
         !scripts.is_empty(),
         "first-party Rhai script inventory is empty"
     );
-    let mut violations = Vec::new();
+    let mut violations = vec![Vec::new(); rules.len()];
     for script in scripts {
         let contents = fs::read_to_string(&script).expect("read script");
-        if contents.contains("process::run(\"effigy\"")
-            || contents.contains("process::run(`effigy`")
-            || contents.contains("process::stream(\"effigy\"")
-            || contents.contains("process::stream(`effigy`")
-            || contents.contains("process::tee(\"effigy\"")
-            || contents.contains("process::tee(`effigy`")
-            || contents.contains("effigy::run(")
-            || contents.contains("effigy::run_json(")
-        {
-            violations.push(
-                script
-                    .strip_prefix(&repo_root)
-                    .unwrap_or(&script)
-                    .display()
-                    .to_string(),
-            );
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "first-party Rhai scripts must use typed host helpers instead of recursive Effigy escape hatches: {}",
-        violations.join(", ")
-    );
-}
-
-#[test]
-fn first_party_rhai_process_calls_are_allowlisted() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root")
-        .to_path_buf();
-    let scripts = collect_rhai_scripts(&repo_root);
-    let mut violations = Vec::new();
-    for script in scripts {
-        let contents = fs::read_to_string(&script).expect("read script");
-        if !contents.contains("process::run(")
-            && !contents.contains("process::stream(")
-            && !contents.contains("process::tee(")
-        {
-            continue;
-        }
         let relative = script
             .strip_prefix(&repo_root)
             .unwrap_or(&script)
             .display()
             .to_string();
-        if !allowed_first_party_process_script(&relative, &contents) {
-            violations.push(relative);
+        for (rule, found) in rules.iter().zip(&mut violations) {
+            if (rule.violates)(&relative, &contents) {
+                found.push(relative.clone());
+            }
         }
     }
-
-    assert!(
-        violations.is_empty(),
-        "first-party Rhai process helper usage must be explicitly allowlisted or replaced with typed host helpers: {}",
-        violations.join(", ")
-    );
-}
-
-#[test]
-fn first_party_rhai_scripts_use_exec_run_for_container_commands() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root")
-        .to_path_buf();
-    let scripts = collect_rhai_scripts(&repo_root);
-    assert!(
-        !scripts.is_empty(),
-        "first-party Rhai script inventory is empty"
-    );
-    let mut violations = Vec::new();
-    for script in scripts {
-        let contents = fs::read_to_string(&script).expect("read script");
-        if contents.contains("container::exec(") {
-            violations.push(
-                script
-                    .strip_prefix(&repo_root)
-                    .unwrap_or(&script)
-                    .display()
-                    .to_string(),
-            );
-        }
+    for (rule, found) in rules.iter().zip(&violations) {
+        assert!(
+            found.is_empty(),
+            "{}: {}: {}",
+            rule.label,
+            rule.message,
+            found.join(", ")
+        );
     }
-
-    assert!(
-        violations.is_empty(),
-        "first-party Rhai scripts must use exec::run(..., #{{ run_in: \"container\", ... }}) for container commands: {}",
-        violations.join(", ")
-    );
-}
-
-#[test]
-fn first_party_rhai_scripts_do_not_use_legacy_module_dot_calls() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root")
-        .to_path_buf();
-    let scripts = collect_rhai_scripts(&repo_root);
-    assert!(
-        !scripts.is_empty(),
-        "first-party Rhai script inventory is empty"
-    );
-    let mut violations = Vec::new();
-    let module_call = regex::Regex::new(
-        r"\b(?:time|path|fs|process|http|json|toml|str|regex|random|search|config|task|container|scan|docs|deploy|system|demo|changelog|cache|gateway|bundle|service|catalog|doctor|contracts|unlock|test|effigy)\.[A-Za-z_][A-Za-z0-9_]*\s*\(",
-    )
-    .expect("module regex");
-    for script in scripts {
-        let contents = fs::read_to_string(&script).expect("read script");
-        if module_call.is_match(&strip_rhai_string_literals(&contents)) {
-            violations.push(
-                script
-                    .strip_prefix(&repo_root)
-                    .unwrap_or(&script)
-                    .display()
-                    .to_string(),
-            );
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "first-party Rhai scripts must use `module::func(...)` syntax, not `module.func(...)`: {}",
-        violations.join(", ")
-    );
 }
 
 #[test]
