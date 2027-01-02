@@ -74,7 +74,9 @@ under the same time budget.
 Its [fixture receipt](../../../scripts/release/secret-audit-allowlist.tsv)
 records exact path, rule and SHA-256 line exemptions with their source evidence.
 The hash covers line bytes without the newline; every matching line must be
-listed, in both tree and history scans. The cache key includes that receipt,
+listed, in both tree and history scans. A row stays until the next release tag,
+even when its fixture is deleted, because the history scan still covers the
+commit that held it. The cache key includes that receipt,
 the rules and both commits. Reports identify paths, rules, line numbers, hashes
 and history commits without values. The
 fixture dispositions are recorded in
