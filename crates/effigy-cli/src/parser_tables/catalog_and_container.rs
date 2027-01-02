@@ -117,11 +117,7 @@ fn parse_container_action_first_and_named_forms_parse_identically() {
     for (args, subcommand) in cases {
         assert_eq!(
             parse_command(args.iter().map(|arg| (*arg).to_owned())).expect("parse should succeed"),
-            Command::Container(ContainerArgs {
-                subcommand: subcommand.clone(),
-                repo_override: None,
-                output_json: true,
-            }),
+            container(subcommand.clone(), None, true),
             "{args:?}"
         );
     }
@@ -180,6 +176,10 @@ fn parse_named_container_data_seed_is_rejected() {
     assert!(err
         .to_string()
         .contains("`effigy container web data seed` is not supported"));
+}
+
+fn container(subcommand: ContainerSubcommand, repo_override: Option<PathBuf>, output_json: bool) -> Command {
+    Command::Container(ContainerArgs { subcommand, repo_override, output_json })
 }
 
 #[test]
@@ -278,19 +278,11 @@ fn container_argv_parses() {
         ),
         (
             &["container", "hosts", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Hosts { name: None },
-                repo_override: None,
-                output_json: true,
-            }),
+            container(ContainerSubcommand::Hosts { name: None }, None, true),
         ),
         (
             &["container", "scope", "--repo", "/tmp/repo", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Scope,
-                repo_override: Some(std::path::PathBuf::from("/tmp/repo")),
-                output_json: true,
-            }),
+            container(ContainerSubcommand::Scope, Some(std::path::PathBuf::from("/tmp/repo")), true),
         ),
         (
             &[
@@ -301,65 +293,48 @@ fn container_argv_parses() {
                 "--yes",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Retire {
+            container(ContainerSubcommand::Retire {
                     name: None,
                     scope: Some("abcdef0123456789abcdef0123456789".to_owned()),
                     dead: false,
                     worktree: false,
                     keep_data: false,
                     yes: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "retire", "--dead", "--yes"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Retire {
+            container(ContainerSubcommand::Retire {
                     name: None,
                     scope: None,
                     dead: true,
                     worktree: false,
                     keep_data: false,
                     yes: true,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "retire", "--worktree", "--yes", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Retire {
+            container(ContainerSubcommand::Retire {
                     name: None,
                     scope: None,
                     dead: false,
                     worktree: true,
                     keep_data: false,
                     yes: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "status", "--global", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Status {
+            container(ContainerSubcommand::Status {
                     name: None,
                     system: None,
                     global: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "down", "--global", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Down {
+            container(ContainerSubcommand::Down {
                     name: None,
                     system: None,
                     global: true,
@@ -369,15 +344,11 @@ fn container_argv_parses() {
                     no_vm_cache_drop: false,
                     expect_lease_id: None,
                     expect_lease_revision: None,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "down", "--no-vm-cache-drop", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Down {
+            container(ContainerSubcommand::Down {
                     name: None,
                     system: None,
                     global: false,
@@ -387,15 +358,11 @@ fn container_argv_parses() {
                     no_vm_cache_drop: true,
                     expect_lease_id: None,
                     expect_lease_revision: None,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "web", "down", "--no-vm-cache-drop"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Down {
+            container(ContainerSubcommand::Down {
                     name: Some("web".to_owned()),
                     system: None,
                     global: false,
@@ -405,15 +372,11 @@ fn container_argv_parses() {
                     no_vm_cache_drop: true,
                     expect_lease_id: None,
                     expect_lease_revision: None,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "down", "--global", "--no-vm-cache-drop"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Down {
+            container(ContainerSubcommand::Down {
                     name: None,
                     system: None,
                     global: true,
@@ -423,10 +386,7 @@ fn container_argv_parses() {
                     no_vm_cache_drop: true,
                     expect_lease_id: None,
                     expect_lease_revision: None,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["defer", "--repo", "/tmp/demo", "--json", "prep", "--watch"],
@@ -442,39 +402,27 @@ fn container_argv_parses() {
         ),
         (
             &["container", "stats", "--global", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Stats { global: true },
-                repo_override: None,
-                output_json: true,
-            }),
+            container(ContainerSubcommand::Stats { global: true }, None, true),
         ),
         (
             &["container", "web", "reset", "--keep-data", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Reset {
+            container(ContainerSubcommand::Reset {
                     name: Some("web".to_owned()),
                     keep_data: true,
                     wipe_data: false,
                     yes: false,
                     no_vm_cache_drop: false,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "web", "reset", "--no-vm-cache-drop", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Reset {
+            container(ContainerSubcommand::Reset {
                     name: Some("web".to_owned()),
                     keep_data: false,
                     wipe_data: false,
                     yes: false,
                     no_vm_cache_drop: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -485,58 +433,42 @@ fn container_argv_parses() {
                 "--yes",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Reset {
+            container(ContainerSubcommand::Reset {
                     name: Some("web".to_owned()),
                     keep_data: false,
                     wipe_data: true,
                     yes: true,
                     no_vm_cache_drop: false,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "web", "data", "list", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::List,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "cache", "list", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::List {
                         global: false,
                         project: None,
                         kind: None,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "cache", "list", "--global"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::List {
                         global: true,
                         project: None,
                         kind: None,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -548,23 +480,18 @@ fn container_argv_parses() {
                 "--kind",
                 "rust-target",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::List {
                         global: true,
                         project: Some("acowtancy-dev".to_owned()),
                         kind: Some("rust-target".to_owned()),
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "cache", "prune", "--yes"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::Prune {
                         global: false,
@@ -572,15 +499,11 @@ fn container_argv_parses() {
                         project: None,
                         kind: None,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "cache", "prune", "--global", "--yes", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::Prune {
                         global: true,
@@ -588,10 +511,7 @@ fn container_argv_parses() {
                         project: None,
                         kind: None,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -604,8 +524,7 @@ fn container_argv_parses() {
                 "rust-target",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Cache {
+            container(ContainerSubcommand::Cache {
                     name: None,
                     subcommand: ContainerCacheSubcommand::Prune {
                         global: true,
@@ -613,20 +532,13 @@ fn container_argv_parses() {
                         project: Some("acowtancy-dev".to_owned()),
                         kind: Some("rust-target".to_owned()),
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "profile", "status"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::Status { profile: None },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -639,17 +551,13 @@ fn container_argv_parses() {
                 "180",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::Recreate {
                         profile: Some("effigy".to_owned()),
                         disk_gib: Some(180),
                         yes: true,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -660,15 +568,11 @@ fn container_argv_parses() {
                 "effigy",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::PruneHealthPidFiles {
                         profile: Some("effigy".to_owned()),
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -679,70 +583,50 @@ fn container_argv_parses() {
                 "effigy",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::Purge {
                         profile: Some("effigy".to_owned()),
                         yes: true,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "profile", "resize", "--profile", "effigy"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::Resize {
                         profile: Some("effigy".to_owned()),
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "volume", "list", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::List {
                         global: false,
                         orphans: false,
                         dormant: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "volume", "list", "--dormant", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::List {
                         global: false,
                         orphans: false,
                         dormant: true,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "volume", "list", "--global"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::List {
                         global: true,
                         orphans: false,
                         dormant: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -753,17 +637,13 @@ fn container_argv_parses() {
                 "--orphans",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::List {
                         global: true,
                         orphans: true,
                         dormant: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -774,18 +654,14 @@ fn container_argv_parses() {
                 "--yes",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::Prune {
                         global: false,
                         yes: true,
                         orphans: false,
                         dormant: true,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -796,18 +672,14 @@ fn container_argv_parses() {
                 "--orphans",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Volume {
+            container(ContainerSubcommand::Volume {
                     subcommand: ContainerVolumeSubcommand::Prune {
                         global: true,
                         yes: true,
                         orphans: true,
                         dormant: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -819,17 +691,13 @@ fn container_argv_parses() {
                 "./backup.tar.gz",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::Export {
                         volume: "fixture-web-dev-db-data".to_owned(),
                         path: PathBuf::from("./backup.tar.gz"),
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -840,8 +708,7 @@ fn container_argv_parses() {
                 "./latest.sql",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Dump {
                         db_dumps: vec![ContainerDbDumpInput {
@@ -850,15 +717,11 @@ fn container_argv_parses() {
                         }],
                         push: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "data", "dump", "--db-dump", "legacy_mysql"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Dump {
                         db_dumps: vec![ContainerDbDumpInput {
@@ -867,10 +730,7 @@ fn container_argv_parses() {
                         }],
                         push: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -881,8 +741,7 @@ fn container_argv_parses() {
                 "acowtancy=./acowtancy.sql",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Dump {
                         db_dumps: vec![
@@ -897,10 +756,7 @@ fn container_argv_parses() {
                         ],
                         push: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -911,8 +767,7 @@ fn container_argv_parses() {
                 "--db-dump",
                 "app=./app.sql",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("stack".to_owned()),
                     subcommand: ContainerDataSubcommand::Dump {
                         db_dumps: vec![ContainerDbDumpInput {
@@ -921,10 +776,7 @@ fn container_argv_parses() {
                         }],
                         push: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -936,8 +788,7 @@ fn container_argv_parses() {
                 "--push",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Dump {
                         db_dumps: vec![ContainerDbDumpInput {
@@ -946,10 +797,7 @@ fn container_argv_parses() {
                         }],
                         push: true,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -961,31 +809,23 @@ fn container_argv_parses() {
                 "demo",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Up {
+            container(ContainerSubcommand::Up {
                     name: None,
                     system: Some("dev".to_owned()),
                     attach: false,
                     detach: false,
                     no_vm_cache_drop: false,
                     require_fresh_volumes: false,
-                },
-                repo_override: Some(PathBuf::from("demo")),
-                output_json: true,
-            }),
+                }, Some(PathBuf::from("demo")), true),
         ),
         (
             &["container", "logs", "--system", "dev", "--follow"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Logs {
+            container(ContainerSubcommand::Logs {
                     name: None,
                     system: Some("dev".to_owned()),
                     service: None,
                     follow: true,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -996,18 +836,14 @@ fn container_argv_parses() {
                 "--detach",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Up {
+            container(ContainerSubcommand::Up {
                     name: None,
                     system: None,
                     attach: false,
                     detach: true,
                     no_vm_cache_drop: false,
                     require_fresh_volumes: false,
-                },
-                repo_override: Some(PathBuf::from("/tmp/repo")),
-                output_json: true,
-            }),
+                }, Some(PathBuf::from("/tmp/repo")), true),
         ),
         (
             &[
@@ -1019,16 +855,12 @@ fn container_argv_parses() {
                 "--follow",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Logs {
+            container(ContainerSubcommand::Logs {
                     name: Some("web".to_owned()),
                     system: None,
                     service: Some("db".to_owned()),
                     follow: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -1040,16 +872,12 @@ fn container_argv_parses() {
                 "--command",
                 "php artisan tinker",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Shell {
+            container(ContainerSubcommand::Shell {
                     name: Some("web".to_owned()),
                     service: None,
                     command: Some("php artisan tinker".to_owned()),
                     bounded: None,
-                },
-                repo_override: Some(PathBuf::from("/tmp/repo")),
-                output_json: false,
-            }),
+                }, Some(PathBuf::from("/tmp/repo")), false),
         ),
         (
             &[
@@ -1061,15 +889,11 @@ fn container_argv_parses() {
                 "--repo",
                 "demo",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::Repair {
                         system: Some("dev".to_owned()),
                     },
-                },
-                repo_override: Some(PathBuf::from("demo")),
-                output_json: false,
-            }),
+                }, Some(PathBuf::from("demo")), false),
         ),
         (
             &[
@@ -1081,15 +905,11 @@ fn container_argv_parses() {
                 "--repo",
                 "demo",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Profile {
+            container(ContainerSubcommand::Profile {
                     subcommand: ContainerProfileSubcommand::ResetRuntime {
                         system: Some("dev".to_owned()),
                     },
-                },
-                repo_override: Some(PathBuf::from("demo")),
-                output_json: false,
-            }),
+                }, Some(PathBuf::from("demo")), false),
         ),
         (
             &["workspace", "admin", "--system", "dev", "--repo", "demo"],
@@ -1110,18 +930,14 @@ fn container_argv_parses() {
                 "./backup.tar.gz",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::Import {
                         volume: "fixture-web-dev-db-data".to_owned(),
                         path: PathBuf::from("./backup.tar.gz"),
                         yes: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -1133,40 +949,28 @@ fn container_argv_parses() {
                 "./backup.tar.gz",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::Import {
                         volume: "fixture-web-dev-db-data".to_owned(),
                         path: PathBuf::from("./backup.tar.gz"),
                         yes: true,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "web", "data", "pull-production", "--json"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::PullProduction { yes: false },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &["container", "web", "data", "pull-production", "--yes"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: Some("web".to_owned()),
                     subcommand: ContainerDataSubcommand::PullProduction { yes: true },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -1177,8 +981,7 @@ fn container_argv_parses() {
                 "./latest.sql",
                 "--json",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Seed {
                         db_seeds: vec![BootstrapDbSeedInput {
@@ -1188,10 +991,7 @@ fn container_argv_parses() {
                         no_prompt: false,
                         yes: false,
                     },
-                },
-                repo_override: None,
-                output_json: true,
-            }),
+                }, None, true),
         ),
         (
             &[
@@ -1205,8 +1005,7 @@ fn container_argv_parses() {
                 "--no-prompt",
                 "--yes",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Seed {
                         db_seeds: vec![
@@ -1222,10 +1021,7 @@ fn container_argv_parses() {
                         no_prompt: true,
                         yes: true,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &[
@@ -1235,8 +1031,7 @@ fn container_argv_parses() {
                 "--db-seed",
                 "app=oci://ghcr.io/acme/private-data:uat",
             ],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Seed {
                         db_seeds: vec![BootstrapDbSeedInput {
@@ -1246,15 +1041,11 @@ fn container_argv_parses() {
                         no_prompt: false,
                         yes: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
         (
             &["container", "data", "seed", "--db-seed", "legacy_mysql"],
-            Command::Container(ContainerArgs {
-                subcommand: ContainerSubcommand::Data {
+            container(ContainerSubcommand::Data {
                     name: None,
                     subcommand: ContainerDataSubcommand::Seed {
                         db_seeds: vec![BootstrapDbSeedInput {
@@ -1264,10 +1055,7 @@ fn container_argv_parses() {
                         no_prompt: false,
                         yes: false,
                     },
-                },
-                repo_override: None,
-                output_json: false,
-            }),
+                }, None, false),
         ),
     ];
     super::assert_rows(cases);
