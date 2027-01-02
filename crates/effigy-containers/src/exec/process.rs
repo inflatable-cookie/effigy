@@ -396,9 +396,10 @@ fn run_detached_command_controlled(
             error,
         })?;
     let mut offset = 0_u64;
+    let mut stop_settlement = None;
     let status = loop {
         if deadline.is_some_and(|until| Instant::now() >= until) {
-            let _ = terminate_child_process_tree(&mut child);
+            let settlement = terminate_child_process_tree(&mut child);
             let _ = child.wait();
             record.report_new_lines(&mut offset, on_line);
             let _ = record.retain_tail();
@@ -406,18 +407,28 @@ fn run_detached_command_controlled(
                 command: label.to_owned(),
                 code: None,
                 stdout: String::new(),
-                stderr: format!(
-                    "[effigy] command timed out; output retained at {}",
-                    record.path.display()
+                stderr: with_cleanup_detail(
+                    format!(
+                        "[effigy] command timed out; output retained at {}",
+                        record.path.display()
+                    ),
+                    settlement.err(),
                 ),
             });
         }
         if stop_requested.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            let _ = terminate_child_process_tree(&mut child);
-            break child.wait().map_err(|error| ContainerExecError::Launch {
-                command: label.to_owned(),
-                error,
-            })?;
+            let settlement = terminate_child_process_tree(&mut child);
+            let waited = match child.wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    return Err(ContainerExecError::Launch {
+                        command: label.to_owned(),
+                        error: io_with_cleanup(error, settlement.err()),
+                    })
+                }
+            };
+            stop_settlement = settlement.err();
+            break waited;
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -426,13 +437,16 @@ fn run_detached_command_controlled(
                 thread::sleep(Duration::from_millis(60));
             }
             Err(error) => {
-                if deadline.is_some() {
-                    let _ = terminate_child_process_tree(&mut child);
+                let cleanup = if deadline.is_some() || stop_requested.is_some() {
+                    let settlement = terminate_child_process_tree(&mut child);
                     let _ = child.wait();
-                }
+                    settlement.err()
+                } else {
+                    None
+                };
                 return Err(ContainerExecError::Launch {
                     command: label.to_owned(),
-                    error,
+                    error: io_with_cleanup(error, cleanup),
                 });
             }
         }
@@ -440,6 +454,22 @@ fn run_detached_command_controlled(
     // The last bytes may land after the child exits; report them once more.
     record.report_new_lines(&mut offset, on_line);
     let retained = record.retain_tail();
+    if let Some(error) = stop_settlement {
+        let stderr = if status.success() {
+            format!("[effigy] {error}")
+        } else {
+            format!(
+                "{}\n[effigy] {error}",
+                detached_failure(&record, status.code(), retained.err())
+            )
+        };
+        return Err(ContainerExecError::Failure {
+            command: label.to_owned(),
+            code: status.code(),
+            stdout: String::new(),
+            stderr,
+        });
+    }
     if !status.success() {
         return Err(ContainerExecError::Failure {
             command: label.to_owned(),
@@ -809,9 +839,9 @@ fn capture_child(
         .take()
         .ok_or_else(|| std::io::Error::other("capture stderr missing"))?;
     if let Err(error) = make_nonblocking(&stdout).and_then(|()| make_nonblocking(&stderr)) {
-        let _ = terminate_child_process_tree(&mut child);
+        let settlement = terminate_child_process_tree(&mut child);
         let _ = child.wait();
-        return Err(error);
+        return Err(io_with_cleanup(error, settlement.err()));
     }
     let retention_limit = if deadline.is_some() {
         CAPTURE_LIMIT
@@ -823,6 +853,7 @@ fn capture_child(
     let mut exited = None;
     let mut drain_deadline = None;
     let mut timed_out = false;
+    let mut termination = None;
     loop {
         if let Err(error) = drain_pipe(
             &mut stdout,
@@ -841,10 +872,16 @@ fn capture_child(
             )
         }) {
             if exited.is_none() {
-                let _ = terminate_child_process_tree(&mut child);
+                let settlement = terminate_child_process_tree(&mut child);
+                if let Some(error) = settlement.err() {
+                    termination = Some(match termination.take() {
+                        Some(earlier) => io_with_cleanup(earlier, Some(error)),
+                        None => error,
+                    });
+                }
             }
             let _ = child.wait();
-            return Err(error);
+            return Err(io_with_cleanup(error, termination.take()));
         }
         if exited.is_none() {
             match child.try_wait() {
@@ -853,25 +890,32 @@ fn capture_child(
                     drain_deadline = Some(Instant::now() + eof_grace);
                 }
                 Ok(None) if deadline.is_some_and(|deadline| capture_deadline_now() >= deadline) => {
-                    let _ = terminate_child_process_tree(&mut child);
-                    exited = Some(child.wait()?);
+                    let settlement = terminate_child_process_tree(&mut child);
+                    termination = settlement.err();
+                    exited = Some(match child.wait() {
+                        Ok(status) => status,
+                        Err(error) => return Err(io_with_cleanup(error, termination.take())),
+                    });
                     drain_deadline = Some(Instant::now() + eof_grace);
                     timed_out = true;
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = terminate_child_process_tree(&mut child);
+                    let settlement = terminate_child_process_tree(&mut child);
                     let _ = child.wait();
-                    return Err(error);
+                    return Err(io_with_cleanup(error, settlement.err()));
                 }
             }
         }
         if let Some(status) = exited {
             if out_eof && err_eof {
                 if timed_out {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "owned capture child terminated and reaped; stdout/stderr EOF verified",
+                    return Err(io_with_cleanup(
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "owned capture child terminated and reaped; stdout/stderr EOF verified",
+                        ),
+                        termination.take(),
                     ));
                 }
                 if overflow {
@@ -886,7 +930,10 @@ fn capture_child(
                 });
             }
             if drain_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "capture unavailable: child exited but inherited pipe EOF was not verified; writer provenance and settlement unknown"));
+                return Err(io_with_cleanup(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "capture unavailable: child exited but inherited pipe EOF was not verified; writer provenance and settlement unknown"),
+                    termination.take(),
+                ));
             }
         }
         thread::sleep(Duration::from_millis(5));
@@ -1197,27 +1244,35 @@ fn run_command_stream_with_timeout(
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
-                let _ = terminate_child_process_tree(&mut child);
-                let status = child.wait().map_err(|error| ContainerExecError::Launch {
-                    command: format!("{program} {}", args.join(" ")),
-                    error,
-                })?;
+                let settlement = terminate_child_process_tree(&mut child);
+                let status = match child.wait() {
+                    Ok(status) => status,
+                    Err(error) => {
+                        return Err(ContainerExecError::Launch {
+                            command: format!("{program} {}", args.join(" ")),
+                            error: io_with_cleanup(error, settlement.err()),
+                        })
+                    }
+                };
                 return Err(ContainerExecError::Failure {
                     command: label.to_owned(),
                     code: status.code(),
                     stdout: String::new(),
-                    stderr: format!(
-                        "[effigy] `{label}` timed out after {} while streaming output directly to the terminal",
-                        format_timeout_duration(timeout)
+                    stderr: with_cleanup_detail(
+                        format!(
+                            "[effigy] `{label}` timed out after {} while streaming output directly to the terminal",
+                            format_timeout_duration(timeout)
+                        ),
+                        settlement.err(),
                     ),
                 });
             }
             Err(error) => {
-                let _ = terminate_child_process_tree(&mut child);
+                let settlement = terminate_child_process_tree(&mut child);
                 let _ = child.wait();
                 return Err(ContainerExecError::Launch {
                     command: format!("{program} {}", args.join(" ")),
-                    error,
+                    error: io_with_cleanup(error, settlement.err()),
                 });
             }
         }
@@ -1355,6 +1410,24 @@ fn spawn_stream_child(
     Ok((child, terminal))
 }
 
+/// Keep a caller's existing failure text unchanged when the group settled,
+/// and append the unconfirmed-settlement detail when it did not.
+fn with_cleanup_detail(detail: String, cleanup: Option<std::io::Error>) -> String {
+    match cleanup {
+        Some(error) => format!("{detail}\n[effigy] {error}"),
+        None => detail,
+    }
+}
+
+/// Same for an I/O error: preserve its kind (timeout callers depend on it) and
+/// append the cleanup failure only when settlement could not be confirmed.
+fn io_with_cleanup(error: std::io::Error, cleanup: Option<std::io::Error>) -> std::io::Error {
+    match cleanup {
+        Some(cleanup) => std::io::Error::new(error.kind(), format!("{error}; {cleanup}")),
+        None => error,
+    }
+}
+
 /// How long an owned group gets to stop after SIGTERM before force-stop, and
 /// how long the kernel gets to confirm the force-stop left no running member.
 #[cfg(unix)]
@@ -1392,13 +1465,20 @@ fn terminate_child_process_tree(child: &mut std::process::Child) -> std::io::Res
         match effigy_kernel::supervise::park::inventory_groups(&[pgid]) {
             Ok(inventory) if inventory.proved_empty() => return Ok(()),
             Ok(inventory) => {
+                let live = inventory
+                    .live_pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 last = if inventory.unproven {
-                    format!(
-                        "unproven members alongside live pids {:?}",
-                        inventory.live_pids
-                    )
+                    if live.is_empty() {
+                        "unproven members remain".to_owned()
+                    } else {
+                        format!("unproven members alongside live pids {live}")
+                    }
                 } else {
-                    format!("live members remain: {:?}", inventory.live_pids)
+                    format!("live members remain: {live}")
                 };
             }
             Err(error) => last = format!("group inventory failed: {error}"),
