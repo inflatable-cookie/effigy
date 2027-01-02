@@ -233,12 +233,7 @@ fn cli_release_help_includes_distribution_evidence_commands() {
 
 #[test]
 fn cli_container_help_is_command_specific() {
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("--help")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
+    let output = command_help("container");
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");

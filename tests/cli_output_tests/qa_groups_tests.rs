@@ -106,6 +106,19 @@ fn write_manifest(root: &Path, body: &str) {
     fs::write(root.join("effigy.toml"), body).expect("write manifest");
 }
 
+fn single_member_manifest(group: &str, task: &str, extra: &str) -> String {
+    format!(
+        r#"[qa.groups.{group}]
+lifecycle = "maintained"
+purpose = "Fixture"
+scope_policy = "advisory"
+proof_limits = ["none"]
+members = [{{ id = "m", kind = "test", surface = "published", task = "{task}", args = [], targets = ["workspace:root"], limits = ["nothing"] }}]
+{extra}
+"#
+    )
+}
+
 const GROUP_MANIFEST: &str = r#"
 [catalog]
 alias = "root"
@@ -1317,17 +1330,7 @@ include = ["fragment-a.toml", "fragment-b.toml"]
 #[test]
 fn unresolved_member_selectors_fail_before_any_run() {
     let root = temp_workspace("qa-groups-unresolved");
-    write_manifest(
-        &root,
-        r#"
-[qa.groups.broken]
-lifecycle = "maintained"
-purpose = "Missing selector"
-scope_policy = "advisory"
-proof_limits = ["none"]
-members = [{ id = "m", kind = "test", surface = "published", task = "ghost", args = [], targets = ["workspace:root"], limits = ["nothing"] }]
-"#,
-    );
+    write_manifest(&root, &single_member_manifest("broken", "ghost", r#""#));
     let output = run_effigy(&root, &["tasks", "qa-group", "run", "broken", "--plan"]);
     assert!(!output.status.success());
     let text = String::from_utf8_lossy(&output.stdout).to_string()
@@ -1341,17 +1344,13 @@ fn nested_heavy_reference_fails_the_plan_when_unresolvable() {
     let root = temp_workspace("qa-groups-nested-missing");
     write_manifest(
         &root,
-        r#"
-[qa.groups.broken-nested]
-lifecycle = "maintained"
-purpose = "Nested reference missing"
-scope_policy = "advisory"
-proof_limits = ["none"]
-members = [{ id = "m", kind = "test", surface = "published", task = "outer", args = [], targets = ["workspace:root"], limits = ["nothing"] }]
-
-[tasks.outer]
+        &single_member_manifest(
+            "broken-nested",
+            "outer",
+            r#"[tasks.outer]
 run = [{ task = "ghost-step" }]
 "#,
+        ),
     );
     let output = run_effigy(
         &root,
@@ -1374,21 +1373,17 @@ fn nested_heavy_reference_classifies_the_group_heavy() {
     let root = temp_workspace("qa-groups-nested-heavy");
     write_manifest(
         &root,
-        r#"
-[qa.groups.indirect]
-lifecycle = "maintained"
-purpose = "Nested heavy classification"
-scope_policy = "advisory"
-proof_limits = ["none"]
-members = [{ id = "m", kind = "test", surface = "published", task = "wrapper", args = [], targets = ["workspace:root"], limits = ["nothing"] }]
-
-[tasks.wrapper]
+        &single_member_manifest(
+            "indirect",
+            "wrapper",
+            r#"[tasks.wrapper]
 run = [{ task = "inner" }]
 
 [tasks.inner]
 admission = "heavy"
 run = "echo inner"
 "#,
+        ),
     );
     let payload = run_effigy_json(&root, &["tasks", "qa-group", "run", "indirect", "--plan"]);
     let body = &payload["result"];
