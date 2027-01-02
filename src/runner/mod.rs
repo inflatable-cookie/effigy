@@ -12,7 +12,6 @@ mod db_seed;
 mod db_services;
 mod defer_command;
 mod deferral;
-mod deps_command;
 mod docs_command;
 mod doctor_ports;
 mod embedded_runner;
@@ -75,7 +74,6 @@ pub(in crate::runner) use defer_command::run_defer;
 pub(crate) use deferral::{
     deferred_builtins_for_root, deferred_builtins_from_catalogs, root_manifest_declares_task,
 };
-pub(in crate::runner) use deps_command::run_deps;
 pub(in crate::runner) use docs_command::run_docs;
 pub use entrypoints::resolve_command_root;
 pub use error::RunnerError;

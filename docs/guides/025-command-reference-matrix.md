@@ -77,8 +77,6 @@ For narrative workflow guidance instead of lookup, start with:
 - Need to build deployment data (schema, seed, imported snapshots) in a defined
   order: declare ordinary tasks; [deployment data workflows](../knowledge/deployment-data-workflows.md)
   shows the simple form.
-- Need dependencies to resolve from a local Cargo or Bun checkout through
-  machine-local links, or through a committed Bun pin: use `effigy deps`.
 - Need to run tasks shipped by an installed skill against the current or an
   explicit consumer repo: use `effigy skill tasks` then `effigy skill run`.
 - Need documentation authority instead of a manual file hunt: start from
@@ -98,7 +96,7 @@ no new top-level built-in name, and leaves manifest selectors named `work`,
 | `effigy help repo` | `effigy scan`, `effigy docs`, `effigy contracts` |
 | `effigy help deliver` | `effigy state artifact`, `effigy deploy`, `effigy release`, `effigy bundle`, `effigy bootstrap` |
 | `effigy help extend` | `effigy skill`, `effigy rhai surface` |
-| `effigy help admin` | `effigy config`, `effigy deps`, `effigy secrets`, `effigy defer`, `effigy uninstall`, `effigy version`, `effigy config completion`, `effigy help` |
+| `effigy help admin` | `effigy config`, `effigy secrets`, `effigy defer`, `effigy uninstall`, `effigy version`, `effigy config completion`, `effigy help` |
 
 `effigy help <command>` renders the same panel as `effigy <command> --help`, so
 `effigy help docs` and `effigy docs --help` agree. That holds for every command
@@ -125,7 +123,6 @@ through the help route.
 | `effigy uninstall` | Plan or remove Effigy-owned local installation state | `--plan`, `--yes`, `--json` | command envelope with cleanup plan/result | `effigy uninstall --help` |
 | `effigy tasks` | List public tasks by group or inspect task status; `--all` and JSON include internal tasks, which still run by name | `status <SELECTOR>`, `status --all`, `--all`, `--task`, `--resolve`, `--repo`, `--json`, `--pretty true\|false` | `effigy.tasks.v1`, `effigy.tasks.filtered.v1` with `visibility`, `visibility_reason`, `group`; status schemas `effigy.tasks-status.v3`, `effigy.tasks-status-all.v3` | `016-task-routing-precedence.md`, `022-manifest-cookbook.md` |
 | `effigy skill` | List or execute one explicitly selected, isolated skill task catalog while a separate consumer repo owns runtime effects | `tasks`, `run`, `--path`, `--repo`, `--json`, `-- <ARGS>` | `effigy.skill.tasks.v1`, `effigy.skill.run.v1` | `021-quick-start-and-command-cookbook.md`, [`../contracts/042-external-skill-task-runner-contract.md`](../knowledge/contracts/042-external-skill-task-runner-contract.md) |
-| `effigy deps` | Inspect dependency state, manage machine-local Cargo and Bun links, and author committed Bun pins | `status [cargo\|bun]`; `link <cargo\|bun> <PATH> [--dry-run]`; `unlink <cargo\|bun> <PATH> [--dry-run]`; `pin bun <PATH> [--dry-run]`; `unpin bun <PATH> [--dry-run]`; `--repo`, `--json` | `effigy.deps.status.v1`, `effigy.deps.link.v1`, `effigy.deps.unlink.v1`, `effigy.deps.pin.v1` | [`077-local-dependency-linking.md`](077-local-dependency-linking.md) |
 | `effigy defer` | Run the configured `[defer]` fallback explicitly (same routing container semantics as selector-miss deferral) | `--repo`, `--json` | command envelope; payload follows the deferred execution path | `015-deferral-fallback-migration.md` |
 | `effigy service` | Inspect catalog sources and the source of each service, and extract baseline fragments into the project catalog | `list`, `extract`, `--repo`, `--dir`, `--json` | `effigy.service.list.v2`, `effigy.service.extract.v1` | [`067-catalog-services-reference.md`](067-catalog-services-reference.md), `063-container-system-guide.md` |
 | `effigy exec` | Run one ad-hoc command inside the manifest's default system workspace container; primary-service commands use its declared `workspace_user` and `workspace_home`, while non-console callers run without a TTY | `--repo`, `--service`, `--json` | exec commands render command-envelope JSON with exec payloads | `063-container-system-guide.md` |
@@ -184,8 +181,6 @@ effigy tasks status <SELECTOR> [--repo <PATH>] [--json]
 effigy tasks status --all [--repo <PATH>] [--json]
 effigy skill tasks --path <SKILL_DIR|EFFIGY_TOML> [--json]
 effigy skill run [--path <SKILL_DIR|EFFIGY_TOML>] <SELECTOR> [--repo <CONSUMER>] [--json] [--stdio passthrough] [-- <ARGS>]
-effigy deps [--repo <PATH>] [--json]
-effigy deps status [cargo|bun] [--repo <PATH>] [--json]
 effigy defer [--repo <PATH>] [--json] <REQUEST> [args...]
 effigy doctor [--repo <PATH>] [--fix] [--verbose] [--json]
 effigy doctor --deep [--catalog <ALIAS> | --all-catalogs]
@@ -386,15 +381,6 @@ Use the deeper guides for full surface detail. The main sharp edges here are:
   canonically escaping Rhai assets before task side effects
 - `skill run --stdio passthrough` gives the selected task raw
   stdin/stdout/stderr and its exit status, and cannot combine with `--json`
-- `deps` and `deps status` are the same read-only inspection path; manager
-  filtering is optional; `deps link cargo` applies the verified full closure
-  and `deps unlink cargo` proves committed-source and lock recovery; `deps
-  link bun` applies one explicit save-less full-closure link; `deps unlink bun`
-  removes exact local symlinks and releases only that consumer's claims,
-  including a named gone `--repo` checkout and the nested Bun roots that recorded
-  it;
-  `bun install` can drift a desired link, so inspect with status/doctor and
-  re-run the same link command to repair it
 - `exec` runs inside the manifest default system workspace container and
   defaults to that container's `primary_service` unless `--service` is
   supplied; primary-service commands use the declared `workspace_user` and

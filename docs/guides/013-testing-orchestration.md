@@ -278,9 +278,8 @@ lockfile that is already up to date:
 effigy test -p app-api --locked
 ```
 
-Use it whenever the checkout resolves sibling crates from local paths, for
-example while `effigy deps link cargo` is active, or when a planning checkout
-must stay clean. `--locked` fails with the resolver's diagnostic instead of
+Use it when the checkout must stay clean. `--locked` fails with the
+resolver's diagnostic instead of
 rewriting `Cargo.lock`, so read-only evidence collection cannot dirty the tree.
 An update that is genuinely wanted is a separate, reviewed change to the
 lockfile.
@@ -289,7 +288,7 @@ This repository routes the same guarantee through `test:focused`, which always
 passes `--locked`:
 
 ```sh
-effigy test:focused -p effigy-deps --lib -E 'test(cargo_unlink::tests::)'
+effigy test:focused -p effigy-cli --lib -E 'test(help)'
 ```
 
 ## Package Scope In Focused Runs
@@ -421,7 +420,6 @@ mount before milestone QA on this change.
 
 ## Related Guides
 
-- [`077-local-dependency-linking.md`](077-local-dependency-linking.md)
 - [`048-built-in-test-suite-lifecycle-and-env.md`](048-built-in-test-suite-lifecycle-and-env.md)
 - [`022-manifest-cookbook.md`](022-manifest-cookbook.md)
 - [`023-troubleshooting-and-failure-recipes.md`](023-troubleshooting-and-failure-recipes.md)

@@ -401,8 +401,10 @@ member without one against the hoisted root resolution, so a multi-version
 workspace needs no special handling. An installed copy that disagrees refuses
 the start and names the frozen install that fixes it (`bun install
 --frozen-lockfile`, `npm ci`, or `effigy bootstrap` when declared). A missing
-install, an unreadable lock format, and a machine-local `effigy deps link`
-package are not drift and never refuse here.
+install or an unreadable lock format leaves the check without a version to
+compare. A package whose own `node_modules` entry is a symlink to a directory
+outside the checkout is treated as a deliberate link. Links within the checkout,
+including Bun's isolated installs, are still checked.
 
 A managed session bound to this environment shows each host process as its own
 tab, in declaration order, with a status line and its live log, next to the

@@ -15,9 +15,9 @@ use crate::fake_containers::{
 };
 
 use super::support::{
-    git_commit_all, init_git_repo, parse_stdout_json, private_effigy_home, release_cargo_project,
-    run_cli_command, run_json_cli_command, run_json_cli_command_with_manifest,
-    run_json_task_success, temp_execution_workspace, temp_workspace, wait_for_path_exists,
+    parse_stdout_json, private_effigy_home, release_cargo_project, run_cli_command,
+    run_json_cli_command, run_json_cli_command_with_manifest, run_json_task_success,
+    temp_execution_workspace, temp_workspace, wait_for_path_exists,
     write_effigy_release_root_marker, write_fake_effigy_install_repo, write_release_changelog,
     write_release_manifest, FixtureCommandExt,
 };
@@ -817,12 +817,18 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     )
     .expect("write manifest");
 
-    let output = timed_out_doctor_leaves_no_child(
-        &pids,
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .args(["doctor", "--deep", "--repo"])
-            .arg(&root),
-    );
+    let doctor = |args: &[&str]| {
+        fs::write(&pids, "").expect("reset recorded child PIDs");
+        timed_out_doctor_leaves_no_child(
+            &pids,
+            Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(["doctor", "--deep"])
+                .args(args)
+                .arg("--repo")
+                .arg(&root),
+        )
+    };
+    let output = doctor(&[]);
     let rendered = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -830,178 +836,21 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     );
     assert!(rendered.contains("complete: false"), "{rendered}");
     assert!(rendered.contains("health_task"), "{rendered}");
-}
 
-fn real_path_binary(name: &str) -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| panic!("{name} not found on PATH"))
-}
-
-fn write_cargo_link_library(library: &std::path::Path) {
-    for member in ["crates/core", "crates/protocol"] {
-        fs::create_dir_all(library.join(member).join("src")).expect("mkdir member");
-    }
-    fs::write(
-        library.join("Cargo.toml"),
-        "[workspace]\nmembers=['crates/core','crates/protocol']\nresolver='2'\n",
-    )
-    .expect("write library workspace");
-    fs::write(
-        library.join("crates/protocol/Cargo.toml"),
-        "[package]\nname='link-fixture-protocol'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .expect("write protocol manifest");
-    fs::write(
-        library.join("crates/protocol/src/lib.rs"),
-        "pub fn value() -> u8 { 42 }\n",
-    )
-    .expect("write protocol source");
-    fs::write(
-        library.join("crates/core/Cargo.toml"),
-        "[package]\nname='link-fixture-core'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlink-fixture-protocol={path='../protocol'}\n",
-    )
-    .expect("write core manifest");
-    fs::write(
-        library.join("crates/core/src/lib.rs"),
-        "pub fn value() -> u8 { link_fixture_protocol::value() }\n",
-    )
-    .expect("write core source");
-    init_git_repo(library);
-    git_commit_all(library, "library fixture");
-    let tag = Command::new("git")
-        .arg("-C")
-        .arg(library)
-        .args(["tag", "v0.1.0"])
-        .output_owned()
-        .expect("git tag");
-    assert!(tag.status.success(), "git tag failed: {tag:?}");
-}
-
-fn write_cargo_link_consumer(
-    consumer: &std::path::Path,
-    library: &std::path::Path,
-    cargo_home: &std::path::Path,
-) {
-    let canonical = fs::canonicalize(library).expect("canonicalize library");
-    let git_url = format!("file://{}", canonical.display());
-    fs::create_dir_all(consumer.join("src")).expect("mkdir consumer src");
-    fs::write(
-        consumer.join("Cargo.toml"),
-        format!(
-            "[package]\nname='link-fixture-consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlink-fixture-core={{git='{git_url}',tag='v0.1.0'}}\n"
-        ),
-    )
-    .expect("write consumer manifest");
-    fs::write(
-        consumer.join("src/lib.rs"),
-        "pub fn consumer() -> u8 { link_fixture_core::value() }\n",
-    )
-    .expect("write consumer source");
-    fs::write(
-        consumer.join("effigy.toml"),
-        "[tasks.health]\nrun = \"sh -lc 'exit 0'\"\n",
-    )
-    .expect("write manifest");
-    let mut lockfile_cmd = Command::new("cargo");
-    effigy_test_support::cargo::isolate_command(&mut lockfile_cmd, cargo_home);
-    let lockfile = lockfile_cmd
-        .args([
-            "generate-lockfile",
-            "--manifest-path",
-            &consumer.join("Cargo.toml").display().to_string(),
-        ])
-        .output_owned()
-        .expect("cargo generate-lockfile");
-    assert!(
-        lockfile.status.success(),
-        "cargo generate-lockfile failed: {lockfile:?}"
-    );
-    init_git_repo(consumer);
-    git_commit_all(consumer, "consumer fixture");
-}
-
-fn link_cargo_library(
-    consumer: &std::path::Path,
-    library: &std::path::Path,
-    cargo_home: &std::path::Path,
-) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    effigy_test_support::cargo::isolate_command(&mut command, cargo_home);
-    let output = command
-        .arg("--repo")
-        .arg(consumer)
-        .args(["deps", "link", "cargo"])
-        .arg(library)
-        .output_owned()
-        .expect("run deps link");
-    assert!(output.status.success(), "deps link failed: {output:?}");
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
-    let library = temp_workspace("cli-doctor-cargo-library");
-    write_cargo_link_library(&library);
-    let consumer = temp_workspace("cli-doctor-cargo-timeout");
-    // This fixture has only a local git dependency. Its own Cargo cache
-    // avoids waiting on unrelated builds holding the host package-cache lock.
-    let cargo_home = temp_workspace("cli-doctor-cargo-home");
-    write_cargo_link_consumer(&consumer, &library, &cargo_home);
-    link_cargo_library(&consumer, &library, &cargo_home);
-
-    let real_cargo = real_path_binary("cargo");
-    let pids = consumer.join("metadata-pids");
-    let bin = consumer.join("shim-bin");
-    fs::create_dir_all(&bin).expect("mkdir shim bin");
-    write_executable(
-        &bin.join("cargo"),
-        &format!(
-            "#!/bin/sh\ncase \" $* \" in *metadata*) sleep 60 & echo $! >> '{}'; wait; exit 0 ;; esac\nexec '{}' \"$@\"\n",
-            pids.display(),
-            real_cargo.display(),
-        ),
-    );
-    let doctor = |args: &[&str]| {
-        let _ = fs::remove_file(&pids);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        effigy_test_support::cargo::isolate_command(&mut command, &cargo_home);
-        timed_out_doctor_leaves_no_child(
-            &pids,
-            command
-                .args(args)
-                .arg("--repo")
-                .arg(&consumer)
-                .env("PATH", path_with(&bin)),
-        )
-    };
-
-    let output = doctor(&["doctor"]);
-    let rendered = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(rendered.contains("complete: false"));
-    assert!(rendered.contains("dependency_health"));
-
-    let json = doctor(&["doctor", "--json"]);
-    let parsed = parse_stdout_json(&json);
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], false);
-    let report = &parsed["error"]["details"];
+    let json = parse_stdout_json(&doctor(&["--json"]));
+    assert_eq!(json["schema"], "effigy.command.v1");
+    assert_eq!(json["ok"], false);
+    let report = &json["error"]["details"];
     assert_eq!(report["schema"], "effigy.doctor.v1");
     assert_eq!(report["run"]["complete"], false);
-    assert_eq!(report["run"]["timeout_phase"], "dependency_health");
+    assert_eq!(report["run"]["timeout_phase"], "health_task");
     assert!(
         report["run"]["checks"]
             .as_array()
             .expect("checks")
             .iter()
-            .any(|check| check["name"] == "dependency_health"
-                && check["state"] == "budget-exhausted"),
-        "missing dependency_health budget-exhausted check: {report}"
+            .any(|check| check["name"] == "health_task" && check["state"] == "budget-exhausted"),
+        "missing health_task budget-exhausted check: {report}"
     );
 }
 

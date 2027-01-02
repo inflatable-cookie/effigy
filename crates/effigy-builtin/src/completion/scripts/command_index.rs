@@ -91,18 +91,6 @@ pub(super) fn command_options(command: &str) -> &'static [&'static str] {
             "--help",
             "-h",
         ],
-        "deps" => &[
-            "status",
-            "link",
-            "unlink",
-            "cargo",
-            "bun",
-            "--dry-run",
-            "--repo",
-            "--json",
-            "--help",
-            "-h",
-        ],
         "test" => &["--plan", "--verbose-results", "--json", "--help", "-h"],
         "init" => &[
             "--check",
@@ -142,15 +130,7 @@ mod tests {
     #[test]
     fn completion_first_tokens_are_direct_commands_not_help_group_prefixes() {
         let names = command_names();
-        for required in [
-            "config",
-            "container",
-            "release",
-            "docs",
-            "deps",
-            "help",
-            "version",
-        ] {
+        for required in ["config", "container", "release", "docs", "help", "version"] {
             assert!(
                 names.contains(&required),
                 "completion inventory missing direct command `{required}`"
@@ -174,25 +154,5 @@ mod tests {
                 "completion command `{name}` has no menu description"
             );
         }
-    }
-
-    #[test]
-    fn deps_completion_exposes_only_the_contract_surface() {
-        assert!(command_names().contains(&"deps"));
-        assert_eq!(
-            command_options("deps"),
-            [
-                "status",
-                "link",
-                "unlink",
-                "cargo",
-                "bun",
-                "--dry-run",
-                "--repo",
-                "--json",
-                "--help",
-                "-h",
-            ]
-        );
     }
 }
