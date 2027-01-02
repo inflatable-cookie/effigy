@@ -71,10 +71,7 @@ fn cargo_isolation_keeps_fixture_packages_out_of_outer_build_dirs() {
         cargo_home.join("git/db").is_dir(),
         "private Cargo Git cache"
     );
-    assert!(
-        consumer.join("target").is_dir(),
-        "private build output"
-    );
+    assert!(consumer.join("target").is_dir(), "private build output");
 }
 
 fn write_package(root: &Path, name: &str, manifest_tail: &str) {
