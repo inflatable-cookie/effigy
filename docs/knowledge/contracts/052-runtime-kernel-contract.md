@@ -6,8 +6,8 @@ checkout journal; only gateway endpoints/routes, ports and admission facts use
 the machine store. §3.1, §7 and §11 govern classification, storage and migration.
 Engine adoption limits are recorded per engine in that engine's own contract.
 
-Local shell tasks, statically resolved local sequences and local test suites,
-including the interactive test TUI, use `ForegroundRun`. Ancestor gate custody,
+Local shell tasks, statically resolved local sequences and local test suites
+use `ForegroundRun`. Ancestor gate custody,
 verified parent grants and positive process closure preserve nested admission
 and cleanup without durable records. `--run-id`, managed runs, QA groups,
 environments and remote clients select checkout durability before their first
@@ -3315,7 +3315,7 @@ v0.15 imports nothing (effigy#307, effigy#373).
   strict fake backend, with a concurrent attach; a `Closed` predecessor
   with residue followed by `begin`; owner loss followed by recovery stop over
   a reused or foreign process group; Observe with guarded subprocess and
-  control-socket probes; endpoint reserve and commit; vault write; legacy import.
+  control-socket probes; endpoint reserve and commit; vault write.
 
 | Oracle | Must hold after recovery |
 | --- | --- |

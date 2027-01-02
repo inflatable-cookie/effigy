@@ -1,8 +1,8 @@
 use crate::runner::tests::prelude::{
     assert_json_bool_field_eq, assert_json_string_field_eq, assert_output_contains_all,
     assert_output_excludes_all, install_local_vitest, install_local_vitest_marker, lock_test,
-    parse_json_output_with_schema, run_builtin_ok, temp_workspace, write_executable,
-    write_package_json_with_test_script, write_root_manifest, EnvGuard,
+    parse_json_output_with_schema, run_builtin_err, run_builtin_ok, temp_workspace,
+    write_executable, write_package_json_with_test_script, write_root_manifest, EnvGuard,
 };
 
 #[test]
@@ -80,13 +80,13 @@ integration = "sh -lc 'exit 0'"
 }
 
 #[test]
-fn run_manifest_task_builtin_test_tui_flag_falls_back_to_text_when_non_interactive() {
-    let root = temp_workspace("builtin-test-tui-fallback");
+fn run_manifest_task_builtin_test_refuses_the_removed_tui_flag() {
+    let root = temp_workspace("builtin-test-tui-removed");
     write_package_json_with_test_script(&root);
     install_local_vitest(&root, "#!/bin/sh\nexit 0\n");
 
-    let out = run_builtin_ok(root, "test", &["--tui"]);
-    assert_output_contains_all(&out, &["Test Results", "root"]);
+    let error = run_builtin_err(root, "test", &["--tui"]).to_string();
+    assert!(error.contains("`--tui` is no longer needed"), "{error}");
 }
 
 #[test]

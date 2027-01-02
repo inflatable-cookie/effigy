@@ -886,7 +886,10 @@ impl Owner {
             env,
             grace: GRACE,
             lifetime: Lifetime::Finite(SETUP_BUDGET),
-            terminal: Terminal::Inherit { capture: false },
+            terminal: Terminal::Inherit {
+                capture: false,
+                lease: true,
+            },
             label: format!("{name} setup"),
         };
         let mut process = run.spawn(spec, false).map_err(|error| {

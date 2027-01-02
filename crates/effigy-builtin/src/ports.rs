@@ -234,27 +234,6 @@ pub trait BuiltinRuntimePorts {
         Vec::new()
     }
 
-    /// Whether the caller's run owns host suites, so the built-in must not put
-    /// them behind a TUI that spawns its own processes.
-    fn custody_holds_host_suites(&self) -> bool {
-        false
-    }
-
-    fn has_test_tui_source(&self) -> bool {
-        false
-    }
-
-    /// A view over the caller's process custody. The borrow ends before the
-    /// caller settles its run, including when terminal initialization fails.
-    fn test_tui_source(
-        &self,
-        specs: Vec<effigy_process::ProcessSpec>,
-    ) -> Result<Option<Box<dyn effigy_tui::multiprocess::SessionProcesses + '_>>, BuiltinError>
-    {
-        let _ = specs;
-        Ok(None)
-    }
-
     /// The caller's run custody for one host suite. `None` keeps the built-in's
     /// own spawn, which is what a caller without a scratch run provides.
     fn host_suite_custody(
@@ -448,9 +427,6 @@ mod tests {
             .prove_host_suite_aliases(Path::new("/repo"), "suite", &["text"])
             .expect("a port that delivers no alias proves nothing");
         assert!(!ports.builtin_test_child_evidence_enabled());
-        assert!(!ports.custody_holds_host_suites());
-        assert!(!ports.has_test_tui_source());
-        assert!(ports.test_tui_source(Vec::new()).unwrap().is_none());
         assert!(ports.host_suite_custody("suite").unwrap().is_none());
     }
 

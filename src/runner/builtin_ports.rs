@@ -5,8 +5,6 @@
 //! `doctor`, `execute`, `command_context`, and `tasks_command`
 //! modules, converting `RunnerError` to `BuiltinError` at the port
 //! boundary so the built-in layer only speaks its own error type.
-mod test_session;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -173,6 +171,18 @@ impl SuiteCustody {
                 "the suite's run was already settled",
             ));
         };
+        // A run an interrupt is ending starts no further suite: it is stopped,
+        // never started and never failed.
+        if let Some(signal) = crate::runner::task_engine::interrupted_by() {
+            self.attempt = Some(effigy_kernel::outcome::WorkloadOutcome::Cancelled {
+                cause: effigy_kernel::ctx::StopCause::Signal(signal),
+                signal: Some(signal),
+            });
+            return Ok(effigy_builtin::HostSuiteOutcome {
+                code: Some(128 + signal),
+                stopped: true,
+            });
+        }
         let _scope = run.enter();
         let mut plain_env: Vec<(String, crate::runner::task_engine::EnvOverride)> = env
             .iter()
@@ -238,10 +248,6 @@ impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
             .collect()
     }
 
-    fn custody_holds_host_suites(&self) -> bool {
-        self.suite_parent.is_some()
-    }
-
     fn host_suite_env_aliases(
         &self,
         root: &Path,
@@ -268,21 +274,6 @@ impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
     ) -> Result<(), BuiltinError> {
         crate::runner::execute::host_alias::prove_host_env_aliases(root, label, texts)
             .map_err(|error| BuiltinError::task_invocation(error.to_string()))
-    }
-
-    fn has_test_tui_source(&self) -> bool {
-        self.suite_parent.is_some()
-    }
-
-    fn test_tui_source(
-        &self,
-        specs: Vec<effigy_process::ProcessSpec>,
-    ) -> Result<Option<Box<dyn effigy_tui::multiprocess::SessionProcesses + '_>>, BuiltinError>
-    {
-        self.suite_parent
-            .as_ref()
-            .map(|parent| test_session::source(parent, specs))
-            .transpose()
     }
 
     fn host_suite_custody(

@@ -249,6 +249,77 @@ fn pinned_revision(fixture: &Fixture) -> String {
         .to_owned()
 }
 
+enum RemoteToolMode {
+    Fail,
+    Hang,
+}
+
+/// Install `git` and `oras` shims that record `$HOME/remote-called` and either
+/// exit 1 or sleep when any remote operation is attempted.
+fn install_blocking_remote_tools(fixture: &Fixture, mode: RemoteToolMode) -> std::ffi::OsString {
+    let tools = fixture.owner.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let action = match mode {
+        RemoteToolMode::Fail => "exit 1",
+        RemoteToolMode::Hang => "sleep 60",
+    };
+    for name in ["git", "oras"] {
+        let executable = tools.join(name);
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *clone*|*fetch*|*ls-remote*|*pull*) printf called > \"$HOME/remote-called\"; {action};; esac\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap()
+}
+
+/// Initialize a local Git repository for `[sources.*]` fixtures and commit the
+/// given `(relative_path, contents)` pairs.
+fn init_book_source(fixture: &Fixture, files: &[(&str, &str)]) -> (PathBuf, String) {
+    let source = fixture.owner.path().join("book-src");
+    fs::create_dir_all(&source).unwrap();
+    git_in(
+        &source,
+        &fixture.home,
+        &["init", "--initial-branch=main", "--quiet"],
+    );
+    git_in(
+        &source,
+        &fixture.home,
+        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+    );
+    for (relative, contents) in files {
+        let path = source.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+    git_in(&source, &fixture.home, &["add", "."]);
+    git_in(
+        &source,
+        &fixture.home,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "book",
+            "--quiet",
+        ],
+    );
+    let rev = git_in(&source, &fixture.home, &["rev-parse", "HEAD"]);
+    (source, rev)
+}
+
 #[test]
 fn discovery_is_write_free_and_cannot_reach_a_hung_source_remote() {
     let fixture = Fixture::new();
@@ -267,28 +338,8 @@ fn discovery_is_write_free_and_cannot_reach_a_hung_source_remote() {
         "[tasks.local]\nrun = \"echo local\"\n[tasks.observed]\nmode = \"tui\"\nconcurrent = [{ name = \"api\", run = \"echo observed\" }]\n",
     )
     .unwrap();
-    let tools = fixture.owner.path().join("tools");
-    fs::create_dir(&tools).unwrap();
-    for name in ["git", "oras"] {
-        let executable = tools.join(name);
-        fs::write(&executable, "#!/bin/sh\ncase \" $* \" in *clone*|*fetch*|*ls-remote*|*pull*) printf called > \"$HOME/remote-called\"; sleep 60;; esac\nexit 1\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path =
-        std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
+    let path = install_blocking_remote_tools(&fixture, RemoteToolMode::Hang);
     let path = Path::new(&path);
-    let legacy_key = effigy_core::git_source::sha256_hex(
-        effigy_core::git_source::canonical_git_cache_identity("https://invalid.invalid/hung")
-            .as_bytes(),
-    );
-    let legacy_lock = fixture
-        .repo
-        .join(".effigy/cache/bundles/git")
-        .join(legacy_key)
-        .join("main.lock");
-    fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
-    let held_legacy_lock = fs::File::create(&legacy_lock).unwrap();
-    held_legacy_lock.lock().unwrap();
     let before_repo = tree(&fixture.repo);
     let before_home = tree(&fixture.home);
 
@@ -680,58 +731,15 @@ fn a_refresh_during_a_long_task_leaves_the_task_its_source() {
 #[test]
 fn git_acquisition_uses_main_sentinel_and_checkout_pins_are_independent() {
     let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    let source = fixture.repo.join("bundle");
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&source)
-            .env_clear()
-            .env("HOME", &fixture.home)
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    git(&["init", "--initial-branch=main", "--quiet"]);
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "original",
-        "--quiet",
-    ]);
-    fs::write(
-        fixture.repo.join("effigy.toml"),
-        format!(
-            "[bundle]\nbase = {{ type = \"git\", url = {:?} }}\n",
-            source.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    let source = fixture.owner.path().join("source");
+    init_git_bundle(&source, &fixture.home, "original");
+    git_bundle_manifest(&fixture, &source, None);
     let (ok, output) = fixture.run(&["bundle", "sync"], &[], Duration::from_secs(30));
     assert!(ok, "{output}");
     let pin = fixture.repo.join(".effigy/sources.lock.json");
     let original = fs::read(&pin).unwrap();
     let other = Fixture::new();
-    fs::write(
-        other.repo.join("effigy.toml"),
-        format!(
-            "[bundle]\nbase = {{ type = \"git\", url = {:?} }}\n",
-            source.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    git_bundle_manifest(&other, &source, None);
     let (ok, output) = other.run(
         &["bundle", "sync"],
         &[("HOME", &fixture.home)],
@@ -741,24 +749,7 @@ fn git_acquisition_uses_main_sentinel_and_checkout_pins_are_independent() {
     let other_pin = other.repo.join(".effigy/sources.lock.json");
     let other_original = fs::read(&other_pin).unwrap();
 
-    fs::write(
-        source.join("effigy.toml"),
-        "[tasks.dev]\nrun = \"echo next\"\n",
-    )
-    .unwrap();
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "next",
-        "--quiet",
-    ]);
+    commit_git_bundle(&source, &fixture.home, "next");
     let (ok, output) = fixture.run(&["dev", "--plan"], &[], Duration::from_secs(8));
     assert!(ok, "{output}");
     assert!(output.contains("original"), "{output}");
@@ -918,45 +909,45 @@ finally:
     os.close(master)
 "#;
 
+/// Each Prepare path (`dev`, `container up`, and an ordinary task) picks up a
+/// changed path bundle and updates the checkout lock.
 #[test]
-fn a_later_dev_refreshes_a_changed_path_bundle() {
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(20));
-    assert!(ok, "{output}");
-    assert!(output.contains("original"), "{output}");
-    let pin = fixture.repo.join(".effigy/sources.lock.json");
-    let initial = fs::read(&pin).unwrap();
-    fs::write(
-        fixture.repo.join("bundle/effigy.toml"),
-        "[tasks.dev]\nrun = \"echo changed\"\n",
-    )
-    .unwrap();
-    let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(20));
-    assert!(ok, "{output}");
-    assert!(output.contains("changed"), "{output}");
-    assert!(output.contains("(content changed)"), "{output}");
-    assert_ne!(fs::read(&pin).unwrap(), initial);
-}
-
-#[test]
-fn container_up_refreshes_a_changed_path_bundle() {
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    let (ok, output) = fixture.run(&["bundle", "sync"], &[], Duration::from_secs(20));
-    assert!(ok, "{output}");
-    let pin = fixture.repo.join(".effigy/sources.lock.json");
-    let initial = fs::read(&pin).unwrap();
-    fs::write(
-        fixture.repo.join("bundle/effigy.toml"),
-        "[tasks.dev]\nrun = \"echo changed\"\n",
-    )
-    .unwrap();
-    // No container is declared, so the command still refuses after preparing.
-    let (ok, output) = fixture.run(&["container", "up"], &[], Duration::from_secs(20));
-    assert!(!ok, "the fixture declares no container: {output}");
-    assert!(output.contains("(content changed)"), "{output}");
-    assert_ne!(fs::read(&pin).unwrap(), initial);
+fn prepare_paths_refresh_a_changed_path_bundle() {
+    let cases: &[(&[&str], &[&str], bool, &str)] = &[
+        (&["dev"], &["dev"], true, "changed"),
+        (
+            &["bundle", "sync"],
+            &["container", "up"],
+            false,
+            "(content changed)",
+        ),
+        (&["hello"], &["hello"], true, "changed"),
+    ];
+    for &(seed, refresh, expect_ok, expected_output) in cases {
+        let fixture = Fixture::new();
+        fixture.write_path_bundle();
+        fs::write(
+            fixture.repo.join("bundle/effigy.toml"),
+            "[tasks.dev]\nrun = \"echo original\"\n[tasks.hello]\nrun = \"echo original\"\n",
+        )
+        .unwrap();
+        let (ok, output) = fixture.run(seed, &[], Duration::from_secs(30));
+        assert!(ok, "{seed:?}: {output}");
+        let pin = fixture.repo.join(".effigy/sources.lock.json");
+        let initial = fs::read(&pin).unwrap();
+        fs::write(
+            fixture.repo.join("bundle/effigy.toml"),
+            "[tasks.dev]\nrun = \"echo changed\"\n[tasks.hello]\nrun = \"echo changed\"\n",
+        )
+        .unwrap();
+        let (ok, output) = fixture.run(refresh, &[], Duration::from_secs(30));
+        assert_eq!(ok, expect_ok, "{refresh:?}: {output}");
+        assert!(output.contains(expected_output), "{refresh:?}: {output}");
+        if expect_ok && refresh == ["dev"] {
+            assert!(output.contains("(content changed)"), "{output}");
+        }
+        assert_ne!(fs::read(&pin).unwrap(), initial, "{refresh:?}");
+    }
 }
 
 /// Durable per-run copies of one fixture's captured command output and the
@@ -1160,6 +1151,10 @@ fn a_failed_remote_update_keeps_pins_and_warns() {
     assert!(ok, "{output}");
     let pin = fixture.repo.join(".effigy/sources.lock.json");
     let lock = fs::read(&pin).unwrap();
+    let working_object = selected_source_object(&fixture);
+    let working_before = tree(&working_object);
+
+    // 1. Missing remote: keeps pin, warns, counts as this window's check.
     let absent = fixture.owner.path().join("source-moved");
     fs::rename(&source, &absent).unwrap();
     let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(30));
@@ -1169,6 +1164,7 @@ fn a_failed_remote_update_keeps_pins_and_warns() {
     assert!(output.contains("keeping"), "{output}");
     assert_eq!(fs::read(&pin).unwrap(), lock);
     assert_eq!(pinned_revision(&fixture), first);
+    assert_eq!(tree(&working_object), working_before);
     // The failed attempt counts as this window's check.
     fs::rename(&absent, &source).unwrap();
     commit_git_bundle(&source, &fixture.home, "two");
@@ -1178,6 +1174,40 @@ fn a_failed_remote_update_keeps_pins_and_warns() {
         output.contains("one") && !output.contains("two"),
         "{output}"
     );
+
+    // 2. Invalid bundle commit: refresh fails validation after fetching, but
+    // the pinned working copy, lock, and generation list remain intact.
+    fs::write(source.join("effigy.toml"), "[tasks.dev]\nrun = 42\n").unwrap();
+    git_in(&source, &fixture.home, &["add", "."]);
+    git_in(
+        &source,
+        &fixture.home,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "invalid",
+            "--quiet",
+        ],
+    );
+    fs::remove_file(fixture.repo.join(".effigy/sources.update.json")).unwrap();
+    let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(30));
+    assert!(ok, "{output}");
+    assert!(output.contains("one"), "{output}");
+    assert!(output.contains("update failed"), "{output}");
+    assert!(output.contains("keeping"), "{output}");
+    assert_eq!(fs::read(&pin).unwrap(), lock);
+    assert_eq!(pinned_revision(&fixture), first);
+    assert_eq!(tree(&working_object), working_before);
+    assert_eq!(source_generations(&fixture).len(), 1, "{output}");
+
+    // 3. After the TTL clears and a valid commit lands, refresh succeeds.
+    commit_git_bundle(&source, &fixture.home, "two");
     fs::remove_file(fixture.repo.join(".effigy/sources.update.json")).unwrap();
     let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(30));
     assert!(ok, "{output}");
@@ -1195,19 +1225,7 @@ fn read_paths_never_check_a_floating_remote() {
     commit_git_bundle(&source, &fixture.home, "two");
     let pin = fixture.repo.join(".effigy/sources.lock.json");
     let lock = fs::read(&pin).unwrap();
-    let tools = fixture.owner.path().join("tools");
-    fs::create_dir(&tools).unwrap();
-    for name in ["git", "oras"] {
-        let executable = tools.join(name);
-        fs::write(
-            &executable,
-            "#!/bin/sh\ncase \" $* \" in *clone*|*fetch*|*ls-remote*|*pull*) printf called > \"$HOME/remote-called\"; exit 1;; esac\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path =
-        std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
+    let path = install_blocking_remote_tools(&fixture, RemoteToolMode::Fail);
     let path = Path::new(&path);
     for args in [
         &["bundle", "inspect", "--json"][..],
@@ -1226,271 +1244,115 @@ fn read_paths_never_check_a_floating_remote() {
     assert!(!fixture.repo.join(".effigy/sources.update.json").exists());
 }
 
-/// Managed TUI status/logs/stop inspect or stop a session without acquiring a
-/// missing pin. A real non-tui task whose first argument is `status` still
-/// acquires.
+/// Managed TUI status/logs/stop — whether declared inline or through
+/// `[manifest].include` — inspect or stop a session without acquiring a missing
+/// pin. A real non-tui task whose first argument is `status` still acquires.
 #[test]
-fn task_local_status_logs_and_stop_do_not_acquire_a_missing_pin() {
-    let fixture = Fixture::new();
-    let source = fixture.owner.path().join("book-src");
-    fs::create_dir(&source).unwrap();
-    git_in(
-        &source,
-        &fixture.home,
-        &["init", "--initial-branch=main", "--quiet"],
-    );
-    git_in(
-        &source,
-        &fixture.home,
-        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
-    );
-    fs::write(source.join("README"), "book\n").unwrap();
-    git_in(&source, &fixture.home, &["add", "."]);
-    git_in(
-        &source,
-        &fixture.home,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "book",
-            "--quiet",
-        ],
-    );
-    let rev = git_in(&source, &fixture.home, &["rev-parse", "HEAD"]);
-    fs::write(
-        fixture.repo.join("effigy.toml"),
-        format!(
-            "[catalog.members]\napi = \"api\"\n\n[sources.book]\ngit = \"file://{git}\"\nrev = \"{rev}\"\npath = \"book\"\n\n[tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  {{ name = \"api\", run = \"true\", start = 1 }}\n]\n\n[tasks.need]\nrun = \"sh -c 'cat book/README'\"\n\n[tasks.hello]\nrun = \"echo hello local\"\n",
-            git = source.display(),
-        ),
-    )
-    .unwrap();
-    let api = fixture.repo.join("api");
-    fs::create_dir(&api).unwrap();
-    fs::write(
-        api.join("effigy.toml"),
-        "[catalog]\nalias = \"api\"\n\n[tasks.dev]\nrun = \"echo api-dev-ran\"\n",
-    )
-    .unwrap();
-
-    let tools = fixture.owner.path().join("tools");
-    fs::create_dir(&tools).unwrap();
-    for name in ["git", "oras"] {
-        let executable = tools.join(name);
-        fs::write(
-            &executable,
-            "#!/bin/sh\ncase \" $* \" in *clone*|*fetch*|*ls-remote*|*pull*) printf called > \"$HOME/remote-called\"; exit 1;; esac\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path =
-        std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
-    let path = Path::new(&path);
-
-    for args in [
-        &["dev", "status"][..],
-        &["dev", "status", "--json"][..],
-        &["dev", "logs"][..],
-        &["dev", "stop"][..],
-    ] {
-        let (ok, output) = fixture.run(args, &[("PATH", path)], Duration::from_secs(20));
-        assert!(
-            !fixture.home.join("remote-called").exists(),
-            "{args:?} acquired a source: {output}"
-        );
-        assert!(
-            !fixture.repo.join("book").exists(),
-            "{args:?} cloned the missing pin: {output}"
-        );
-        if args.get(1) == Some(&"logs") {
-            assert!(!ok, "{args:?} should report the session: {output}");
-            assert!(
-                output.contains("has no run"),
-                "{args:?} session result: {output}"
-            );
+fn tui_status_logs_and_stop_do_not_acquire_a_missing_pin() {
+    for included in [false, true] {
+        let fixture = Fixture::new();
+        let (source, rev) = init_book_source(&fixture, &[("README", "book\n")]);
+        let path = install_blocking_remote_tools(&fixture, RemoteToolMode::Fail);
+        let path = Path::new(&path);
+        let tui_def = "[tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  { name = \"api\", run = \"true\", start = 1 }\n]\n";
+        if included {
+            fs::create_dir(fixture.repo.join("infra")).unwrap();
+            fs::write(fixture.repo.join("infra/tasks.toml"), tui_def).unwrap();
+            fs::write(
+                fixture.repo.join("effigy.toml"),
+                format!(
+                    "[manifest]\ninclude = [\"infra/tasks.toml\"]\n\n[sources.book]\ngit = \"file://{git}\"\nrev = \"{rev}\"\npath = \"book\"\n\n[tasks.hello]\nrun = \"echo hello local\"\n",
+                    git = source.display(),
+                ),
+            )
+            .unwrap();
         } else {
-            assert!(ok, "{args:?}: {output}");
-            if args.contains(&"--json") {
+            fs::write(
+                fixture.repo.join("effigy.toml"),
+                format!(
+                    "[catalog.members]\napi = \"api\"\n\n[sources.book]\ngit = \"file://{git}\"\nrev = \"{rev}\"\npath = \"book\"\n\n{tui_def}\n[tasks.need]\nrun = \"sh -c 'cat book/README'\"\n\n[tasks.hello]\nrun = \"echo hello local\"\n",
+                    git = source.display(),
+                ),
+            )
+            .unwrap();
+            let api = fixture.repo.join("api");
+            fs::create_dir(&api).unwrap();
+            fs::write(
+                api.join("effigy.toml"),
+                "[catalog]\nalias = \"api\"\n\n[tasks.dev]\nrun = \"echo api-dev-ran\"\n",
+            )
+            .unwrap();
+        }
+
+        for args in [
+            &["dev", "status"][..],
+            &["dev", "status", "--json"][..],
+            &["dev", "logs"][..],
+            &["dev", "stop"][..],
+        ] {
+            let (ok, output) = fixture.run(args, &[("PATH", path)], Duration::from_secs(20));
+            assert!(
+                !fixture.home.join("remote-called").exists(),
+                "included={included} {args:?} acquired a source: {output}"
+            );
+            assert!(
+                !fixture.repo.join("book").exists(),
+                "included={included} {args:?} cloned the missing pin: {output}"
+            );
+            if args.get(1) == Some(&"logs") {
+                assert!(!ok, "included={included} {args:?}: {output}");
                 assert!(
-                    output.contains("effigy.managed.status.v1"),
-                    "{args:?} json envelope: {output}"
-                );
-                assert!(
-                    output.contains("not-recorded"),
-                    "{args:?} session state: {output}"
-                );
-            } else if args.get(1) == Some(&"stop") {
-                assert!(
-                    output.contains("is not running"),
-                    "{args:?} session result: {output}"
+                    output.contains("has no run"),
+                    "included={included} {args:?}: {output}"
                 );
             } else {
-                assert!(
-                    output.contains("not-recorded"),
-                    "{args:?} session result: {output}"
-                );
+                assert!(ok, "included={included} {args:?}: {output}");
+                if args.contains(&"--json") {
+                    assert!(
+                        output.contains("effigy.managed.status.v1"),
+                        "included={included} {args:?}: {output}"
+                    );
+                    if !included {
+                        assert!(output.contains("not-recorded"), "{args:?}: {output}");
+                    }
+                } else if !included && args.get(1) == Some(&"stop") {
+                    assert!(output.contains("is not running"), "{args:?}: {output}");
+                } else if !included {
+                    assert!(output.contains("not-recorded"), "{args:?}: {output}");
+                }
             }
         }
-    }
 
-    let (ok, output) = fixture.run(
-        &["api/dev", "status"],
-        &[("PATH", path)],
-        Duration::from_secs(20),
-    );
-    assert!(
-        fixture.home.join("remote-called").exists(),
-        "a prefixed non-tui catalog task whose leaf shares a tui name still acquires: {output}"
-    );
-    assert!(
-        !ok,
-        "blocked clone must fail the prefixed non-tui run: {output}"
-    );
-    assert!(
-        !output.contains("api-dev-ran"),
-        "prefixed non-tui status must not skip the pin: {output}"
-    );
-    assert!(
-        !fixture.repo.join("book").exists(),
-        "blocked clone must not materialize the pin: {output}"
-    );
-    fs::remove_file(fixture.home.join("remote-called")).ok();
-
-    let (ok, output) = fixture.run(&["need", "status"], &[], Duration::from_secs(30));
-    assert!(
-        ok,
-        "a real non-tui task with first-arg status still acquires: {output}"
-    );
-    assert!(output.contains("book"), "{output}");
-    assert!(
-        fixture.repo.join("book").is_dir(),
-        "the missing pin is acquired for a real run whose first argument is status: {output}"
-    );
-
-    let (ok, output) = fixture.run(&["api/dev", "status"], &[], Duration::from_secs(30));
-    assert!(
-        ok,
-        "a prefixed non-tui catalog task whose first argument is status still runs: {output}"
-    );
-    assert!(output.contains("api-dev-ran"), "{output}");
-
-    let (ok, output) = fixture.run(&["hello"], &[], Duration::from_secs(30));
-    assert!(ok, "a real task run still acquires: {output}");
-    assert!(output.contains("hello local"), "{output}");
-}
-
-/// A `mode = "tui"` task declared in `[manifest].include` still skips
-/// missing-pin acquisition on status/logs/stop (Acowtancy `dev:container`).
-#[test]
-fn included_tui_status_logs_and_stop_do_not_acquire_a_missing_pin() {
-    let fixture = Fixture::new();
-    let source = fixture.owner.path().join("book-src");
-    fs::create_dir(&source).unwrap();
-    git_in(
-        &source,
-        &fixture.home,
-        &["init", "--initial-branch=main", "--quiet"],
-    );
-    git_in(
-        &source,
-        &fixture.home,
-        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
-    );
-    fs::write(source.join("README"), "book\n").unwrap();
-    git_in(&source, &fixture.home, &["add", "."]);
-    git_in(
-        &source,
-        &fixture.home,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "book",
-            "--quiet",
-        ],
-    );
-    let rev = git_in(&source, &fixture.home, &["rev-parse", "HEAD"]);
-    fs::create_dir(fixture.repo.join("infra")).unwrap();
-    fs::write(
-        fixture.repo.join("infra/tasks.toml"),
-        "[tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  { name = \"api\", run = \"true\", start = 1 }\n]\n",
-    )
-    .unwrap();
-    fs::write(
-        fixture.repo.join("effigy.toml"),
-        format!(
-            "[manifest]\ninclude = [\"infra/tasks.toml\"]\n\n[sources.book]\ngit = \"file://{git}\"\nrev = \"{rev}\"\npath = \"book\"\n\n[tasks.hello]\nrun = \"echo hello local\"\n",
-            git = source.display(),
-        ),
-    )
-    .unwrap();
-
-    let tools = fixture.owner.path().join("tools");
-    fs::create_dir(&tools).unwrap();
-    for name in ["git", "oras"] {
-        let executable = tools.join(name);
-        fs::write(
-            &executable,
-            "#!/bin/sh\ncase \" $* \" in *clone*|*fetch*|*ls-remote*|*pull*) printf called > \"$HOME/remote-called\"; exit 1;; esac\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path =
-        std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
-    let path = Path::new(&path);
-
-    for args in [
-        &["dev", "status"][..],
-        &["dev", "status", "--json"][..],
-        &["dev", "logs"][..],
-        &["dev", "stop"][..],
-    ] {
-        let (ok, output) = fixture.run(args, &[("PATH", path)], Duration::from_secs(20));
-        assert!(
-            !fixture.home.join("remote-called").exists(),
-            "{args:?} acquired a source: {output}"
-        );
-        assert!(
-            !fixture.repo.join("book").exists(),
-            "{args:?} cloned the missing pin: {output}"
-        );
-        if args.get(1) == Some(&"logs") {
-            assert!(!ok, "{args:?} should report the session: {output}");
-            assert!(
-                output.contains("has no run"),
-                "{args:?} session result: {output}"
+        if !included {
+            let (ok, output) = fixture.run(
+                &["api/dev", "status"],
+                &[("PATH", path)],
+                Duration::from_secs(20),
             );
-        } else {
-            assert!(ok, "{args:?}: {output}");
-            if args.contains(&"--json") {
-                assert!(
-                    output.contains("effigy.managed.status.v1"),
-                    "{args:?} json envelope: {output}"
-                );
-            }
-        }
-    }
+            assert!(
+                fixture.home.join("remote-called").exists(),
+                "a prefixed non-tui catalog task whose leaf shares a tui name still acquires: {output}"
+            );
+            assert!(!ok, "blocked clone must fail: {output}");
+            assert!(!output.contains("api-dev-ran"), "{output}");
+            assert!(!fixture.repo.join("book").exists(), "{output}");
+            fs::remove_file(fixture.home.join("remote-called")).ok();
 
-    let (ok, output) = fixture.run(&["hello"], &[], Duration::from_secs(30));
-    assert!(ok, "a real task run still acquires: {output}");
-    assert!(output.contains("hello local"), "{output}");
-    assert!(
-        fixture.repo.join("book").is_dir(),
-        "the missing pin is acquired for a real run: {output}"
-    );
+            let (ok, output) = fixture.run(&["need", "status"], &[], Duration::from_secs(30));
+            assert!(ok, "{output}");
+            assert!(output.contains("book"), "{output}");
+            assert!(fixture.repo.join("book").is_dir(), "{output}");
+
+            let (ok, output) = fixture.run(&["api/dev", "status"], &[], Duration::from_secs(30));
+            assert!(ok, "{output}");
+            assert!(output.contains("api-dev-ran"), "{output}");
+        }
+
+        let (ok, output) = fixture.run(&["hello"], &[], Duration::from_secs(30));
+        assert!(ok, "included={included}: {output}");
+        assert!(output.contains("hello local"), "{output}");
+        assert!(fixture.repo.join("book").is_dir(), "{output}");
+    }
 }
 
 /// Two fresh linked worktrees share one parent-relative pinned destination. Both
@@ -1500,38 +1362,17 @@ fn included_tui_status_logs_and_stop_do_not_acquire_a_missing_pin() {
 #[test]
 fn two_fresh_worktrees_acquire_one_shared_pinned_destination_at_once() {
     let fixture = Fixture::new();
-    let source = fixture.owner.path().join("book-src");
-    fs::create_dir(&source).unwrap();
-    git_in(
-        &source,
-        &fixture.home,
-        &["init", "--initial-branch=main", "--quiet"],
-    );
-    fs::write(source.join("README"), "pinned book\n").unwrap();
     // Enough content that one clone is not instantaneous: both runs are inside
     // their acquisition long enough to overlap.
-    fs::create_dir(source.join("pages")).unwrap();
+    let mut files: Vec<(String, String)> = vec![("README".to_owned(), "pinned book\n".to_owned())];
     for page in 0..64 {
-        fs::write(source.join("pages").join(format!("{page}.txt")), "page\n").unwrap();
+        files.push((format!("pages/{page}.txt"), "page\n".to_owned()));
     }
-    git_in(&source, &fixture.home, &["add", "."]);
-    git_in(
-        &source,
-        &fixture.home,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "book",
-            "--quiet",
-        ],
-    );
-    let rev = git_in(&source, &fixture.home, &["rev-parse", "HEAD"]);
+    let file_refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    let (source, rev) = init_book_source(&fixture, &file_refs);
 
     // One checkout commits the declaration and two linked worktrees are created
     // fresh from it, so both resolve `../book` to the same destination and both
@@ -1720,30 +1561,6 @@ fn a_plain_task_run_acquires_missing_pins() {
     );
 }
 
-/// A new ordinary task selects a changed path bundle before resolving its command.
-#[test]
-fn a_later_plain_task_refreshes_a_changed_path_bundle() {
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    fs::write(
-        fixture.repo.join("bundle/effigy.toml"),
-        "[tasks.hello]\nrun = \"echo original-ordinary-task\"\n",
-    )
-    .unwrap();
-    let (ok, output) = fixture.run(&["hello"], &[], Duration::from_secs(30));
-    assert!(ok, "{output}");
-    assert!(output.contains("original-ordinary-task"), "{output}");
-
-    fs::write(
-        fixture.repo.join("bundle/effigy.toml"),
-        "[tasks.hello]\nrun = \"echo updated-ordinary-task\"\n",
-    )
-    .unwrap();
-    let (ok, output) = fixture.run(&["hello"], &[], Duration::from_secs(30));
-    assert!(ok, "{output}");
-    assert!(output.contains("updated-ordinary-task"), "{output}");
-}
-
 /// Read paths acquire only what a fresh checkout is missing (contract 020
 /// §Behaviour rule 1): an agent's first `effigy tasks` works, and no read
 /// moves a pin.
@@ -1896,739 +1713,142 @@ fn a_failed_first_acquisition_fails_the_task_with_its_own_error() {
     assert!(!fixture.repo.join(".effigy/sources.lock.json").exists());
 }
 
+/// An unpinned project carrying a v0.14.1 `.effigy/cache/bundles` folder
+/// ignores those bytes, acquires from its declared source, and leaves the old
+/// cache directory untouched.
 #[test]
-#[ignore = "operator-machine consumer proof; run test:bundles:consumers"]
-fn consumer_effective_manifests_match_after_importing_their_actual_cached_bytes() {
-    fn copy_tree(source: &Path, target: &Path) {
-        fs::create_dir_all(target).unwrap();
-        for entry in fs::read_dir(source).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if name == ".git" || name == ".effigy" {
-                continue;
-            }
-            let kind = entry.file_type().unwrap();
-            assert!(
-                !kind.is_symlink(),
-                "consumer cache contains a symlink: {}",
-                entry.path().display()
-            );
-            if kind.is_dir() {
-                copy_tree(&entry.path(), &target.join(name));
-            } else {
-                fs::copy(entry.path(), target.join(name)).unwrap();
-            }
-        }
-    }
-    fn normalize(value: &mut toml::Value, bundle: &Path, repo: &Path) {
-        match value {
-            toml::Value::String(text) => {
-                *text = text
-                    .replace(bundle.to_str().unwrap(), "__BUNDLE__")
-                    .replace(repo.to_str().unwrap(), "__REPO__")
-                    .replace(repo.parent().unwrap().to_str().unwrap(), "__REPO_PARENT__")
-            }
-            toml::Value::Array(items) => {
-                for item in items {
-                    normalize(item, bundle, repo);
-                }
-            }
-            toml::Value::Table(table) => {
-                for (_, item) in table.iter_mut() {
-                    normalize(item, bundle, repo);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn differing_paths(path: &str, before: &toml::Value, after: &toml::Value) -> Vec<String> {
-        fn kind(value: &toml::Value) -> &'static str {
-            match value {
-                toml::Value::String(_) => "string",
-                toml::Value::Integer(_) => "integer",
-                toml::Value::Float(_) => "float",
-                toml::Value::Boolean(_) => "boolean",
-                toml::Value::Datetime(_) => "datetime",
-                toml::Value::Array(_) => "array",
-                toml::Value::Table(_) => "table",
-            }
-        }
-        match (before, after) {
-            (toml::Value::Table(before), toml::Value::Table(after)) => {
-                let keys: std::collections::BTreeSet<_> =
-                    before.keys().chain(after.keys()).collect();
-                keys.into_iter()
-                    .flat_map(|key| {
-                        let child = if path.is_empty() {
-                            key.clone()
-                        } else {
-                            format!("{path}.{key}")
-                        };
-                        match (before.get(key), after.get(key)) {
-                            (Some(before), Some(after)) => differing_paths(&child, before, after),
-                            (None, Some(after)) => {
-                                vec![format!("{child}: missing -> {}", kind(after))]
-                            }
-                            (Some(before), None) => {
-                                vec![format!("{child}: {} -> missing", kind(before))]
-                            }
-                            _ => Vec::new(),
-                        }
-                    })
-                    .collect()
-            }
-            (toml::Value::Array(before), toml::Value::Array(after)) => {
-                if before.len() != after.len() {
-                    return vec![path.to_owned()];
-                }
-                before
-                    .iter()
-                    .zip(after)
-                    .enumerate()
-                    .flat_map(|(index, (before, after))| {
-                        differing_paths(&format!("{path}[{index}]"), before, after)
-                    })
-                    .collect()
-            }
-            _ if before != after => vec![format!("{path}: {} -> {}", kind(before), kind(after))],
-            _ => Vec::new(),
-        }
-    }
-    let roots =
-        std::env::var_os("EFFIGY_BUNDLE_CONSUMERS").expect("consumer roots required by selector");
-    let roots: Vec<_> = std::env::split_paths(&roots).collect();
-    assert_eq!(roots.len(), 4);
-    for root in roots {
-        let root = fs::canonicalize(root).unwrap();
-        let before =
-            effigy_manifest::load_task_manifest_with_inspection(&root.join("effigy.toml")).unwrap();
-        let original_bundle = before.bundle_root.as_ref().expect("consumer bundle");
-        let mut fixture = Fixture::new();
-        let copied_repo = fixture.owner.path().join(root.file_name().unwrap());
-        fs::rename(&fixture.repo, &copied_repo).unwrap();
-        fixture.repo = copied_repo;
-        for source in &before.evaluation_order {
-            let relative = source
-                .strip_prefix(&root)
-                .expect("consumer include stays inside its checkout");
-            let target = fixture.repo.join(relative);
-            fs::create_dir_all(target.parent().unwrap()).unwrap();
-            fs::copy(source, target).unwrap();
-        }
-        let spec: effigy_manifest::ManifestBundleBase = before
-            .effective_value
-            .get("bundle")
-            .unwrap()
-            .get("base")
-            .unwrap()
-            .clone()
-            .try_into()
-            .unwrap();
-        let effigy_manifest::ManifestBundleBase::Git { url, r#ref, .. } = spec else {
-            panic!("expected git consumer");
-        };
-        let legacy = fixture
-            .repo
-            .join(".effigy/cache/bundles/git")
-            .join(effigy_core::git_source::sha256_hex(
-                effigy_core::git_source::canonical_git_cache_identity(&url).as_bytes(),
-            ))
-            .join(effigy_core::git_source::sanitize_cache_segment(
-                r#ref.as_deref().unwrap_or("main"),
-            ));
-        copy_tree(original_bundle, &legacy);
-        let manifest = fixture.repo.join("effigy.toml");
-        let prep = effigy_manifest::SourcePreparation {
-            home: fixture.home.clone(),
-            executable: std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
-                .expect("kernel fixture executable")
-                .into(),
-            cancel: Default::default(),
-            budget: Duration::from_secs(30),
-            next: effigy_kernel::outcome::Invocation::validated(vec!["recover".into()], |args| {
-                args == ["recover"]
-            })
-            .unwrap(),
-            progress: effigy_manifest::SourceProgress::silent(),
-        };
-        effigy_manifest::prepare_bundle_sources(&manifest, &prep).unwrap();
-        let after = effigy_manifest::load_task_manifest_with_inspection(&manifest).unwrap();
-        let mut old = before.effective_value;
-        let mut new = after.effective_value;
-        normalize(&mut old, original_bundle, &root);
-        normalize(
-            &mut new,
-            after.bundle_root.as_ref().unwrap(),
-            &fs::canonicalize(&fixture.repo).unwrap(),
-        );
-        assert!(
-            new == old,
-            "consumer changed: {}; fields: {:?}",
-            root.display(),
-            differing_paths("", &old, &new)
-        );
-        eprintln!("consumer pinned-byte parity: {}", root.display());
-    }
-}
-
-fn install_legacy_bundle(fixture: &Fixture) {
-    let url = fixture
-        .owner
-        .path()
-        .join("absent-remote")
-        .to_string_lossy()
-        .into_owned();
-    let legacy = fixture
+fn unpinned_git_with_old_cache_acquires_source_and_leaves_cache_untouched() {
+    let fixture = Fixture::new();
+    let source = fixture.owner.path().join("source");
+    let rev = init_git_bundle(&source, &fixture.home, "from-source");
+    let url = format!("file://{}", source.display());
+    let old_cache = fixture
         .repo
         .join(".effigy/cache/bundles/git")
         .join(effigy_core::git_source::sha256_hex(
             effigy_core::git_source::canonical_git_cache_identity(&url).as_bytes(),
         ))
         .join("main");
-    fs::create_dir_all(&legacy).unwrap();
-    for name in ["bundle.toml", "effigy.toml"] {
-        fs::copy(fixture.repo.join("bundle").join(name), legacy.join(name)).unwrap();
-    }
+    fs::create_dir_all(&old_cache).unwrap();
+    fs::write(old_cache.join("bundle.toml"), "[bundle]\nname = \"old\"\n").unwrap();
     fs::write(
-        fixture.repo.join("effigy.toml"),
-        format!("[bundle]\nbase = {{ type = \"git\", url = {url:?} }}\n"),
+        old_cache.join("effigy.toml"),
+        "[tasks.dev]\nrun = \"echo stale-legacy\"\n",
     )
     .unwrap();
+    let cache_root = fixture.repo.join(".effigy/cache/bundles");
+    let cache_before = tree(&cache_root);
+    git_bundle_manifest(&fixture, &source, None);
+
+    let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(30));
+    assert!(ok, "{output}");
+    assert!(output.contains("from-source"), "{output}");
+    assert!(!output.contains("stale-legacy"), "{output}");
+    assert_eq!(pinned_revision(&fixture), rev);
+    assert_eq!(tree(&cache_root), cache_before);
 }
 
-/// The wrapper publishes its identity, then blocks before executing the real
-/// sentinel. Import-only work must finish without crossing this barrier; a
-/// fetch must cross it. The controller always releases and joins its worker
-/// before asserting, so even the original implementation settles its helper.
-fn import_sentinel_barrier(import: bool) -> bool {
-    use std::io::Write;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::mpsc;
-
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    install_legacy_bundle(&fixture);
-    if !import {
-        fs::remove_dir_all(fixture.repo.join(".effigy/cache/bundles")).unwrap();
-    }
-    let ready = fixture.owner.path().join("sentinel-started");
-    let release = fixture.owner.path().join("sentinel-release");
-    let fifo = std::ffi::CString::new(release.as_os_str().as_bytes()).unwrap();
-    // SAFETY: fifo is a live NUL-terminated pathname in this fixture's private
-    // directory. mkfifo retains no pointer; the path does not already exist.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let wrapper = fixture.owner.path().join("sentinel-wrapper");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = __kernel-sentinel ]; then\n  echo $$ > '{}'\n  read release < '{}'\nfi\nexec '{}' \"$@\"\n",
-            ready.display(), release.display(), env!("CARGO_BIN_EXE_effigy"),
-        ),
-    ).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut prep = effigy_manifest::SourcePreparation {
-        home: fixture.home.clone(),
-        executable: wrapper,
-        cancel: Default::default(),
-        budget: Duration::from_secs(8),
-        next: effigy_kernel::outcome::Invocation::validated(
-            vec!["bundle".into(), "sync".into()],
-            |args| args == ["bundle", "sync"],
-        )
-        .unwrap(),
-        progress: effigy_manifest::SourceProgress::silent(),
-    };
-    let manifest = fixture.repo.join("effigy.toml");
-    let pin = fixture.repo.join(".effigy/sources.lock.json");
-    if import {
-        prep.budget = Duration::ZERO;
-        assert!(effigy_manifest::prepare_missing_bundle_sources(&manifest, &prep).is_err());
-        assert!(!pin.exists(), "expired import published a pin");
-        prep.budget = Duration::from_secs(8);
-        prep.cancel.cancel(effigy_kernel::ctx::StopCause::Requested);
-        assert!(effigy_manifest::prepare_missing_bundle_sources(&manifest, &prep).is_err());
-        assert!(!pin.exists(), "cancelled import published a pin");
-        prep.cancel = Default::default();
-    }
-    let started = Instant::now();
-    let (tx, rx) = mpsc::channel();
-    let (crossed, result) = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = effigy_manifest::prepare_missing_bundle_sources(&manifest, &prep);
-            tx.send(result).unwrap();
-        });
-        loop {
-            if let Some(pid) = fs::read_to_string(&ready)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-            {
-                let identity = effigy_kernel::ident::process_identity(pid);
-                eprintln!(
-                    "sentinel barrier import={import}: {identity:?}; pin exists: {}",
-                    pin.exists()
-                );
-                // Only this wrapper opens this private FIFO. Nonblocking open
-                // avoids a stuck controller if the kernel already stopped it.
-                loop {
-                    match fs::OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(&release)
-                    {
-                        Ok(mut file) => {
-                            file.write_all(b"release\n").unwrap();
-                            break;
-                        }
-                        Err(_) => {
-                            if let Ok(result) = rx.try_recv() {
-                                return (true, result);
-                            }
-                            std::thread::yield_now();
-                        }
-                    }
-                }
-                return (true, rx.recv().unwrap());
-            }
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(result) => return (false, result),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(error) => panic!("source worker disconnected: {error}"),
-            }
-        }
-    });
-    eprintln!(
-        "sentinel barrier import={import}: completed in {}ms",
-        started.elapsed().as_millis()
-    );
-    if import {
-        assert!(result.is_ok(), "{result:?}");
-        assert!(pin.exists());
-        let (ok, output) = fixture.run(&["dev", "--plan"], &[], Duration::from_secs(8));
-        assert!(ok && output.contains("original"), "{output}");
-    } else {
-        assert!(
-            result.as_ref().is_err_and(|error| error
-                .to_string()
-                .contains("source acquisition exited 128: fatal: repository")
-                && error.to_string().contains("does not exist")),
-            "absent remote must fail through Git: {result:?}"
-        );
-        assert!(!pin.exists());
-    }
-    crossed
-}
-
+/// With no network, a pinned project keeps working (local, Git, and OCI), an
+/// unpinned remote project fails naming `effigy bundle sync`, and an unpinned
+/// local path bundle still works.
 #[test]
-fn legacy_import_does_not_wait_for_a_sentinel_but_acquisition_does() {
-    let imported = import_sentinel_barrier(true);
-    let acquired = import_sentinel_barrier(false);
-    assert!(
-        !imported,
-        "local legacy import waited for sentinel readiness"
+fn offline_routes_keep_pins_and_require_sync_for_unpinned_remotes() {
+    // Unpinned local path bundle still works without a lock file.
+    let local = Fixture::new();
+    local.write_path_bundle();
+    let path = install_blocking_remote_tools(&local, RemoteToolMode::Fail);
+    let path = Path::new(&path);
+    let (ok, output) = local.run(
+        &["dev", "--plan"],
+        &[("PATH", path)],
+        Duration::from_secs(20),
     );
-    assert!(acquired, "remote acquisition lost its sentinel custody");
-}
-
-/// The first real CLI plan starts cold, with the normal eight-second fixture
-/// limit. A sentinel wrapper withholds the actual readiness acknowledgement
-/// until that command exits. No acknowledgement, pin or workload is fabricated.
-#[cfg(feature = "fault-injection")]
-#[test]
-fn first_legacy_cli_plan_finishes_without_waiting_for_sentinel_readiness() {
-    use effigy_kernel::{ident, observe::Observed};
-    use std::io::Write;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-    use std::sync::mpsc;
-
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    install_legacy_bundle(&fixture);
-    let ready = fixture.home.join("sentinel-started");
-    let release = fixture.home.join("sentinel-release");
-    let wrapper = fixture.home.join("sentinel-wrapper");
-    let fifo = std::ffi::CString::new(release.as_os_str().as_bytes()).unwrap();
-    // SAFETY: fifo is a live NUL-terminated private pathname. mkfifo retains
-    // no pointer; no other fixture can create this path.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    fs::write(&wrapper, format!(
-        "#!/bin/sh\nif [ \"$1\" = __kernel-sentinel ]; then\n  echo $$ > '{}'\n  read release < '{}'\nfi\nexec '{}' \"$@\"\n",
-        ready.display(), release.display(), env!("CARGO_BIN_EXE_effigy"),
-    )).unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    let pin = fixture.repo.join(".effigy/sources.lock.json");
-    assert!(!pin.exists());
-    let started = Instant::now();
-    eprintln!("deadline discriminator: FIRST dev --plan; fresh HOME and no pin");
-    let (tx, rx) = mpsc::channel();
-    let (planned, helper) = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = std::panic::catch_unwind(|| {
-                fixture.run(
-                    &["dev", "--plan"],
-                    &[("EFFIGY_TEST_BUNDLE_SENTINEL", &wrapper)],
-                    Duration::from_secs(8),
-                )
-            });
-            tx.send(result).unwrap();
-        });
-        let mut helper = None;
-        loop {
-            if helper.is_none() {
-                if let Some(pid) = fs::read_to_string(&ready)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                {
-                    if let Observed::Verified(identity, _) = ident::process_identity(pid) {
-                        eprintln!("deadline discriminator: owned sentinel {identity:?} blocked before acknowledgement; pin={}", pin.exists());
-                        helper = Some(identity);
-                    }
-                }
-            }
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(result) => return (result, helper),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(error) => panic!("CLI worker disconnected: {error}"),
-            }
-        }
-    });
-    let elapsed = started.elapsed();
-    eprintln!("deadline discriminator: first plan returned in {}ms; helper_started={} pin={}; stderr follows:\n{}", elapsed.as_millis(), helper.is_some(), pin.exists(), fs::read_to_string(fixture.logs.join("stderr")).unwrap());
-    // Cleanup has its own bound, never extra workload time. Even the unfixed
-    // command's panic is resumed only after its exact helper is quiescent.
-    let cleanup = Instant::now() + Duration::from_secs(15);
-    let mut quiescent = !ready.exists();
-    if let Some(identity) = &helper {
-        loop {
-            let gone = match ident::process_identity(identity.pid) {
-                Observed::Absent(_) => true,
-                Observed::Verified(actual, _) => actual != *identity,
-                Observed::Unknown(_) => false,
-            };
-            if gone
-                || (matches!(
-                    ident::process_state(identity.pid),
-                    Observed::Verified(ident::ProcessState::Zombie, _)
-                ) && matches!(ident::process_identity(identity.pid), Observed::Verified(actual, _) if actual == *identity))
-            {
-                quiescent = true;
-                break;
-            }
-            // The release is private to the recorded wrapper. Nonblocking open
-            // cannot hang if the kernel has already stopped that helper.
-            if let Ok(mut file) = fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&release)
-            {
-                let _ = file.write_all(b"release\n");
-            }
-            if Instant::now() >= cleanup {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    if !quiescent {
-        let kept = fixture.owner.keep();
-        panic!(
-            "owned sentinel quiescence unproved; fixture retained at {}",
-            kept.display()
-        );
-    }
-    eprintln!("deadline discriminator: recorded helper quiescent before fixture removal");
-    let (ok, output) = planned.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    assert!(ok && output.contains("original"), "{output}");
-    assert!(pin.exists());
-    assert!(
-        elapsed < Duration::from_secs(8),
-        "first-launch-inclusive plan exceeded eight seconds"
-    );
-    assert!(
-        helper.is_none(),
-        "local import waited on an unused sentinel"
-    );
-}
-
-#[test]
-fn legacy_bytes_are_imported_before_a_failed_remote_update() {
-    let fixture = Fixture::new();
-    fixture.write_path_bundle();
-    install_legacy_bundle(&fixture);
-    let pin = fixture.repo.join(".effigy/sources.lock.json");
-    // Distinguish the two identical plan argv in any future timeout report.
-    eprintln!(
-        "legacy import: first plan starting (pin exists: {})",
-        pin.exists()
-    );
-    let (ok, output) = fixture.run(&["dev", "--plan"], &[], Duration::from_secs(8));
-    eprintln!("legacy import: first plan finished");
     assert!(ok, "{output}");
     assert!(output.contains("original"), "{output}");
-    // A read path imports the v0.14.1 bytes into the lock and never reaches the
-    // absent remote: the pin names those bytes from now on.
-    assert!(pin.exists(), "{output}");
-    let lock: serde_json::Value = serde_json::from_slice(&fs::read(&pin).unwrap()).unwrap();
-    let object = fixture
-        .repo
-        .join(".effigy")
-        .join(lock["sources"]["bundle"]["object"].as_str().unwrap());
-    for name in ["bundle.toml", "effigy.toml"] {
-        assert_eq!(
-            fs::read(object.join(name)).unwrap(),
-            fs::read(fixture.repo.join("bundle").join(name)).unwrap()
-        );
-    }
-    eprintln!("legacy import: executing pinned bytes");
-    let (ok, output) = fixture.run(&["dev"], &[], Duration::from_secs(20));
-    assert!(ok, "{output}");
-    assert!(output.contains("original"), "{output}");
-    let previous = fs::read(&pin).unwrap();
-    eprintln!("legacy import: explicit sync starting");
-    let (ok, output) = fixture.run(&["bundle", "sync"], &[], Duration::from_secs(20));
-    assert!(!ok, "{output}");
-    assert!(
-        output.contains("source acquisition exited 128: fatal: repository"),
-        "explicit sync did not reach the intended Git failure: {output}"
-    );
-    let absent = fixture.owner.path().join("absent-remote");
-    assert!(
-        output.contains(&format!("'{}' does not exist", absent.display())),
-        "explicit sync failed for a different repository: {output}"
-    );
-    assert_eq!(fs::read(pin).unwrap(), previous);
-    eprintln!("legacy import: final plan starting");
-    let (ok, output) = fixture.run(&["dev", "--plan"], &[], Duration::from_secs(8));
-    assert!(ok, "{output}");
-    assert!(output.contains("original"), "{output}");
-}
+    assert!(local.repo.join(".effigy/sources.lock.json").is_file());
 
-fn git_source_fixture(
-    root: &Path,
-) -> (PathBuf, effigy_manifest::SourcePreparation, PathBuf, String) {
-    let manifest = root.join("effigy.toml");
-    let home = root.join("home");
-    fs::create_dir(&home).unwrap();
-    let preparation = effigy_manifest::SourcePreparation {
-        home,
-        executable: PathBuf::from(env!("CARGO_BIN_EXE_effigy")),
-        cancel: Default::default(),
-        budget: Duration::from_secs(30),
-        next: effigy_kernel::outcome::Invocation::validated(
-            vec!["bundle".into(), "sync".into()],
-            |args| args == ["bundle", "sync"],
-        )
-        .unwrap(),
-        progress: effigy_manifest::SourceProgress::silent(),
-    };
-    let remote = root.join("remote");
-    fs::create_dir(&remote).unwrap();
-    let output = Command::new("git")
-        .args(["init", "--quiet", "--initial-branch=main"])
-        .arg(&remote)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    write_remote_bundle(&remote, "echo remote");
-    let revision = commit_remote(&remote, "initial");
-    fs::write(
-        &manifest,
-        format!(
-            "[bundle]\nbase = {{ type = \"git\", url = {} }}\n",
-            toml::Value::String(remote.to_string_lossy().into_owned())
-        ),
-    )
-    .unwrap();
-
-    let object = format!(
-        "cache/sources/pinned/{}",
-        effigy_core::git_source::sha256_hex(b"bundle")
-    );
-    let object_root = root.join(".effigy").join(&object);
-    fs::create_dir_all(&object_root).unwrap();
-    fs::write(
-        object_root.join("bundle.toml"),
-        "[bundle]\nname = \"fixture\"\n",
-    )
-    .unwrap();
-    fs::write(
-        object_root.join("effigy.toml"),
-        "[tasks.hello]\nrun = \"echo pinned\"\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join(".effigy").join("sources.lock.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "sources": {
-                "bundle": {
-                    "declaration": {"type": "git", "url": remote.to_string_lossy(), "ref": null},
-                    "object": object,
-                    "version": "pinned-version",
-                    "revision": revision,
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    (manifest, preparation, remote, revision)
-}
-
-fn write_remote_bundle(remote: &Path, task: &str) {
-    fs::write(remote.join("bundle.toml"), "[bundle]\nname = \"fixture\"\n").unwrap();
-    fs::write(
-        remote.join("effigy.toml"),
-        format!(
-            "[tasks.hello]\nrun = {}\n",
-            toml::Value::String(task.to_owned())
-        ),
-    )
-    .unwrap();
-}
-
-fn commit_remote(remote: &Path, message: &str) -> String {
-    for args in [
-        vec!["add", "."],
-        vec![
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.com",
-            "commit",
-            "--quiet",
-            "-m",
-            message,
-        ],
+    // Unpinned Git and OCI fail naming `effigy bundle sync` when offline.
+    for spec in [
+        r#"{ type = "git", url = "https://invalid.invalid/bundle.git" }"#,
+        r#"{ type = "oci", url = "ghcr.io/fixture/bundle:main" }"#,
     ] {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(remote)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let fixture = Fixture::new();
+        let path = install_blocking_remote_tools(&fixture, RemoteToolMode::Fail);
+        let path = Path::new(&path);
+        fs::write(
+            fixture.repo.join("effigy.toml"),
+            format!("[bundle]\nbase = {spec}\n"),
+        )
+        .unwrap();
+        let (ok, output) = fixture.run(&["dev"], &[("PATH", path)], Duration::from_secs(20));
+        assert!(!ok, "{spec}: {output}");
+        assert!(output.contains("effigy bundle sync"), "{spec}: {output}");
+        assert!(!fixture.repo.join(".effigy/sources.lock.json").exists());
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(remote)
-        .args(["rev-parse", "HEAD"])
-        .output()
+
+    // Pinned Git and OCI projects continue working offline.
+    for (spec, kind) in [
+        (
+            r#"{ type = "git", url = "https://invalid.invalid/bundle.git", ref = "main" }"#,
+            "git",
+        ),
+        (
+            r#"{ type = "oci", url = "ghcr.io/fixture/bundle:main" }"#,
+            "oci",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let path = install_blocking_remote_tools(&fixture, RemoteToolMode::Fail);
+        let path = Path::new(&path);
+        let object = "cache/sources/pinned/bundle";
+        let object_dir = fixture.repo.join(".effigy").join(object);
+        fs::create_dir_all(&object_dir).unwrap();
+        fs::write(
+            object_dir.join("bundle.toml"),
+            "[bundle]\nname = \"pinned\"\n",
+        )
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-fn source_generation_names(root: &Path) -> Vec<String> {
-    let path = root.join(".effigy/cache/sources");
-    let mut names = fs::read_dir(path)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    names.sort();
-    names
-}
-
-fn capture_source_progress(
-    preparation: &mut effigy_manifest::SourcePreparation,
-) -> std::sync::Arc<std::sync::Mutex<Vec<effigy_manifest::SourceProgressEvent>>> {
-    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = std::sync::Arc::clone(&events);
-    preparation.progress =
-        effigy_manifest::SourceProgress::to(move |event| sink.lock().unwrap().push(event));
-    events
-}
-
-#[test]
-fn unchanged_remote_check_does_not_create_a_generation_or_prune_note() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (manifest, mut preparation, _remote, _revision) = git_source_fixture(tmp.path());
-    let lock_before = fs::read(tmp.path().join(".effigy/sources.lock.json")).unwrap();
-    let events = capture_source_progress(&mut preparation);
-
-    let report = effigy_manifest::prepare_bundle_sources(&manifest, &preparation)
-        .unwrap()
+        fs::write(
+            object_dir.join("effigy.toml"),
+            "[tasks.dev]\nrun = \"echo pinned-offline\"\n",
+        )
         .unwrap();
-
-    assert!(report.notes.is_empty(), "{:?}", report.notes);
-    assert_eq!(source_generation_names(tmp.path()), ["pinned"]);
-    assert_eq!(
-        fs::read(tmp.path().join(".effigy/sources.lock.json")).unwrap(),
-        lock_before
-    );
-    assert!(!events.lock().unwrap().iter().any(|event| matches!(
-        event,
-        effigy_manifest::SourceProgressEvent::Note { message }
-            if message.contains("source generation")
-    )));
-}
-
-#[test]
-fn changed_remote_prunes_and_reports_the_previous_generation() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (manifest, mut preparation, remote, previous_revision) = git_source_fixture(tmp.path());
-    write_remote_bundle(&remote, "echo advanced");
-    let revision = commit_remote(&remote, "advanced");
-    assert_ne!(revision, previous_revision);
-    let events = capture_source_progress(&mut preparation);
-
-    let report = effigy_manifest::prepare_bundle_sources(&manifest, &preparation)
-        .unwrap()
+        let declaration = if kind == "git" {
+            serde_json::json!({ "type": "git", "url": "https://invalid.invalid/bundle.git", "ref": "main" })
+        } else {
+            serde_json::json!({ "type": "oci", "url": "ghcr.io/fixture/bundle:main" })
+        };
+        fs::create_dir_all(fixture.repo.join(".effigy")).unwrap();
+        fs::write(
+            fixture.repo.join(".effigy/sources.lock.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "sources": {
+                    "bundle": {
+                        "declaration": declaration,
+                        "object": object,
+                        "version": "sha256:pinned",
+                        "revision": "0123456789abcdef0123456789abcdef01234567",
+                    }
+                }
+            }))
+            .unwrap(),
+        )
         .unwrap();
-
-    assert_eq!(
-        report.sources["bundle"].version_hint.as_deref(),
-        Some(revision.as_str())
-    );
-    assert!(source_generation_names(tmp.path())
-        .iter()
-        .all(|name| name != "pinned"));
-    assert!(events.lock().unwrap().iter().any(|event| matches!(
-        event,
-        effigy_manifest::SourceProgressEvent::Note { message }
-            if message == "pruned 1 source generation nothing pins"
-    )));
-}
-
-#[test]
-fn failed_refresh_removes_its_generation_without_a_prune_note() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (manifest, mut preparation, remote, previous_revision) = git_source_fixture(tmp.path());
-    fs::write(remote.join("effigy.toml"), "[tasks.hello]\nrun = 42\n").unwrap();
-    let revision = commit_remote(&remote, "invalid bundle");
-    assert_ne!(revision, previous_revision);
-    let lock_before = fs::read(tmp.path().join(".effigy/sources.lock.json")).unwrap();
-    let events = capture_source_progress(&mut preparation);
-
-    let report = effigy_manifest::prepare_bundle_sources(&manifest, &preparation)
-        .unwrap()
+        fs::write(
+            fixture.repo.join("effigy.toml"),
+            format!("[bundle]\nbase = {spec}\n"),
+        )
         .unwrap();
-
-    assert!(!report.warnings.is_empty());
-    assert_eq!(
-        report.sources["bundle"].version_hint.as_deref(),
-        Some(previous_revision.as_str())
-    );
-    assert_eq!(source_generation_names(tmp.path()), ["pinned"]);
-    assert_eq!(
-        fs::read(tmp.path().join(".effigy/sources.lock.json")).unwrap(),
-        lock_before
-    );
-    assert!(!events.lock().unwrap().iter().any(|event| matches!(
-        event,
-        effigy_manifest::SourceProgressEvent::Note { message }
-            if message.contains("source generation")
-    )));
+        let (ok, output) = fixture.run(
+            &["dev", "--plan"],
+            &[("PATH", path)],
+            Duration::from_secs(20),
+        );
+        assert!(ok, "{kind} plan: {output}");
+        assert!(output.contains("pinned-offline"), "{kind} plan: {output}");
+        let (ok, output) = fixture.run(&["dev"], &[("PATH", path)], Duration::from_secs(20));
+        assert!(ok, "{kind} dev: {output}");
+        assert!(output.contains("pinned-offline"), "{kind} dev: {output}");
+    }
 }

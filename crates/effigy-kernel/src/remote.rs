@@ -381,7 +381,10 @@ impl RemoteCustody {
         // captured; a backend terminal frames on stdout instead.
         client_spec.terminal = match terminal {
             RemoteTerminal::None => Terminal::None,
-            RemoteTerminal::Stdin | RemoteTerminal::Tty => Terminal::Inherit { capture: true },
+            RemoteTerminal::Stdin | RemoteTerminal::Tty => Terminal::Inherit {
+                capture: true,
+                lease: true,
+            },
         };
         let stream = Arc::new(Mutex::new(stream::RegistrationStream::new(
             intent.clone(),

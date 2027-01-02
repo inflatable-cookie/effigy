@@ -91,17 +91,21 @@ pub(in crate::runner) fn run_plain(
     run: &mut TaskRun,
     command: PlainCommand<'_>,
 ) -> Result<PlainExit, RunnerError> {
-    run_plain_inner(run, command, None, false, false, true)
+    run_plain_inner(run, command, None, false, false, true, true)
 }
 
 /// A plain command that stays on this host whatever its scope selects. A
 /// suite's custody runs its command so: the environment it carries is the
 /// run's host scratch, which a remote machine must never receive.
+///
+/// Suites run side by side, so none of them takes the terminal: Effigy stays
+/// its foreground group, receives Ctrl-C itself and stops every suite, and a
+/// suite reads no terminal input.
 pub(in crate::runner) fn run_plain_on_host(
     run: &mut TaskRun,
     command: PlainCommand<'_>,
 ) -> Result<PlainExit, RunnerError> {
-    run_plain_inner(run, command, None, false, false, false)
+    run_plain_inner(run, command, None, false, false, false, false)
 }
 
 /// A plain command that is Effigy's own child process (a builtin or a script
@@ -116,7 +120,7 @@ pub(in crate::runner) fn run_effigy_child(
     stream: bool,
 ) -> Result<PlainExit, RunnerError> {
     let _scope = super::spawn_env::SpawnScope::inherit(launch);
-    run_plain_inner(run, command, Some(argv), true, stream, false)
+    run_plain_inner(run, command, Some(argv), true, stream, false, true)
 }
 
 fn run_plain_inner(
@@ -126,6 +130,7 @@ fn run_plain_inner(
     effigy_child: bool,
     stream: bool,
     may_place: bool,
+    lease_terminal: bool,
 ) -> Result<PlainExit, RunnerError> {
     let _waiting = CustodyWait::enter();
     // A command under a non-local platform may run on a Barge target instead.
@@ -150,6 +155,7 @@ fn run_plain_inner(
     let capture = command.capture;
     let terminal = Terminal::Inherit {
         capture: capture || relay,
+        lease: lease_terminal,
     };
     let mut process = match Running::start(run, command, argv, effigy_child, terminal)? {
         Started::Running(process) => process,
@@ -175,6 +181,14 @@ fn run_plain_inner(
     };
     let exit = loop {
         let routed = kernel::poll_router();
+        // Only one owner polling the router receives a signal. A signal
+        // another owner consumed still reaches this command, as it does for a
+        // pool's members, so a run of several suites stops every one of them.
+        if routed.is_empty() {
+            if let Some(signal) = kernel::interrupted_by() {
+                process.interrupt(signal);
+            }
+        }
         match process.poll(run, &routed, super::run::stop_requested())? {
             Waiting::Done(exit) => break exit,
             Waiting::Pending => {}

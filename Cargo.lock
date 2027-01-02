@@ -1003,7 +1003,6 @@ dependencies = [
  "effigy-scan",
  "effigy-tasks",
  "effigy-test-support",
- "effigy-tui",
  "effigy-ui",
  "libc",
  "serde",

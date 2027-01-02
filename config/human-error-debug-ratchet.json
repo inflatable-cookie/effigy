@@ -17,7 +17,6 @@
     "crates/effigy-kernel/src/run/checkout_custody.rs": 1,
     "crates/effigy-kernel/src/supervise.rs": 3,
     "crates/effigy-secrets/src/lib.rs": 2,
-    "src/runner/builtin_ports/test_session.rs": 3,
     "src/runner/bundle_command.rs": 1,
     "src/runner/deps_command.rs": 21,
     "src/runner/doctor_ports.rs": 3,

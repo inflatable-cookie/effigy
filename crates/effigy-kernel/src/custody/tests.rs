@@ -2093,9 +2093,38 @@ fn an_eligible_custody_group_owns_its_session_and_its_anchor_shares_it() {
         (Terminal::Pty, false, true),
         (Terminal::Foreground, true, false),
         (Terminal::Foreground, false, false),
-        (Terminal::Inherit { capture: true }, true, false),
-        (Terminal::Inherit { capture: true }, false, true),
-        (Terminal::Inherit { capture: false }, false, true),
+        (
+            Terminal::Inherit {
+                capture: true,
+                lease: true,
+            },
+            true,
+            false,
+        ),
+        (
+            Terminal::Inherit {
+                capture: true,
+                lease: true,
+            },
+            false,
+            true,
+        ),
+        (
+            Terminal::Inherit {
+                capture: false,
+                lease: true,
+            },
+            false,
+            true,
+        ),
+        (
+            Terminal::Inherit {
+                capture: false,
+                lease: false,
+            },
+            true,
+            true,
+        ),
     ] {
         assert_eq!(
             spawn::isolates_session(&terminal, stdin_is_terminal),

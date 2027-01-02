@@ -22,7 +22,7 @@ pub(super) fn try_run_builtin_test(
     resolved_root: &Path,
     catalogs: &[LoadedCatalog],
 ) -> Result<Option<String>, BuiltinError> {
-    let (mut flags, passthrough) = planning::extract_builtin_test_flags(&runtime_args.passthrough);
+    let (mut flags, passthrough) = planning::extract_builtin_test_flags(&runtime_args.passthrough)?;
     if let Some(options) = &task.options {
         flags.output_json |= options.json_mode;
         flags.plan_mode |= options.task_plan;
@@ -120,40 +120,19 @@ pub(super) fn try_run_builtin_test(
         }
     }
     let max_parallel = planning::builtin_test_max_parallel(catalogs, resolved_root);
-    // The TUI spawns its own processes, so it cannot put suites behind the
-    // caller's process custody or dispatch non-local suites through Barge.
-    // A caller that owns host suites runs them through that custody instead.
-    let has_non_local_host_suite = runnable.iter().any(|suite| {
-        execution::is_remote_placement_eligible(suite)
-            && !effigy_manifest::ManifestTaskPlatform::parse(&suite.platform)
-                .is_ok_and(|platform| platform.is_local())
-    });
-    let should_tui = !has_non_local_host_suite
-        && (!ports.custody_holds_host_suites() || ports.has_test_tui_source())
-        && execution::should_run_builtin_test_tui(flags.tui, runnable.len(), flags.output_json);
-    // The noninteractive path has no operator session to stop, so only the
-    // interactive one can contribute the session-level cancellation fact.
-    let session = if should_tui {
-        execution::run_builtin_test_targets_tui(ports, runnable)?
-    } else {
-        execution::BuiltinTestSession {
-            results: execution::run_builtin_test_targets_parallel(
-                ports,
-                runnable,
-                max_parallel,
-                flags.output_json,
-            )?,
-            stopped_by_user: false,
-        }
-    };
+    let results = execution::run_builtin_test_targets_parallel(
+        ports,
+        runnable,
+        max_parallel,
+        flags.output_json,
+    )?;
     render::finalize_builtin_test_outcome(
-        &session.results,
+        &results,
         &target_set.targets,
         suite_selection.requested_suite.as_deref(),
         &suite_selection.passthrough,
         flags.verbose_results,
         flags.output_json,
-        session.stopped_by_user,
     )
 }
 
@@ -238,13 +217,11 @@ pub(crate) enum BuiltinTestOutcome {
     Failed,
     /// The operator stopped the run before this suite reported a result.
     Cancelled,
-    /// The suite never started, so it proved nothing.
-    NotStarted,
 }
 
 impl BuiltinTestOutcome {
-    /// Only a suite that ran and passed is a success. A cancelled or
-    /// never-started suite is not, and no projection may turn it into one.
+    /// Only a suite that ran and passed is a success. A cancelled suite is not,
+    /// and no projection may turn it into one.
     pub(crate) fn success(self) -> bool {
         matches!(self, Self::Passed)
     }
@@ -254,7 +231,6 @@ impl BuiltinTestOutcome {
             Self::Passed => "passed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
-            Self::NotStarted => "not_started",
         }
     }
 }
