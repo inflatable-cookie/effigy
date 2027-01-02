@@ -15,26 +15,17 @@ port facts use the machine store. No legacy family is imported (Q-012 §3).
 The later workflows named in §9 remain separate from
 this relocation.
 
-### Attribution and cleanup claims (effigy#901, 2026-11-11)
+### Apply receipts and cleanup
 
-A frozen render may name its image by content digest (`image: sha256:<digest>`) rather
-than by repository. A bare digest names content, so an engine that reports that same
-immutable digest under the repository spelling it imported the image with still names
-the declared content: nerdctl answers `import@sha256:<digest>` for an OCI layout it
-loaded without a reference name, while the container's own `Image` field is the exact
-resolved id. `ImageIdentity::observe` and the window's row validation therefore bind a
-created row whose reported reference carries the declared digest, and still address the
-identity by id — the container's image id must equal this backend's lookup for the
-declared digest. A tag, another digest, or that spelling against a tagged render
-refuses exactly as before.
+The retired private activation route attributed container creation through
+before and after inventories of exact container IDs (effigy#901). Its receipts
+remain readable as historical evidence. Ordinary activation journals the
+backend apply and its outcome
+([052 §8.7](052-runtime-kernel-contract.md#87-journalled-environment-apply)).
 
-Settling a failed activation's Env run releases process custody and journalled effects;
-it does not remove the Compose project the apply may already have created. The failure
-sentence may therefore claim "exact owner cleanup settled" only when a fresh bounded
-read-only inventory of the owned project answers empty. Otherwise it reports the exact
-number and names of the owned containers that remain (or that their absence is
-unproven) and names the one down authority, `effigy container down`. Custody settlement
-is never reported as resource removal.
+Settling an apply records its disposition and releases any process custody
+owned by the run. Stopping the Compose project is a separate transition.
+Failed attached bring-up uses the down transition described in §3.
 
 Owner: environment reconciler (Queue lane `v015-environment`)
 Kernel: [052](052-runtime-kernel-contract.md) §5.9, §11
@@ -243,23 +234,23 @@ and ends persistence, so a later task start is held again.
 
 ## 6. Backend seam
 
-`EnvironmentBackend` is the seam ("reconcile this environment from its
-render", Q-004): `reconcile`, `stop` and an exact-identity `inventory`.
-`ColimaBackend` runs `colima nerdctl --profile <profile> -- compose …`;
-`DockerBackend` runs the host `docker` CLI on its resolved context (Docker
-Desktop on macOS, Docker Engine on Linux). An Apple Containers adapter
-implements the same trait; it must pass the strict-fake adapter suite and
-052 §5.10 before it is selectable.
+`BackendSelection` in `effigy_containers::environment` identifies the engine,
+its exact target and the reason it was selected. The runner supplies the
+apply and stop operations to the reconciler, which journals them under
+`Gate(Env)`. `BackendSelection::compose_invocation` resolves the program and
+arguments for Compose on that selection. Colima targets the selected profile
+through `colima nerdctl`. Docker targets the selected context or endpoint
+through the host `docker` CLI (Docker Desktop on macOS, Docker Engine on
+Linux). Process-level CLI fixtures exercise targeting for both engines (§10).
+The native Apple Containers backend remains deferred (Q-022).
 
-The engine and its precedence are one resolver,
-`effigy_containers::backend::exact_backend` (effigy#230). Highest first:
+`effigy_containers::backend::exact_backend` resolves the engine (effigy#230).
+Highest first:
 
-1. `EFFIGY_COMPOSE_BACKEND` for this invocation;
-2. the environment record;
-3. the v0.14.1 per-checkout metadata file, read only until Prepare records
-   the environment;
-4. the user preference in `~/.effigy/config.toml`;
-5. the manifest driver default.
+1. `EFFIGY_COMPOSE_BACKEND` for this invocation
+2. the environment record
+3. the user preference in `~/.effigy/config.toml`
+4. the manifest driver default
 
 When a Colima runtime read fails, Effigy checks the targeted profile's
 inventory, status and SSH reachability. A profile listed as running but
@@ -310,10 +301,8 @@ nothing from the host: host actions run in the host CLI (052 §8).
 split, the guest PTY and the session reservation are removed; a guest runs
 locally and host actions run in the host CLI
 ([052 §8](052-runtime-kernel-contract.md#8-host-and-guest-model)). An
-independently invoked host CLI remains subject to the owning engine's canonical
-gate,
-custody and authorization checks. The session-aware down and reserved
-outside-gate ordering in §3 remain mandatory.
+independently invoked host CLI follows the owning engine's gate, custody and
+authorization checks. §3 describes the ordinary bring-up and down transitions.
 
 ### 8.1 Host sidecars (adopted)
 
@@ -394,22 +383,16 @@ a projection, never authority (effigy#458).
 
 - `data_from` as a data claim (052 I-A3): current handover behaviour stays.
 - `container retire` removes resources by scope record, not as a transition.
-- The #512 workspace activation caller has an unmerged production-orchestration
-  implementation and a prior fake-backend end-to-end result. It is currently
-  guarded before preparation/admission until private-output runner and
-  workspace-preparation paths are qualified and connected; review of cleanup-only
-  guarded unwind and the integration-budget recheck after observation remains
-  required. This evidence does not qualify a real backend. The retired private
-  activation's command coverage no longer applies: a guest runs locally and host
-  actions run in the host CLI (052 §8). Native backend qualification remains
-  outstanding.
+- Native backend qualification remains outstanding. The prior fake-backend
+  evidence for #512 covered the retired private activation route. §10 lists
+  the proofs for ordinary activation.
 
 ## 10. Proofs
 
 | Proof | Selector |
 | --- | --- |
 | Record, stopped publication, apply-run attach, exempt permit | `test:kernel:environment` |
-| Strict-fake engine; transition matrix against live, interrupted and unknown holders; EPERM, ENOSPC and SIGKILL at every crossing of up, down and reset, with O2, O3, O5, O6, O7 oracles; process-level strict fakes for both adapters | `test:containers:environment` |
+| Strict-fake engine; transition matrix against live, interrupted and unknown holders; EPERM, ENOSPC and SIGKILL at every crossing of up, down and reset, with O2, O3, O5, O6, O7 oracles; process-level CLI fixtures for Colima and Docker | `test:containers:environment` |
 | Runner cutover: lifecycle, task activation, managed runs, handover, deferral, builder recovery | `test:environment:runner` |
 | Busy refusal diagnostics: the live exact-gate holder, terminal and successor observations, unreadable identity, the original wait deadline, explicit unknown/absent record semantics, held-by and journal-contention controls, with no backend call | `test:environment:busy-diagnostics` (the one-sentence refusal in `runner::environment::tests` and the refusal-command test) |
 | One apply: `up -d --remove-orphans` from task preparation, and a compose failure reported as an error | `test:containers:mount-prepare`, `test:containers:generations:callers` |
@@ -452,8 +435,8 @@ acknowledgement, client-claim and release-cause tombstones cannot expire while
 any related owner, claim or operation is live, unresolved or Unknown; only then
 may the N-day policy apply. Missing legacy evidence is Unknown. Rollback requires
 quiescence and identity/ownership checks, and refuses potential post-backup data
-loss or orphaned resources absent explicit operator-authorized recovery. The migration, data-loss review and backup/restore review remain
-future work and do not qualify the current workspace activation caller.
+loss or orphaned resources absent explicit operator-authorized recovery. Migration,
+data-loss review and backup/restore review belong to any future claim journal.
 
 ## 12. Gateway diagnostic disposition before v0.15 freeze
 
@@ -466,8 +449,6 @@ writing or handing the stream to the child. Existing bytes and append behavior
 are preserved. This repairs only a log opened during that normal operation; it
 does not sweep unopened legacy logs or repair directory and ancestor
 permissions. Raw diagnostic contents remain a separate exposure limit. The fix
-does not qualify native gateway behavior or release acceptance, and workspace
-Phase A apply and preparation still require qualified private or discarded
-output before their production path is accepted. Tom's v0.15 acceptance of the
-remaining raw-output and historical-file limits is recorded in the v0.15
-qualification receipts.
+does not qualify native gateway behavior or release acceptance. Tom's v0.15
+acceptance of the remaining raw-output and historical-file limits is recorded
+in the v0.15 qualification receipts.
