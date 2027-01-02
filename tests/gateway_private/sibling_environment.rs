@@ -176,6 +176,7 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
         };
         assert_first_unchanged();
         up(second);
+        assert!(recorded_host_processes(&checkout).iter().any(still_running));
         assert_first_unchanged();
         assert_served(second);
         assert_ne!(

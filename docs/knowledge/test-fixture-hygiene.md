@@ -26,6 +26,11 @@ the discovery primitive there; the environment marker still reaches every
 descendant and is what Linux reads. `EFFIGY_TEST_SUITE_MARKER` names the marker
 file, which the guard removes when it ends.
 
+Kernel custody closes the marker descriptor, so an environment that a task
+started would be invisible on macOS. `spawn_owned` therefore adds `@<suite>` to
+`NEXTEST_TEST_NAME`, which Effigy repeats in the arguments of every supervisor
+and sentinel, and the guard also matches that argument.
+
 The guard clears the suite's own unit: negative controls live in
 `crates/effigy-test-support/tests/suite_guard.rs` — a `setsid` child that traps
 TERM and HUP and then panics, and a runner killed mid-test. Both require the
@@ -93,7 +98,8 @@ overwrites slots 3 and 4 and closes everything above them, its environment holds
 only the custody nonce, and `__kernel-anchor` exists as positive evidence of the
 original group identity. Owner death, a settled checkout or a missing state root
 does not prove group closure, so nothing here retires on those grounds and
-the sweep never signals a custody anchor, supervisor, sentinel or payload.
+the sweep never signals a custody anchor or payload. It does signal a supervisor
+or sentinel that a test left running, which then stops its own group.
 Contract 052 settlement owns them: it stops workload members only on that
 evidence, stops the anchor last, and then releases the shared checkout lease.
 What does retire an anchor is the group itself: it stays while any workload
@@ -301,15 +307,15 @@ it started. Two things make that enough on both systems:
 - A fixture command that clears its environment passes `suite_identity()` on,
   so Linux finds the gateway, the supervisors and every child by
   `EFFIGY_TEST_SUITE`.
-- Kernel custody closes inherited descriptors, so on macOS the guard sees the
-  gateway and the supervisors but not a supervised child. Ending the supervisor
-  ends the child's group. A listener that left the group ends itself: every
-  listener fixture calls `exit_with_fixture`, which exits when its folder or the
-  guard's `EFFIGY_TEST_SUITE_MARKER` file is gone, or after ten minutes.
+- On macOS the guard sees the gateway and the supervisors but not a supervised
+  child. Ending the supervisor ends the child's group. A listener that left the
+  group ends itself: every listener fixture calls `exit_with_fixture`, which
+  exits when its folder or the guard's marker file is gone, or after ten minutes.
 
 `managed_host_adapterless_cleanup_stops_survivors_after_an_interrupted_parent`
-proves it: a test starts a gateway, a listener with a background job and a
-double-forked server, then dies by SIGKILL under the real guard. It removes the
+proves it: a test starts a gateway and, through a task, a listener with a
+background job and a double-forked server, then dies by SIGKILL under the real
+guard. It removes the
 dead test's folder only after `close_root` has seen its kernel helpers settle,
 because a supervisor can still be writing there (effigy#617).
 

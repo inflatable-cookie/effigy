@@ -139,7 +139,13 @@ fn spawn_owned_inner(command: &mut Command, establish_group: bool) -> io::Result
                 .filter(|name| !name.is_empty())
                 .map(std::ffi::OsString::from)
         });
-        if let Some(test_name) = test_name {
+        if let Some(mut test_name) = test_name {
+            // Effigy repeats this name in each helper's arguments. The token
+            // lets the guard find a helper that lost its descriptor.
+            if let Some(suite) = std::env::var_os("EFFIGY_TEST_SUITE") {
+                test_name.push("@");
+                test_name.push(suite);
+            }
             let marker = test_name.to_string_lossy();
             let arg0 = format!(
                 "{} --effigy-suite-test={marker}",

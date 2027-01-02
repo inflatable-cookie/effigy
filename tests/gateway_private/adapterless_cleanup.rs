@@ -37,22 +37,6 @@ os._exit(0)
     checkout
 }
 
-/// Starts the environment and returns its listener's recorded state.
-fn start_ready(checkout: &Path, cleanup: &ManagedContainerCleanup, profile: &str) -> Value {
-    let report = parse_json_success(run_container_cli(
-        checkout,
-        cleanup,
-        &["up", "--detach", "--json"],
-    ));
-    assert_eq!(
-        report["managed_host_listeners"][0]["status"], "ready",
-        "{report}"
-    );
-    let state = read_json_file(&listener_state_path(checkout, profile, LISTENER_NAME));
-    assert_eq!(state["status"], "ready", "{state}");
-    state
-}
-
 fn read_pid(path: &Path) -> u32 {
     let text = fs::read_to_string(path).expect("a ready listener wrote its PID files");
     text.trim().parse().expect("fixture PID")
@@ -75,7 +59,17 @@ fn managed_host_listener_double_forked_server_is_ready() {
     let domain = "adapterless-double-fork.host.test";
     let checkout = double_fork_environment(&setup, profile, domain);
     let cleanup = setup.cleanup(&checkout, profile);
-    start_ready(&checkout, &cleanup, profile);
+    let report = parse_json_success(run_container_cli(
+        &checkout,
+        &cleanup,
+        &["up", "--detach", "--json"],
+    ));
+    assert_eq!(
+        report["managed_host_listeners"][0]["status"], "ready",
+        "{report}"
+    );
+    let state = read_json_file(&listener_state_path(&checkout, profile, LISTENER_NAME));
+    assert_eq!(state["status"], "ready", "{state}");
     let body = setup.verified_https(domain);
     assert!(body.contains("double-forked"), "{body}");
 
@@ -93,7 +87,9 @@ fn managed_host_listener_double_forked_server_is_ready() {
 
 /// The test the proof below kills: it starts a gateway, a supervised listener
 /// with a background job, and a double-forked server, writes down their PIDs
-/// and its fixture folder, then dies by SIGKILL so that no `Drop` runs.
+/// and its fixture folder, then dies by SIGKILL so that no `Drop` runs. A task
+/// starts the environment, because kernel custody then closes the guard's
+/// descriptor before the environment's supervisor exists.
 #[test]
 #[ignore = "started by the interrupted-parent cleanup proof"]
 fn managed_host_adapterless_cleanup_owner_helper() {
@@ -101,8 +97,18 @@ fn managed_host_adapterless_cleanup_owner_helper() {
     let setup = AdapterlessSetup::new();
     let profile = "adapterless-owner";
     let checkout = double_fork_environment(&setup, profile, "adapterless-owner.host.test");
+    let manifest = checkout.join("effigy.toml");
+    let task = format!(
+        "\n[tasks.\"fixture:up\"]\ndurable = true\nrun = {}\n",
+        toml_quote(&format!("\"{EFFIGY}\" container web up --detach"))
+    );
+    let text = fs::read_to_string(&manifest).expect("owner manifest") + &task;
+    fs::write(&manifest, text).expect("append the starting task");
     let cleanup = setup.cleanup(&checkout, profile);
-    let state = start_ready(&checkout, &cleanup, profile);
+    let started = fixture_task_command(&checkout, &cleanup, &["fixture:up"]).output_owned();
+    assert_success(started.expect("run the starting task"));
+    let state = read_json_file(&listener_state_path(&checkout, profile, LISTENER_NAME));
+    assert_eq!(state["status"], "ready", "{state}");
     let gateway = private_gateway_status(setup.private_gateway()).expect("private gateway");
     let started = serde_json::json!({
         "root": setup.path(),
