@@ -1,7 +1,10 @@
 use effigy_test_support::process::FixtureCommandExt;
 use serde_json::Value;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use effigy_cli::HelpTopic;
 
 use super::support::{
     assert_cli_help_matches_topic, git_commit_all, git_stdout, init_git_repo,
@@ -143,110 +146,121 @@ fn cli_general_help_json_envelope_is_identical_across_the_flag_and_command_route
     );
 }
 
-fn command_help(command: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args([command, "--help"])
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy")
+fn checked_help(root: &Path, args: &[&str]) -> String {
+    let output = run_help_cli(root, args);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).expect("utf8 help")
 }
 
 #[test]
 fn cli_command_help_is_specific() {
-    let cases: &[(&str, fn(&str))] = &[
-        ("tasks", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Tasks, false);
-            assert!(stdout.contains("tasks Help"));
-            assert!(stdout.contains(
-                "effigy tasks [--all] [--repo <PATH>] [--task <TASK_NAME>] [--resolve <SELECTOR>]"
-            ));
-            assert!(!stdout.contains("doctor Help"));
-        }),
-        ("doctor", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Doctor, false);
-            assert!(stdout.contains("doctor Help"));
-            assert!(stdout.contains("effigy doctor [--repo <PATH>] [--fix] [--verbose] [--json]"));
-            assert!(!stdout.contains("tasks Help"));
-        }),
-        ("docs", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Docs, false);
-            for marker in [
-        "docs Help",
-        "effigy docs check links [--repo <PATH>] [<FILE>...] [--json]",
-        "effigy docs check headings [--repo <PATH>] <FILE>... --require-heading <TEXT>... [--json]",
-        "effigy docs check paths [--repo <PATH>] <PATH>... [--json]",
-        "effigy docs check contains [--repo <PATH>] <FILE>... --require <TEXT>... [--json]",
-        "effigy docs check forbidden [--repo <PATH>] <FILE>... --forbid <TEXT>... [--json]",
-        "effigy docs check index [--repo <PATH>] [--policy-index <NAME>] [--dir <PATH>] [--index <PATH>] [--json]",
-        "effigy docs check next-action [--repo <PATH>] [--policy <NAME>] [--json]",
-        "effigy docs check workflow-paths [--repo <PATH>] [--dir <PATH>] [--json]",
-        "effigy docs add-log-index [--repo <PATH>] <LOG_FILE> [--json]",
-    ] {
-        assert!(stdout.contains(marker), "missing {marker}");
-    }
-            assert!(!stdout.contains("contracts Help"));
-        }),
-        ("contracts", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Contracts, false);
-            assert!(stdout.contains("contracts Help"));
-            assert!(stdout.contains(
-        "effigy contracts check-json [--repo <PATH>] [--index <PATH>] [--contract <PATH>] [--changed-only <BASE>] [--print-selected[=text|json]] [--validate-selection] [--artifact <PATH>] [--json]"
-    ));
-            assert!(!stdout.contains("effigy contracts validate-selection"));
-            assert!(stdout.contains("--validate-selection"));
-            assert!(!stdout.contains("docs Help"));
-        }),
-        ("release", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Release, false);
-            assert!(stdout.contains("release Help"));
-            assert!(stdout.contains("effigy release:preflight"));
-            assert!(stdout.contains("effigy release:metadata"));
-            assert!(stdout.contains("effigy release receipt"));
-            assert!(!stdout.contains("contracts Help"));
-        }),
-        ("container", |stdout: &str| {
-            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Container, false);
-            assert!(stdout.contains("container Help"));
-            assert!(stdout.contains(
-        "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]"
-    ));
-            assert!(stdout.contains(
-        "effigy container <NAME> logs [--repo <PATH>] [--service <NAME>] [--follow] [--json]"
-    ));
-            assert!(stdout.contains(
-        "effigy container <NAME> shell [--repo <PATH>] [--service <NAME>] [--command <CMD>]"
-    ));
-            assert!(stdout.contains(
-        "effigy container cache list [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--json]"
-    ));
-            assert!(
-        stdout.contains(
-            "effigy container cache prune [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--yes] [--json]"
-        )
+    type HelpCase = (
+        &'static str,
+        Option<HelpTopic>,
+        &'static [&'static str],
+        &'static [&'static str],
+        bool,
     );
-            assert!(stdout.contains("effigy container volume list --global [--orphans] [--json]"));
-            assert!(stdout.contains("effigy container <NAME> cache list [--repo <PATH>] [--json]"));
-            assert!(stdout.contains("effigy container <NAME> data list [--repo <PATH>] [--json]"));
-            assert!(stdout.contains(
-                "effigy container <NAME> data export <VOLUME> <PATH> [--repo <PATH>] [--json]"
-            ));
-            assert!(stdout.contains(
-        "effigy container [<NAME>] data dump [<FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--db-dump <FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--push] [--repo <PATH>] [--json]"
-    ));
-            assert!(stdout.contains(
-        "effigy container <NAME> data import <VOLUME> <PATH> [--repo <PATH>] [--yes] [--json]"
-    ));
-            assert!(stdout.contains(
-        "effigy container data seed [--db-seed <FILE|OCI>|<TARGET>=<FILE|OCI>]... [--no-prompt] [--yes] [--repo <PATH>] [--json]"
-    ));
-            assert!(!stdout.contains("distribution Help"));
-        }),
+    let root = temp_workspace("command-help");
+    let cases: &[HelpCase] = &[
+        (
+            "tasks",
+            Some(HelpTopic::Tasks),
+            &[
+                "tasks Help",
+                "effigy tasks [--all] [--repo <PATH>] [--task <TASK_NAME>] [--resolve <SELECTOR>]",
+            ],
+            &["doctor Help"],
+            true,
+        ),
+        (
+            "doctor",
+            Some(HelpTopic::Doctor),
+            &[
+                "doctor Help",
+                "effigy doctor [--repo <PATH>] [--fix] [--verbose] [--json]",
+            ],
+            &["tasks Help"],
+            false,
+        ),
+        (
+            "docs",
+            Some(HelpTopic::Docs),
+            &[
+                "docs Help",
+                "effigy docs check links [--repo <PATH>] [<FILE>...] [--json]",
+                "effigy docs check headings [--repo <PATH>] <FILE>... --require-heading <TEXT>... [--json]",
+                "effigy docs check paths [--repo <PATH>] <PATH>... [--json]",
+                "effigy docs check contains [--repo <PATH>] <FILE>... --require <TEXT>... [--json]",
+                "effigy docs check forbidden [--repo <PATH>] <FILE>... --forbid <TEXT>... [--json]",
+                "effigy docs check index [--repo <PATH>] [--policy-index <NAME>] [--dir <PATH>] [--index <PATH>] [--json]",
+                "effigy docs check next-action [--repo <PATH>] [--policy <NAME>] [--json]",
+                "effigy docs check workflow-paths [--repo <PATH>] [--dir <PATH>] [--json]",
+                "effigy docs add-log-index [--repo <PATH>] <LOG_FILE> [--json]",
+            ],
+            &["contracts Help"],
+            true,
+        ),
+        (
+            "contracts",
+            Some(HelpTopic::Contracts),
+            &[
+                "contracts Help",
+                "effigy contracts check-json [--repo <PATH>] [--index <PATH>] [--contract <PATH>] [--changed-only <BASE>] [--print-selected[=text|json]] [--validate-selection] [--artifact <PATH>] [--json]",
+                "--validate-selection",
+            ],
+            &["effigy contracts validate-selection", "docs Help"],
+            false,
+        ),
+        (
+            "release",
+            Some(HelpTopic::Release),
+            &[
+                "release Help",
+                "effigy release:preflight",
+                "effigy release:metadata",
+                "effigy release receipt",
+            ],
+            &["contracts Help"],
+            true,
+        ),
+        (
+            "container",
+            Some(HelpTopic::Container),
+            &[
+                "container Help",
+                "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]",
+                "effigy container <NAME> logs [--repo <PATH>] [--service <NAME>] [--follow] [--json]",
+                "effigy container <NAME> shell [--repo <PATH>] [--service <NAME>] [--command <CMD>]",
+                "effigy container cache list [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--json]",
+                "effigy container cache prune [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--yes] [--json]",
+                "effigy container volume list --global [--orphans] [--json]",
+                "effigy container <NAME> cache list [--repo <PATH>] [--json]",
+                "effigy container <NAME> data list [--repo <PATH>] [--json]",
+                "effigy container <NAME> data export <VOLUME> <PATH> [--repo <PATH>] [--json]",
+                "effigy container [<NAME>] data dump [<FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--db-dump <FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--push] [--repo <PATH>] [--json]",
+                "effigy container <NAME> data import <VOLUME> <PATH> [--repo <PATH>] [--yes] [--json]",
+                "effigy container data seed [--db-seed <FILE|OCI>|<TARGET>=<FILE|OCI>]... [--no-prompt] [--yes] [--repo <PATH>] [--json]",
+            ],
+            &["distribution Help"],
+            false,
+        ),
+        ("state", None, &[], &[], true),
     ];
-    for &(command, check) in cases {
-        let output = command_help(command);
-        assert!(output.status.success(), "{command}: {output:?}");
-        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-        check(&stdout);
+    for &(command, topic, required, absent, check_alias) in cases {
+        let direct = checked_help(&root, &[command, "--help"]);
+        if let Some(topic) = topic {
+            assert_cli_help_matches_topic(&direct, topic, false);
+        }
+        for marker in required {
+            assert!(direct.contains(marker), "{command}: missing {marker}");
+        }
+        for marker in absent {
+            assert!(!direct.contains(marker), "{command}: unexpected {marker}");
+        }
+        if check_alias {
+            assert_eq!(checked_help(&root, &["help", command]), direct, "{command}");
+        }
     }
 }
 
@@ -286,11 +300,7 @@ fn cli_repo_pulse_prints_migration_guidance() {
     );
 }
 
-fn help_cli_command(
-    executable: &std::path::Path,
-    root: &std::path::Path,
-    args: &[&str],
-) -> Command {
+fn help_cli_command(executable: &Path, root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(executable);
     // Help parity compares complete output. Its version input must not sample
     // another test's mutable executable checkout between separate CLI calls.
@@ -302,14 +312,10 @@ fn help_cli_command(
     command
 }
 
-fn run_help_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
-    help_cli_command(
-        std::path::Path::new(env!("CARGO_BIN_EXE_effigy")),
-        root,
-        args,
-    )
-    .output_owned()
-    .expect("run effigy")
+fn run_help_cli(root: &Path, args: &[&str]) -> Output {
+    help_cli_command(Path::new(env!("CARGO_BIN_EXE_effigy")), root, args)
+        .output_owned()
+        .expect("run effigy")
 }
 
 #[test]
@@ -336,119 +342,84 @@ fn cli_help_repo_group_lists_only_repository_intelligence_commands() {
 }
 
 #[test]
-fn cli_help_command_and_direct_command_help_render_the_same_facts() {
-    let root = temp_workspace("help-command-parity");
-    for command in ["docs", "release", "tasks", "state", "config", "scan"] {
-        let via_help = run_help_cli(&root, &["help", command]);
-        let via_flag = run_help_cli(&root, &[command, "--help"]);
-        assert!(via_help.status.success(), "`effigy help {command}` failed");
-        assert!(
-            via_flag.status.success(),
-            "`effigy {command} --help` failed"
-        );
-        assert_eq!(
-            String::from_utf8(via_help.stdout).expect("utf8 stdout"),
-            String::from_utf8(via_flag.stdout).expect("utf8 stdout"),
-            "`effigy help {command}` drifted from `effigy {command} --help`"
-        );
-    }
-}
-
-#[test]
 fn cli_help_parity_is_stable_across_owned_checkout_identity_changes() {
-    let owner =
-        effigy_test_support::Fixture::new("effigy-cli-private-").expect("owned version fixture");
-    let root = owner.path();
+    let fixture =
+        effigy_test_support::Fixture::new("effigy-help-version-").expect("owned checkout");
+    let root = fixture.path();
     write_effigy_release_root_marker(root);
-    fs::write(root.join(".gitignore"), "/target/\n").expect("ignore copied binary");
+    fs::write(root.join(".gitignore"), "/target/\n").unwrap();
     init_git_repo(root);
     git_commit_all(root, "private version fixture");
     let binary = root.join("target/debug/effigy");
-    fs::create_dir_all(binary.parent().expect("binary parent")).expect("binary directory");
-    fs::copy(env!("CARGO_BIN_EXE_effigy"), &binary).expect("copy actual CLI binary");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_effigy"), &binary).unwrap();
     assert_eq!(git_stdout(root, &["status", "--porcelain"]), "");
 
-    let clean_version = format!(
+    #[cfg(unix)]
+    let git_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join("target");
+        let shim = dir.join("git");
+        fs::write(&shim, "#!/bin/sh\ntouch target/git-probed\nexit 1\n").unwrap();
+        fs::set_permissions(shim, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::join_paths(
+            std::iter::once(dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap()
+    };
+    let invoke = |args: &[&str], pinned: bool| {
+        let mut command = help_cli_command(&binary, root, args);
+        if !pinned {
+            command.env_remove("EFFIGY_ACTIVE_VERSION");
+        }
+        #[cfg(unix)]
+        command.env("PATH", &git_path);
+        let output = command.output_owned().expect("run owned effigy");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = format!(
         "v{}+local.{}",
         env!("CARGO_PKG_VERSION"),
         git_stdout(root, &["rev-parse", "--short=7", "HEAD"])
     );
-    let unpinned = |args: &[&str]| {
-        let output = help_cli_command(&binary, root, args)
-            .env_remove("EFFIGY_ACTIVE_VERSION")
-            .output_owned()
-            .expect("real default identity CLI");
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).expect("UTF-8 CLI output")
-    };
-    assert_eq!(
-        unpinned(&["--version"]),
-        format!("effigy v{}\n", env!("CARGO_PKG_VERSION")),
-        "an unstamped development binary must not probe Git"
-    );
+    let dirty = format!("{clean}.dirty");
     let stamp = binary.with_extension("active-version");
-    fs::write(&stamp, &clean_version).expect("record clean build identity");
-    assert_eq!(
-        unpinned(&["--version"]),
-        format!("effigy {clean_version}\n")
-    );
-    let clean_json: Value =
-        serde_json::from_str(&unpinned(&["--json", "--version"])).expect("default version JSON");
-    assert_eq!(clean_json["result"]["active_version"], clean_version);
-    assert_eq!(
-        clean_json["result"]["binary"]["display_version"],
-        clean_version
-    );
-    let clean_help = unpinned(&["help", "docs"]);
-    assert!(clean_help.contains(&clean_version));
-    let stable_help = help_cli_command(&binary, root, &["help", "docs"])
-        .output_owned()
-        .expect("pinned clean help");
-    assert!(stable_help.status.success(), "{stable_help:?}");
-
-    fs::write(root.join("untracked-fixture"), "owned change\n").expect("dirty private checkout");
-    assert_eq!(
-        unpinned(&["--version"]),
-        format!("effigy {clean_version}\n"),
-        "checkout edits do not change the recorded build identity"
-    );
-    fs::write(&stamp, format!("{clean_version}.dirty")).expect("record changed build identity");
-    assert_eq!(
-        unpinned(&["--version"]),
-        format!("effigy {clean_version}.dirty\n")
-    );
-    let dirty_json: Value = serde_json::from_str(&unpinned(&["--json", "--version"]))
-        .expect("default dirty version JSON");
-    assert_eq!(
-        dirty_json["result"]["active_version"],
-        format!("{clean_version}.dirty")
-    );
-    assert_eq!(
-        dirty_json["result"]["binary"]["display_version"],
-        format!("{clean_version}.dirty")
-    );
-    let dirty_help = unpinned(&["docs", "--help"]);
-    assert!(dirty_help.contains(&format!("{clean_version}.dirty")));
-    assert_ne!(
-        clean_help, dirty_help,
-        "default identity must expose the changed stamp"
-    );
-    let help_facts = |text: &str| {
-        text.split_once("\ndocs Help\n")
-            .expect("substantive docs help")
-            .1
-            .to_owned()
+    let assert_version = |version: &str| {
+        assert_eq!(invoke(&["--version"], false), format!("effigy {version}\n"));
+        let json: Value = serde_json::from_str(&invoke(&["--json", "--version"], false)).unwrap();
+        assert_eq!(json["binary"], json["result"]["binary"]);
+        assert_eq!(json["binary"]["active_version"], version);
+        assert_eq!(json["binary"]["display_version"], version);
+        assert_eq!(json["result"]["active_version"], version);
+        assert_eq!(json["result"]["display"], format!("effigy {version}"));
     };
-    assert_eq!(help_facts(&clean_help), help_facts(&dirty_help));
 
-    let stable_direct = help_cli_command(&binary, root, &["docs", "--help"])
-        .output_owned()
-        .expect("pinned dirty help");
-    assert!(stable_direct.status.success(), "{stable_direct:?}");
-    assert_eq!(stable_help.stdout, stable_direct.stdout);
-    eprintln!(
-        "owned identity counterexample: {clean_version} -> {clean_version}.dirty; \
-         recorded help facts match, changed stamp changes output, env override matches exactly"
+    assert_eq!(
+        invoke(&["--version"], false),
+        format!("effigy v{}\n", env!("CARGO_PKG_VERSION"))
+    );
+    fs::write(&stamp, &clean).unwrap();
+    assert_version(&clean);
+    let clean_help = invoke(&["help", "docs"], false);
+    let pinned_help = invoke(&["help", "docs"], true);
+
+    fs::write(root.join("untracked-fixture"), "owned change\n").unwrap();
+    assert_eq!(invoke(&["--version"], false), format!("effigy {clean}\n"));
+    fs::write(&stamp, &dirty).unwrap();
+    assert_version(&dirty);
+    let dirty_help = invoke(&["docs", "--help"], false);
+    assert!(clean_help.contains(&clean));
+    assert!(dirty_help.contains(&dirty));
+    assert_ne!(clean_help, dirty_help);
+    assert_eq!(
+        clean_help.split_once("\ndocs Help\n").unwrap().1,
+        dirty_help.split_once("\ndocs Help\n").unwrap().1,
+    );
+    assert_eq!(pinned_help, invoke(&["docs", "--help"], true));
+    assert!(
+        !root.join("target/git-probed").exists(),
+        "help or version probed Git"
     );
 }
 
@@ -483,86 +454,6 @@ fn cli_manifest_selector_named_after_a_help_group_keeps_task_routing() {
     let help_stdout = String::from_utf8(help.stdout).expect("utf8 stdout");
     assert!(help_stdout.contains("Repo Commands"), "got: {help_stdout}");
     assert!(!help_stdout.contains("effigy graph"), "got: {help_stdout}");
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_version_json_uses_one_identity_snapshot_during_checkout_change() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let owner = effigy_test_support::Fixture::new("effigy-cli-private-")
-        .expect("owned identity race fixture");
-    let root = owner.path();
-    write_effigy_release_root_marker(root);
-    fs::write(root.join(".gitignore"), "/target/\n").expect("ignore private binary and shim");
-    init_git_repo(root);
-    git_commit_all(root, "identity snapshot fixture");
-    let expected = format!(
-        "v{}+local.{}",
-        env!("CARGO_PKG_VERSION"),
-        git_stdout(root, &["rev-parse", "--short=7", "HEAD"])
-    );
-    let target = root.join("target");
-    let binary = target.join("debug/effigy");
-    let shim_dir = target.join("identity-bin");
-    fs::create_dir_all(binary.parent().unwrap()).expect("binary directory");
-    fs::create_dir_all(&shim_dir).expect("shim directory");
-    fs::copy(env!("CARGO_BIN_EXE_effigy"), &binary).expect("copy actual CLI");
-    let stamp = binary.with_extension("active-version");
-    fs::write(&stamp, &expected).expect("record build identity");
-    // Keep the old Git race control: any identity probe would mutate this
-    // private checkout. Version presentation must never invoke that probe.
-    let shim = shim_dir.join("git");
-    fs::write(
-        &shim,
-        r#"#!/bin/sh
-/usr/bin/git "$@"
-result=$?
-if [ "$result" = 0 ] && [ "$1" = status ]; then
-    printf observed >> target/identity-status-count
-    : > untracked-identity-change
-fi
-exit "$result"
-"#,
-    )
-    .expect("identity shim");
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("executable shim");
-    let mut path = vec![shim_dir];
-    path.extend(std::env::split_paths(
-        &std::env::var_os("PATH").expect("host PATH"),
-    ));
-    let output = help_cli_command(&binary, root, &["--json", "--version"])
-        .env_remove("EFFIGY_ACTIVE_VERSION")
-        .env("PATH", std::env::join_paths(path).expect("private PATH"))
-        .output_owned()
-        .expect("actual JSON version command");
-    assert!(output.status.success(), "{output:?}");
-    let value: Value = serde_json::from_slice(&output.stdout).expect("version JSON");
-    assert!(
-        !root.join("untracked-identity-change").exists(),
-        "version invoked Git"
-    );
-    assert!(
-        !target.join("identity-status-count").exists(),
-        "version invoked Git"
-    );
-    assert_eq!(value["binary"], value["result"]["binary"]);
-    assert_eq!(value["binary"]["active_version"], expected);
-    assert_eq!(value["binary"]["display_version"], expected);
-    assert_eq!(value["result"]["active_version"], expected);
-    assert_eq!(value["result"]["display"], format!("effigy {expected}"));
-    // A subsequent public command observes a new recorded identity; no global
-    // cache or environment override hides the changed stamp.
-    fs::write(&stamp, format!("{expected}.dirty")).expect("record next identity");
-    let dirty = help_cli_command(&binary, root, &["--version"])
-        .env_remove("EFFIGY_ACTIVE_VERSION")
-        .output_owned()
-        .expect("dirty version command");
-    assert!(dirty.status.success());
-    assert_eq!(
-        String::from_utf8(dirty.stdout).unwrap(),
-        format!("effigy {expected}.dirty\n")
-    );
 }
 
 #[test]
@@ -675,52 +566,15 @@ fn cli_help_for_builtin_owned_help_matches_the_direct_command_exactly() {
     ];
 
     for (command, required) in cases {
-        let via_help = run_help_cli(&root, &["help", command]);
-        let via_flag = run_help_cli(&root, &[command, "--help"]);
-
-        assert_eq!(
-            via_help.status.code(),
-            Some(0),
-            "`effigy help {command}` should exit 0"
-        );
-        assert_eq!(
-            via_flag.status.code(),
-            Some(0),
-            "`effigy {command} --help` should exit 0"
-        );
-        assert_eq!(
-            via_help.status.code(),
-            via_flag.status.code(),
-            "`effigy help {command}` and `effigy {command} --help` should share an exit status"
-        );
-
-        let help_stdout = String::from_utf8(via_help.stdout).expect("utf8 stdout");
-        let flag_stdout = String::from_utf8(via_flag.stdout).expect("utf8 stdout");
-
-        // Non-vacuous: the shared output must be substantive command help.
-        assert!(
-            help_stdout.len() > 200,
-            "`effigy help {command}` produced suspiciously little output: {help_stdout}"
-        );
+        let help = checked_help(&root, &["help", command]);
+        assert!(help.len() > 200, "{command}: {help}");
         for token in required {
-            assert!(
-                help_stdout.contains(token),
-                "`effigy help {command}` is missing `{token}`: {help_stdout}"
-            );
+            assert!(help.contains(token), "{command}: missing {token}");
         }
-        assert!(
-            !help_stdout.contains("Invalid command arguments"),
-            "`effigy help {command}` still errors: {help_stdout}"
-        );
-        assert!(
-            !help_stdout.contains("Work Commands"),
-            "`effigy help {command}` fell back to general help: {help_stdout}"
-        );
-
-        assert_eq!(
-            help_stdout, flag_stdout,
-            "`effigy help {command}` drifted from `effigy {command} --help`"
-        );
+        for token in ["Invalid command arguments", "Work Commands"] {
+            assert!(!help.contains(token), "{command}: unexpected {token}");
+        }
+        assert_eq!(help, checked_help(&root, &[command, "--help"]), "{command}");
     }
 }
 
