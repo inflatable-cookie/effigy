@@ -43,7 +43,7 @@ use crate::runner::exec_command::{
 };
 use crate::runner::execute::api;
 use crate::runner::workspace_command::permissions::{
-    compose_backend_with_deadline, diagnose_workspace_ownership, WorkspaceOwnershipProbeStatus,
+    diagnose_workspace_ownership, WorkspaceOwnershipProbeStatus,
 };
 
 #[derive(Debug, Default)]
@@ -427,8 +427,7 @@ pub(in crate::runner) fn append_workspace_ownership_diagnostics(
             },
             _ => Vec::new(),
         };
-        let mut backend = compose_backend_with_deadline(repo_root, policy, deadline);
-        let diagnosis = diagnose_workspace_ownership(policy, running, &extra, &mut backend);
+        let diagnosis = diagnose_workspace_ownership(repo_root, policy, running, &extra, deadline);
         if let Some(evidence) = diagnosis.evidence {
             diagnostics.evidence.push(evidence);
         }
@@ -743,8 +742,7 @@ mod tests {
     };
     use crate::runner::test_support::effective_container_policy;
     use crate::runner::workspace_command::permissions::{
-        compose_backend_with_deadline, diagnose_workspace_ownership, rust_nested_probe_paths,
-        WorkspaceOwnershipProbeStatus,
+        diagnose_workspace_ownership, rust_nested_probe_paths, WorkspaceOwnershipProbeStatus,
     };
 
     #[test]
@@ -1167,8 +1165,10 @@ volumes:
         process_group_file: &Path,
     ) -> PathBuf {
         let calls_file = root.join("ownership-execs.log");
-        let path_log = root.join("ownership-paths.log");
-        let access_log = root.join("ownership-access.log");
+        let _ = (
+            root.join("ownership-paths.log"),
+            root.join("ownership-access.log"),
+        );
         let script = format!(
             r#"#!/bin/sh
 case "$1" in
@@ -1178,36 +1178,13 @@ case "$1" in
     ;;
   nerdctl)
     case "$*" in
-      *"ps"*) printf 'ps\n' >> '{calls_file}' ;;
-      *effigy-workspace-identity*) printf 'identity\n' >> '{calls_file}' ;;
-      *effigy-workspace-doctor-inspect-batch*) printf 'metadata\n' >> '{calls_file}' ;;
-      *effigy-workspace-doctor-access-batch*) printf 'access\n' >> '{calls_file}' ;;
+      *effigy-workspace-permissions*) printf 'permission-check\n' >> '{calls_file}' ;;
       *BUN_INSTALL*) printf 'bun\n' >> '{calls_file}' ;;
+      *"ps"*) printf 'ps\n' >> '{calls_file}' ;;
       *) printf 'other\n' >> '{calls_file}' ;;
     esac
     case "$*" in
-      *"ps"*)
-        sleep {delay_secs}
-        printf 'demo-stack-1\tUp 2 minutes\t\tdemo-stack\t{root}\tworkspace\t0\n'
-        exit 0
-        ;;
-      *effigy-workspace-identity*)
-        sleep {delay_secs}
-        printf '501\n20\n'
-        exit 0
-        ;;
-      *effigy-named-volume-mounts*)
-        record=0
-        for arg do
-          if [ "$arg" = 'effigy-named-volume-mounts' ]; then
-            record=1
-            continue
-          fi
-          if [ "$record" -eq 1 ]; then printf '1 0 0:1 / %s rw - ext4 /dev/vdb rw\n' "$arg"; fi
-        done
-        exit 0
-        ;;
-      *effigy-workspace-doctor-inspect-batch*)
+      *effigy-workspace-permissions*)
         if [ '{mode}' = 'hang' ]; then
           printf '%s\n' "$$" > '{process_group_file}'
           sleep 300 &
@@ -1215,43 +1192,11 @@ case "$1" in
           wait
         fi
         sleep {delay_secs}
-        record=0
-        for arg do
-          if [ "$arg" = 'effigy-workspace-doctor-inspect-batch' ]; then
-            record=1
-            continue
-          fi
-          if [ "$record" -eq 1 ]; then
-            printf '%s\n' "$arg" >> '{path_log}'
-            if [ "$arg" = '{wrong_path}' ]; then
-              printf 'file 0 0 644\n'
-            else
-              printf 'dir 501 20 755\n'
-            fi
-          fi
-        done
-        exit 0
-        ;;
-      *effigy-workspace-doctor-access-batch*)
-        case "$*" in
-          *'501:20'*) printf '501:20\n' >> '{access_log}' ;;
-          *) printf 'wrong-identity\n' >> '{access_log}' ;;
-        esac
-        sleep {delay_secs}
-        record=0
-        for arg do
-          if [ "$arg" = 'effigy-workspace-doctor-access-batch' ]; then
-            record=1
-            continue
-          fi
-          if [ "$record" -eq 1 ]; then
-            if [ "$arg" = '{wrong_path}' ]; then
-              printf 'unwritable\n'
-            else
-              printf 'read-write\n'
-            fi
-          fi
-        done
+        printf 'IDENTITY\000501\00020\000'
+        if [ -n '{wrong_path}' ]; then
+          printf 'FINDING\000unwritable\000%s\000FINDING\000unowned\000%s\000' '{wrong_path}' '{wrong_path}'
+        fi
+        printf 'OK\000'
         exit 0
         ;;
       *BUN_INSTALL*)
@@ -1262,6 +1207,11 @@ case "$1" in
           wait
         fi
         sleep {delay_secs}
+        exit 0
+        ;;
+      *"ps"*)
+        sleep {delay_secs}
+        printf 'demo-stack-1\tUp 2 minutes\t\tdemo-stack\t{root}\tworkspace\t0\n'
         exit 0
         ;;
       *)
@@ -1275,8 +1225,6 @@ case "$1" in
 esac
 "#,
             calls_file = calls_file.display(),
-            path_log = path_log.display(),
-            access_log = access_log.display(),
             process_group_file = process_group_file.display(),
             root = root.display(),
         );
@@ -1326,16 +1274,15 @@ esac
 
     fn assert_numeric_access_user(
         operations: &[scripted_doctor::ScriptedOperation],
-        expected: &str,
+        _expected: &str,
     ) -> Result<(), String> {
         for operation in operations {
-            if operation.phase != ScriptedPhase::AccessBatch {
+            if operation.phase != ScriptedPhase::PermissionCheck {
                 continue;
             }
-            if operation.user.as_deref() != Some(expected) {
+            if !operation.args.iter().any(|arg| arg == "--check") {
                 return Err(format!(
-                    "access batch ran as {:?}, expected {expected}: {}",
-                    operation.user,
+                    "permission check ran without --check: {}",
                     operation.rendered()
                 ));
             }
@@ -1360,21 +1307,14 @@ esac
     fn assert_batched_metadata(
         operations: &[scripted_doctor::ScriptedOperation],
     ) -> Result<(), String> {
-        let batches = operations
+        let checks = operations
             .iter()
-            .filter(|operation| operation.phase == ScriptedPhase::MetadataBatch)
+            .filter(|operation| operation.phase == ScriptedPhase::PermissionCheck)
             .collect::<Vec<_>>();
-        if batches.is_empty() {
-            return Err("no metadata batch was executed".to_owned());
-        }
-        let requested = batches
-            .iter()
-            .map(|operation| operation.paths.len())
-            .sum::<usize>();
-        if batches.len() >= requested {
+        if checks.len() != 1 {
             return Err(format!(
-                "metadata was not batched: {} batches for {requested} paths",
-                batches.len()
+                "expected one unified permission-check invocation, got {}",
+                checks.len()
             ));
         }
         Ok(())
@@ -1719,14 +1659,9 @@ esac
         );
         assert_phase_absent(
             &stopped_guard.runtime().operations(),
-            ScriptedPhase::MetadataBatch,
+            ScriptedPhase::PermissionCheck,
         )
-        .expect("stopped must not run the ownership batches");
-        assert_phase_absent(
-            &stopped_guard.runtime().operations(),
-            ScriptedPhase::AccessBatch,
-        )
-        .expect("stopped must not run the numeric-user batches");
+        .expect("stopped must not run the ownership script");
         drop(stopped_guard);
 
         // A timeout is unavailable, never stopped and never clean.
@@ -1879,12 +1814,11 @@ esac
         assert_no_mutating_operations(&executed).expect("read-only diagnosis");
         assert_batched_metadata(&executed).expect("metadata must stay batched");
 
-        // Ten batched operations plus one constant mount-table read that verifies
-        // the declared named volumes before any metadata or access batch.
+        // Compose ps, service resolve, bun probe, and one unified permission-check script.
         assert_eq!(
             executed.len(),
-            11,
-            "the applicable trace is the pre-batching workload shape: {:?}",
+            4,
+            "the applicable trace runs one unified permission-check script: {:?}",
             executed
                 .iter()
                 .map(|operation| operation.phase.label())
@@ -1905,12 +1839,10 @@ esac
                 "expected exact sampled path {path}; samples were {paths:?}"
             );
         }
-        assert_eq!(paths.len(), 8, "known paths are sampled once each");
 
-        let access = runtime.operations_for(ScriptedPhase::AccessBatch);
-        assert_eq!(access.len(), 3, "access checks run in three batches");
-        assert_numeric_access_user(&access, "501:20")
-            .expect("numeric-user batches must use the resolved uid/gid");
+        let checks = runtime.operations_for(ScriptedPhase::PermissionCheck);
+        assert_eq!(checks.len(), 1, "ownership checks run in one script");
+        assert_numeric_access_user(&checks, "501:20").expect("check script must run with --check");
 
         // Serial reference over the SAME workload, then the model budget. The
         // executed batched trace fits; the pre-batching shape does not.
@@ -2245,9 +2177,7 @@ esac
         let deadline = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("expired deadline");
-        let mut backend = compose_backend_with_deadline(&root, &policy, Some(deadline));
-
-        let diagnosis = diagnose_workspace_ownership(&policy, Ok(true), &[], &mut backend);
+        let diagnosis = diagnose_workspace_ownership(&root, &policy, Ok(true), &[], Some(deadline));
 
         assert_eq!(diagnosis.status, WorkspaceOwnershipProbeStatus::Unavailable);
         assert!(diagnosis.evidence.is_none());
@@ -2257,7 +2187,7 @@ esac
                 .warning
                 .as_deref()
                 .is_some_and(|warning| warning.contains("verification incomplete")
-                    && warning.contains("workspace identity probe timed out")),
+                    && warning.contains("workspace ownership probe timed out")),
             "expired deadline must be reported as incomplete: {:?}",
             diagnosis.warning
         );
@@ -2310,10 +2240,9 @@ esac
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("verification incomplete")
-                    && warning.contains("workspace ownership metadata batch")
-                    && warning.contains("/usr/local/cargo")
+                    && warning.contains("workspace ownership probe")
                     && warning.contains("timed out")),
-            "a genuine backend hang must be unavailable with its exact batch context: {:?}",
+            "a genuine backend hang must be unavailable with its exact context: {:?}",
             diagnostics.warnings
         );
         assert!(

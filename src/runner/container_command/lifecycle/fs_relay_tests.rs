@@ -47,18 +47,28 @@ case "$subcmd" in
     esac
     ;;
   exec)
-    marker=""
     for arg in "$@"; do
-      case "$arg" in
-        effigy-named-volume-mounts) cat "$state/mountinfo"; exit 0 ;;
-        effigy-workspace-identity) printf '501\n20\n'; exit 0 ;;
-        effigy-perm-inspect-batch|effigy-perm-find-batch|effigy-perm-access-batch) marker="$arg"; continue ;;
-      esac
-      case "$marker:$arg" in
-        effigy-perm-inspect-batch:/*) printf 'dir 501 20 755\n' ;;
-        effigy-perm-find-batch:/*) printf 'clean\n' ;;
-        effigy-perm-access-batch:/*) printf 'ready\n' ;;
-      esac
+      if [ "$arg" = effigy-workspace-permissions ]; then
+        detached=""
+        want_nv=0
+        for item in "$@"; do
+          if [ "$want_nv" -eq 1 ]; then
+            want_nv=0
+            if ! grep -Fq " $item " "$state/mountinfo" 2>/dev/null; then
+              detached="$detached $item"
+            fi
+          elif [ "$item" = --named-volume ]; then
+            want_nv=1
+          fi
+        done
+        if [ -n "$detached" ]; then
+          printf 'IDENTITY\000501\00020\000'
+          for d in $detached; do printf 'DETACHED\000%s\000' "$d"; done
+          exit 1
+        fi
+        printf 'IDENTITY\000501\00020\000OK\000'
+        exit 0
+      fi
     done
     ;;
   ps)

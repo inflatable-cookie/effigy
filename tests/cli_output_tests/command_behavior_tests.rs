@@ -3524,10 +3524,7 @@ mounts = ["./app:/workspace"]
     // integration stage even though managed children enter via exec.
     let runtime_calls = fake.calls();
     assert!(
-        runtime_calls.contains("effigy-perm-find-batch")
-            || runtime_calls.contains("effigy-perm-inspect-batch")
-            || runtime_calls.contains("effigy-perm-access-batch")
-            || runtime_calls.contains("effigy-perm-mkdir-batch"),
+        runtime_calls.contains("effigy-workspace-permissions"),
         "expected workspace permission preparation during up, got: {runtime_calls}"
     );
 

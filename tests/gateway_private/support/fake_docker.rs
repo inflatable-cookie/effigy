@@ -445,44 +445,10 @@ PYDYNAMIC
         esac
       fi
       case "$args" in
-        *effigy-named-volume-mounts*)
-          record=0
-          for arg in "$@"; do
-            if [ "$arg" = effigy-named-volume-mounts ]; then record=1; continue; fi
-            if [ "$record" -eq 1 ]; then printf "1 0 0:1 / %s rw - ext4 /dev/vdb rw\n" "$arg"; fi
-          done
+        *effigy-workspace-permissions*)
+          printf 'IDENTITY\000501\00020\000OK\000'
           ;;
-        *effigy-perm-inspect-batch*)
-          record=0
-          for arg in "$@"; do
-            if [ "$arg" = effigy-perm-inspect-batch ]; then record=1; continue; fi
-            if [ "$record" -eq 1 ]; then
-              case "$arg" in
-                */.cargo-build-lock) printf "file 501 20 644\n" ;;
-                *) printf "dir 501 20 755\n" ;;
-              esac
-            fi
-          done
-          ;;
-        *effigy-perm-find-batch*)
-          record=0; skip=2
-          for arg in "$@"; do
-            if [ "$arg" = effigy-perm-find-batch ]; then record=1; continue; fi
-            if [ "$record" -eq 1 ]; then
-              if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); else printf "clean\n"; fi
-            fi
-          done
-          ;;
-        *effigy-perm-access-batch*)
-          record=0; directory=0
-          for arg in "$@"; do
-            if [ "$arg" = effigy-perm-access-batch ]; then record=1; continue; fi
-            if [ "$record" -eq 1 ]; then
-              if [ "$directory" -eq 0 ]; then directory=1; else printf "ready\n"; directory=0; fi
-            fi
-          done
-          ;;
-        *effigy-workspace-identity*|*"id -u"*)
+        *"id -u"*)
           printf "501\n20\n"
           ;;
       esac

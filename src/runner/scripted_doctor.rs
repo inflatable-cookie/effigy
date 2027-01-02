@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use effigy_containers::EffectiveContainerPolicy;
 
 use crate::runner::error::RunnerError;
-use crate::runner::workspace_command::permissions::NAMED_VOLUME_MOUNTINFO_MARKER;
+use crate::runner::workspace_command::permissions::WORKSPACE_PERMISSIONS_MARKER;
 
 /// Model cost charged for one executed script operation. This is the
 /// controlled backend latency the pre-batching doctor measured per round trip;
@@ -43,10 +43,7 @@ pub(in crate::runner) enum ScriptedPhase {
     ServiceResolve,
     LivenessComposePs,
     BunProbe,
-    Identity,
-    MetadataBatch,
-    AccessBatch,
-    MountInfo,
+    PermissionCheck,
     Unexpected,
 }
 
@@ -57,10 +54,7 @@ impl ScriptedPhase {
             Self::ServiceResolve => "service-resolve",
             Self::LivenessComposePs => "compose-ps",
             Self::BunProbe => "bun",
-            Self::Identity => "identity",
-            Self::MetadataBatch => "metadata",
-            Self::AccessBatch => "access",
-            Self::MountInfo => "named-volume-mounts",
+            Self::PermissionCheck => "permission-check",
             Self::Unexpected => "unexpected",
         }
     }
@@ -77,6 +71,7 @@ pub(in crate::runner) struct ScriptedOperation {
     /// Paths handed to a metadata/access batch, in argv order.
     pub paths: Vec<String>,
     /// The `-u` user the production argv requested, when present.
+    #[allow(dead_code)]
     pub user: Option<String>,
     /// True when the argv contains a mutating command (`chown`/`mkdir`/...),
     /// which the read-only doctor must never issue.
@@ -251,19 +246,16 @@ impl ScriptedDoctor {
             .collect()
     }
 
-    /// All paths requested across metadata batches, in order.
+    /// All paths requested by permission-check invocations, in order.
     pub(in crate::runner) fn requested_metadata_paths(&self) -> Vec<String> {
-        self.operations_for(ScriptedPhase::MetadataBatch)
+        self.operations_for(ScriptedPhase::PermissionCheck)
             .into_iter()
             .flat_map(|operation| operation.paths)
             .collect()
     }
 
     pub(in crate::runner) fn requested_access_paths(&self) -> Vec<String> {
-        self.operations_for(ScriptedPhase::AccessBatch)
-            .into_iter()
-            .flat_map(|operation| operation.paths)
-            .collect()
+        self.requested_metadata_paths()
     }
 
     fn is_passthrough(&self, phase: ScriptedPhase) -> bool {
@@ -332,43 +324,20 @@ fn with_runtime<R>(body: impl FnOnce(&ScriptedDoctor) -> Option<R>) -> Option<R>
 
 /// Classify a production launch into a scripted phase and its salient argv.
 pub(in crate::runner) fn classify(program: &str, args: &[String]) -> ScriptedRequest {
-    let mutating = args.iter().any(|arg| {
-        matches!(arg.as_str(), "chown" | "mkdir" | "chmod")
-            || (arg == "-execdir" && args.iter().any(|value| value == "chown"))
-    });
     let user = args
         .iter()
         .position(|arg| arg == "-u")
         .and_then(|index| args.get(index + 1))
         .cloned();
-    let marker_paths = |marker: &str| -> Vec<String> {
-        args.iter()
-            .position(|arg| arg == marker)
-            .map(|index| args[index + 1..].to_vec())
-            .unwrap_or_default()
-    };
+    let perm_args = args
+        .iter()
+        .position(|arg| arg == WORKSPACE_PERMISSIONS_MARKER)
+        .map(|index| &args[index + 1..]);
 
     let phase = if program.contains("colima") || program.contains("docker") {
         match args.first().map(String::as_str) {
             Some("status") => ScriptedPhase::ColimaStatus,
-            _ if args.iter().any(|arg| arg == "effigy-workspace-identity") => {
-                ScriptedPhase::Identity
-            }
-            _ if args
-                .iter()
-                .any(|arg| arg == "effigy-workspace-doctor-inspect-batch") =>
-            {
-                ScriptedPhase::MetadataBatch
-            }
-            _ if args
-                .iter()
-                .any(|arg| arg == "effigy-workspace-doctor-access-batch") =>
-            {
-                ScriptedPhase::AccessBatch
-            }
-            _ if args.iter().any(|arg| arg == NAMED_VOLUME_MOUNTINFO_MARKER) => {
-                ScriptedPhase::MountInfo
-            }
+            _ if perm_args.is_some() => ScriptedPhase::PermissionCheck,
             _ if args.iter().any(|arg| arg.contains("BUN_INSTALL")) => ScriptedPhase::BunProbe,
             _ if args.iter().any(|arg| arg == "ps") => {
                 if args.iter().any(|arg| arg == "-q") {
@@ -383,11 +352,21 @@ pub(in crate::runner) fn classify(program: &str, args: &[String]) -> ScriptedReq
         ScriptedPhase::Unexpected
     };
 
-    let paths = match phase {
-        ScriptedPhase::MetadataBatch => marker_paths("effigy-workspace-doctor-inspect-batch"),
-        ScriptedPhase::AccessBatch => marker_paths("effigy-workspace-doctor-access-batch"),
-        ScriptedPhase::MountInfo => marker_paths(NAMED_VOLUME_MOUNTINFO_MARKER),
-        _ => Vec::new(),
+    let mutating = if let Some(script_args) = perm_args {
+        !script_args
+            .iter()
+            .any(|arg| arg == "--check" || arg == "--mounts-only")
+    } else {
+        args.iter().any(|arg| {
+            matches!(arg.as_str(), "chown" | "mkdir" | "chmod")
+                || (arg == "-execdir" && args.iter().any(|value| value == "chown"))
+        })
+    };
+
+    let paths = if let Some(script_args) = perm_args {
+        extract_script_probe_paths(script_args)
+    } else {
+        Vec::new()
     };
 
     ScriptedRequest {
@@ -398,6 +377,31 @@ pub(in crate::runner) fn classify(program: &str, args: &[String]) -> ScriptedReq
         user,
         mutating,
     }
+}
+
+fn extract_script_probe_paths(script_args: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < script_args.len() {
+        match script_args[i].as_str() {
+            "--verify" | "--verify-required" | "--owned-recursive" | "--owned-shallow"
+            | "--forbidden-rust" | "--extra" => {
+                if let Some(p) = script_args.get(i + 1) {
+                    paths.push(p.clone());
+                }
+                i += 2;
+            }
+            "--nested" => {
+                if let Some(p) = script_args.get(i + 2) {
+                    paths.push(p.clone());
+                }
+                i += 3;
+            }
+            "--user" | "--mountinfo" | "--named-volume" | "--boundary" | "--ro-child" => i += 2,
+            _ => i += 1,
+        }
+    }
+    paths
 }
 
 /// Intercept the shared `run_command_capture_until` boundary. Returns `None`
@@ -623,42 +627,85 @@ pub(in crate::runner) fn ownership_handler(
                 Some(path) => format!("{path}/install\n"),
                 None => String::new(),
             }),
-            ScriptedPhase::Identity => {
-                ScriptedAnswer::ok(format!("{}\n{}\n", fixture.identity.0, fixture.identity.1))
-            }
-            ScriptedPhase::MetadataBatch => {
-                let records = request
-                    .paths
+            ScriptedPhase::PermissionCheck => {
+                let script_args = request
+                    .args
                     .iter()
-                    .map(|path| fixture.metadata_record(path))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ScriptedAnswer::ok(format!("{records}\n"))
+                    .position(|arg| arg == WORKSPACE_PERMISSIONS_MARKER)
+                    .map(|idx| &request.args[idx + 1..])
+                    .unwrap_or(&[]);
+                ScriptedAnswer::ok(simulate_permission_check(&fixture, script_args))
             }
-            ScriptedPhase::AccessBatch => {
-                let records = request
-                    .paths
-                    .iter()
-                    .map(|path| fixture.access_record(path))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ScriptedAnswer::ok(format!("{records}\n"))
-            }
-            ScriptedPhase::MountInfo => ScriptedAnswer::ok(synthetic_mountinfo(&request.paths)),
             ScriptedPhase::Unexpected => ScriptedAnswer::failed(127, "unexpected scripted launch"),
         }
     })
 }
 
-/// A mount table in which each declared path is mounted, as a live container
-/// reports its named volumes. Only the declared paths are reported.
-fn synthetic_mountinfo(paths: &[String]) -> String {
-    paths
-        .iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let id = 100 + index;
-            format!("{id} 0 0:{id} / {path} rw,relatime - ext4 /dev/vdb rw\n")
-        })
-        .collect()
+fn simulate_permission_check(fixture: &OwnershipFixture, script_args: &[String]) -> String {
+    let mut roots = Vec::new();
+    let mut nested: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < script_args.len() {
+        match script_args[i].as_str() {
+            "--verify" | "--verify-required" | "--owned-recursive" | "--owned-shallow"
+            | "--forbidden-rust" | "--extra" => {
+                if let Some(p) = script_args.get(i + 1) {
+                    if !roots.contains(p) {
+                        roots.push(p.clone());
+                    }
+                }
+                i += 2;
+            }
+            "--nested" => {
+                if let (Some(parent), Some(child)) =
+                    (script_args.get(i + 1), script_args.get(i + 2))
+                {
+                    nested.push((parent.clone(), child.clone()));
+                }
+                i += 3;
+            }
+            "--user" | "--mountinfo" | "--named-volume" | "--boundary" | "--ro-child" => i += 2,
+            _ => i += 1,
+        }
+    }
+    let (uid, gid) = fixture.identity;
+    let mut out = format!("IDENTITY\0{uid}\0{gid}\0");
+    let probe = |path: &str, out: &mut String| -> bool {
+        let meta = fixture.metadata_record(path);
+        if meta == "missing" {
+            return true;
+        }
+        if meta == "symlink" {
+            out.push_str(&format!("FINDING\0symlink\0{path}\0"));
+            return false;
+        }
+        let mut clean = true;
+        if fixture.access_record(path) == "unwritable" {
+            out.push_str(&format!("FINDING\0unwritable\0{path}\0"));
+            clean = false;
+        }
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        let puid = parts.get(1).and_then(|v| v.parse::<u32>().ok());
+        let pgid = parts.get(2).and_then(|v| v.parse::<u32>().ok());
+        if puid != Some(uid) || pgid != Some(gid) {
+            out.push_str(&format!("FINDING\0unowned\0{path}\0"));
+            clean = false;
+        }
+        clean
+    };
+    let mut clean_roots = Vec::new();
+    for root in &roots {
+        if probe(root, &mut out) {
+            clean_roots.push(root.clone());
+        }
+    }
+    for root in &clean_roots {
+        for (parent, child) in &nested {
+            if parent == root && !probe(child, &mut out) {
+                break;
+            }
+        }
+    }
+    out.push_str("OK\0");
+    out
 }
