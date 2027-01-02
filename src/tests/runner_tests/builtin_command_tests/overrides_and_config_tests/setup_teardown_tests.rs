@@ -34,39 +34,54 @@ fn run_manifest_task_builtin_test_lifecycle_order_follows_teardown_policy() {
     const RUN_OK: &str = "#!/bin/sh\nprintf 'run\\n' >> events.log\nexit 0\n";
     const RUN_FAILS: &str = "#!/bin/sh\nprintf 'run\\n' >> events.log\nexit 1\n";
 
-    // (case, manifest lines after `run`, suite script, failing exit code, events)
-    let cases: [(&str, [&str; 3], &str, Option<i32>, &[&str]); 4] = [
-        (
-            "default teardown runs after success",
-            [SETUP, TEARDOWN, ""],
-            RUN_OK,
-            None,
-            &["setup", "run", "teardown"],
-        ),
-        (
-            "always teardown runs after a suite failure",
-            [SETUP, TEARDOWN, ALWAYS],
-            RUN_FAILS,
-            Some(1),
-            &["setup", "run", "teardown"],
-        ),
-        (
-            "default teardown is skipped after a suite failure",
-            [SETUP, TEARDOWN, ""],
-            RUN_FAILS,
-            Some(1),
-            &["setup", "run"],
-        ),
-        (
-            "always teardown runs after a setup failure and the suite is skipped",
-            [SETUP_FAILS, TEARDOWN, ALWAYS],
-            RUN_OK,
-            Some(2),
-            &["setup", "teardown"],
-        ),
+    struct Case {
+        name: &'static str,
+        /// Manifest lines after `run`: setup, teardown and the policy.
+        manifest: [&'static str; 3],
+        script: &'static str,
+        /// The suite's failing exit code; `None` when the run succeeds.
+        failing_code: Option<i32>,
+        events: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            name: "default teardown runs after success",
+            manifest: [SETUP, TEARDOWN, ""],
+            script: RUN_OK,
+            failing_code: None,
+            events: &["setup", "run", "teardown"],
+        },
+        Case {
+            name: "always teardown runs after a suite failure",
+            manifest: [SETUP, TEARDOWN, ALWAYS],
+            script: RUN_FAILS,
+            failing_code: Some(1),
+            events: &["setup", "run", "teardown"],
+        },
+        Case {
+            name: "default teardown is skipped after a suite failure",
+            manifest: [SETUP, TEARDOWN, ""],
+            script: RUN_FAILS,
+            failing_code: Some(1),
+            events: &["setup", "run"],
+        },
+        Case {
+            name: "always teardown runs after a setup failure and the suite is skipped",
+            manifest: [SETUP_FAILS, TEARDOWN, ALWAYS],
+            script: RUN_OK,
+            failing_code: Some(2),
+            events: &["setup", "teardown"],
+        },
     ];
 
-    for (case, manifest_lines, script, failing_code, events) in cases {
+    for Case {
+        name: case,
+        manifest: manifest_lines,
+        script,
+        failing_code,
+        events,
+    } in cases
+    {
         let _guard = lock_test();
         let root = temp_workspace("builtin-test-suite-lifecycle");
         write_root_manifest(
