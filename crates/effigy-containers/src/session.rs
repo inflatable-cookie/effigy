@@ -415,8 +415,8 @@ fn yes_no(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        managed_exec_command, managed_shell_command,
-        resolve_effigy_invocation_prefix, ManagedExecRequest,
+        managed_exec_command, managed_shell_command, resolve_effigy_invocation_prefix,
+        ManagedExecRequest,
     };
     use std::path::Path;
 

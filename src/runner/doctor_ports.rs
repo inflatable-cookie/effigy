@@ -2091,137 +2091,88 @@ esac
         );
     }
 
+    /// The unwritable dependency volume is probed and reported as an
+    /// actionable finding, never omitted into a clean bill, and the diagnosis
+    /// stays read-only, whether a read-only consumer (`ro`, still repairable)
+    /// or a second writer (`rw`, forbidden) shares the volume.
     #[test]
     fn dependency_volume_wrong_permissions_stay_a_path_specific_finding() {
-        // root0700 app-writer/web-reader fixture: the unwritable dependency
-        // volume is probed and reported as an actionable finding, never
-        // omitted into a clean bill, and the diagnosis stays read-only.
-        let _lock = lock_test();
-        let (_temp, root) = fresh_root("ownership-dependency-volume");
-        let bad_path = "/var/www/cbs/vendor";
-        let policy = dependency_volume_policy(&root, /* web_mode */ "ro");
-        let plan = load_workspace_ownership_plan(&policy).expect("ownership plan");
-        let vendor = plan
-            .targets
-            .iter()
-            .find(|target| target.path == bad_path)
-            .expect("vendor target");
-        assert_eq!(
-            vendor.repair_authority,
-            WorkspaceRepairAuthority::OwnedDisposable,
-            "a sole-writer volume with read-only consumers stays repairable"
-        );
-        let budget = Duration::from_secs(8);
-        let _env = with_scripted_backend_env();
-        let guard = scripted_doctor::install(scripted_ownership_handler(
-            &policy,
-            OwnershipFixture {
-                path_records: [(bad_path.to_owned(), "0 0 700".to_owned())].into(),
-                access_records: [(bad_path.to_owned(), "unwritable".to_owned())].into(),
-                ..OwnershipFixture::default()
-            },
-        ));
-        let mut diagnostics = DoctorRuntimeDiagnostics::default();
-        append_workspace_ownership_diagnostics(
-            &root,
-            std::slice::from_ref(&policy),
-            Some(guard.deadline(budget)),
-            &mut diagnostics,
-        );
-
-        let runtime = guard.runtime();
-        let executed = runtime.applicable_operations();
-        assert_eq!(
-            diagnostics.findings.len(),
-            1,
-            "unwritable dependency volume remains a finding: {:?}",
-            diagnostics.findings
-        );
-        assert!(
-            diagnostics.findings[0]
-                .evidence
-                .contains(&format!("{bad_path}\tunwritable-by-uid-501")),
-            "numeric-user failure must identify the exact dependency path: {:?}",
-            diagnostics.findings[0]
-        );
-        assert!(
-            runtime
-                .requested_metadata_paths()
+        for (label, web_mode, authority) in [
+            (
+                "root0700 app-writer with a read-only web consumer",
+                "ro",
+                WorkspaceRepairAuthority::OwnedDisposable,
+            ),
+            (
+                "two writable services",
+                "rw",
+                WorkspaceRepairAuthority::Forbidden,
+            ),
+        ] {
+            let _lock = lock_test();
+            let (_temp, root) = fresh_root("ownership-dependency-volume");
+            let bad_path = "/var/www/cbs/vendor";
+            let policy = dependency_volume_policy(&root, web_mode);
+            let plan = load_workspace_ownership_plan(&policy).expect("ownership plan");
+            let vendor = plan
+                .targets
                 .iter()
-                .any(|path| path == bad_path),
-            "the dependency volume must be sampled, not dropped: {:?}",
-            runtime.requested_metadata_paths()
-        );
-        assert!(
-            runtime
-                .requested_access_paths()
-                .iter()
-                .any(|path| path == bad_path),
-            "the dependency volume must receive a numeric-user access check"
-        );
-        assert_numeric_access_user(&executed, "501:20")
-            .expect("access checks must use the resolved uid and gid");
-        assert_no_mutating_operations(&executed).expect("read-only diagnosis");
-        assert_no_unexpected_operations(&executed).expect("no unexpected launch");
-    }
+                .find(|target| target.path == bad_path)
+                .expect("vendor target");
+            assert_eq!(vendor.repair_authority, authority, "{label}");
+            let budget = Duration::from_secs(8);
+            let _env = with_scripted_backend_env();
+            let guard = scripted_doctor::install(scripted_ownership_handler(
+                &policy,
+                OwnershipFixture {
+                    path_records: [(bad_path.to_owned(), "0 0 700".to_owned())].into(),
+                    access_records: [(bad_path.to_owned(), "unwritable".to_owned())].into(),
+                    ..OwnershipFixture::default()
+                },
+            ));
+            let mut diagnostics = DoctorRuntimeDiagnostics::default();
+            append_workspace_ownership_diagnostics(
+                &root,
+                std::slice::from_ref(&policy),
+                Some(guard.deadline(budget)),
+                &mut diagnostics,
+            );
 
-    #[test]
-    fn shared_dependency_volume_wrong_permissions_stay_reported() {
-        // Two writable services: the vendor volume stays forbidden, but an
-        // unwritable root must still be probed and reported, not silently
-        // omitted into a clean result.
-        let _lock = lock_test();
-        let (_temp, root) = fresh_root("ownership-shared-dependency-volume");
-        let bad_path = "/var/www/cbs/vendor";
-        let policy = dependency_volume_policy(&root, /* web_mode */ "rw");
-        let plan = load_workspace_ownership_plan(&policy).expect("ownership plan");
-        let vendor = plan
-            .targets
-            .iter()
-            .find(|target| target.path == bad_path)
-            .expect("vendor target");
-        assert_eq!(
-            vendor.repair_authority,
-            WorkspaceRepairAuthority::Forbidden,
-            "two writable services keep the volume forbidden"
-        );
-        let budget = Duration::from_secs(8);
-        let _env = with_scripted_backend_env();
-        let guard = scripted_doctor::install(scripted_ownership_handler(
-            &policy,
-            OwnershipFixture {
-                path_records: [(bad_path.to_owned(), "0 0 700".to_owned())].into(),
-                access_records: [(bad_path.to_owned(), "unwritable".to_owned())].into(),
-                ..OwnershipFixture::default()
-            },
-        ));
-        let mut diagnostics = DoctorRuntimeDiagnostics::default();
-        append_workspace_ownership_diagnostics(
-            &root,
-            std::slice::from_ref(&policy),
-            Some(guard.deadline(budget)),
-            &mut diagnostics,
-        );
-
-        let runtime = guard.runtime();
-        let executed = runtime.applicable_operations();
-        assert_eq!(
-            diagnostics.findings.len(),
-            1,
-            "unwritable shared dependency volume is reported: {:?}",
-            diagnostics.findings
-        );
-        assert!(diagnostics.findings[0].evidence.contains(bad_path));
-        assert!(
-            runtime
-                .requested_metadata_paths()
-                .iter()
-                .any(|path| path == bad_path),
-            "the forbidden dependency volume must still be probed: {:?}",
-            runtime.requested_metadata_paths()
-        );
-        assert_no_mutating_operations(&executed).expect("read-only diagnosis");
-        assert_no_unexpected_operations(&executed).expect("no unexpected launch");
+            let runtime = guard.runtime();
+            let executed = runtime.applicable_operations();
+            assert_eq!(
+                diagnostics.findings.len(),
+                1,
+                "{label}: unwritable dependency volume remains a finding: {:?}",
+                diagnostics.findings
+            );
+            assert!(
+                diagnostics.findings[0]
+                    .evidence
+                    .contains(&format!("{bad_path}\tunwritable-by-uid-501")),
+                "{label}: numeric-user failure must identify the exact dependency path: {:?}",
+                diagnostics.findings[0]
+            );
+            assert!(
+                runtime
+                    .requested_metadata_paths()
+                    .iter()
+                    .any(|path| path == bad_path),
+                "{label}: the dependency volume must be sampled, not dropped: {:?}",
+                runtime.requested_metadata_paths()
+            );
+            assert!(
+                runtime
+                    .requested_access_paths()
+                    .iter()
+                    .any(|path| path == bad_path),
+                "{label}: the dependency volume must receive a numeric-user access check"
+            );
+            assert_numeric_access_user(&executed, "501:20")
+                .expect("access checks must use the resolved uid and gid");
+            assert_no_mutating_operations(&executed).expect("read-only diagnosis");
+            assert_no_unexpected_operations(&executed).expect("no unexpected launch");
+        }
     }
     // ------------------------------------------------------------------
     // Fixture contract (papercut 4ee28d2c): the deterministic capture seams,

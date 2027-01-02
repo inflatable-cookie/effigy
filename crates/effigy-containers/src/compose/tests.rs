@@ -26,8 +26,8 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// An explicit backend override, a declared Colima driver and a user-global
-/// `containerd` preference each select the backend they name, with a Docker
-/// CLI on `PATH` that detection alone would have picked.
+/// preference each select the backend they name, with a Docker CLI on `PATH`
+/// that detection alone would have picked.
 #[test]
 fn compose_backend_resolution_cases() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -40,7 +40,7 @@ fn compose_backend_resolution_cases() {
     std::fs::create_dir_all(&repo).expect("mkdir checkout");
     let policy = test_policy(EffectiveComposeSource::Direct);
 
-    let cases: [(&str, Option<&str>, Option<&str>, ComposeBackend); 4] = [
+    let cases: [(&str, Option<&str>, Option<&str>, ComposeBackend); 5] = [
         (
             "EFFIGY_COMPOSE_BACKEND=containerd",
             Some("containerd"),
@@ -65,6 +65,12 @@ fn compose_backend_resolution_cases() {
             Some("[containers]\nbackend = \"containerd\"\n"),
             ComposeBackend::ColimaNerdctl,
         ),
+        (
+            "the user config prefers docker over the Colima driver",
+            None,
+            Some("[containers]\nbackend = \"docker\"\n"),
+            ComposeBackend::Docker,
+        ),
     ];
     for (label, backend_env, user_config, expected) in cases {
         let _lock = env_lock();
@@ -83,9 +89,8 @@ fn compose_backend_resolution_cases() {
                 None => std::env::remove_var("EFFIGY_COMPOSE_BACKEND"),
             }
         }
-        let backend = with_test_user_config_home(&home, || {
-            resolve_compose_backend_for_repo(&repo, &policy)
-        });
+        let backend =
+            with_test_user_config_home(&home, || resolve_compose_backend_for_repo(&repo, &policy));
         unsafe {
             match previous_path {
                 Some(value) => std::env::set_var("PATH", value),

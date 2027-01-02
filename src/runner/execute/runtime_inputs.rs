@@ -152,26 +152,73 @@ mod tests {
 
     use super::*;
 
+    const ROOT: &str = "/workspace-root/acowtancy";
+
     fn manifest_from_toml(body: &str) -> TaskManifest {
         toml::from_str(body).expect("parse manifest")
     }
 
-    fn loaded_catalog(
-        alias: &str,
-        root: &str,
-        manifest: TaskManifest,
-        depth: usize,
-    ) -> LoadedCatalog {
-        LoadedCatalog::for_test(alias, PathBuf::from(root), manifest, depth)
+    /// What `task` of a nested catalog resolves to when invoked from `cwd`,
+    /// under a root catalog declared at `ROOT`.
+    struct Case {
+        root: &'static str,
+        child: &'static str,
+        child_toml: &'static str,
+        task: &'static str,
+        mode: CatalogSelectionMode,
+        cwd: &'static str,
+    }
+
+    struct Resolved {
+        default_run_in: Option<ManifestTaskRunIn>,
+        systems: Option<ManifestSystemsConfig>,
+        containers: Option<ManifestContainersConfig>,
+        scope_root: PathBuf,
+    }
+
+    impl Case {
+        fn resolve(&self) -> Resolved {
+            let catalogs = vec![
+                LoadedCatalog::for_test(
+                    "root",
+                    PathBuf::from(ROOT),
+                    manifest_from_toml(self.root),
+                    0,
+                ),
+                LoadedCatalog::for_test(
+                    self.child,
+                    PathBuf::from(format!("{ROOT}/{}", self.child)),
+                    manifest_from_toml(self.child_toml),
+                    1,
+                ),
+            ];
+            let selection = TaskSelection {
+                catalog: &catalogs[1],
+                task: catalogs[1]
+                    .manifest
+                    .tasks
+                    .get(self.task)
+                    .expect("child task exists"),
+                mode: self.mode,
+                evidence: vec!["test".to_owned()],
+                surface: effigy_tasks::TaskSurface::Published,
+            };
+            let cwd = Path::new(self.cwd);
+            let (default_run_in, systems, containers) =
+                effective_task_binding_inputs(cwd, &catalogs, &selection);
+            Resolved {
+                default_run_in,
+                systems,
+                containers,
+                scope_root: execution_scope_root(cwd, &catalogs, &selection).to_path_buf(),
+            }
+        }
     }
 
     #[test]
     fn effective_task_binding_inputs_fall_back_to_root_catalog_runtime_config() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [task_defaults]
 run_in = "container"
 
@@ -181,53 +228,30 @@ default = "workspace"
 [containers.workspace]
 primary_service = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [tasks.build]
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("build")
-                .expect("child task exists"),
+            task: "build",
             mode: CatalogSelectionMode::RootShallowest,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: ROOT,
+        }
+        .resolve();
 
-        let (default_run_in, systems, containers) = effective_task_binding_inputs(
-            Path::new("/workspace-root/acowtancy"),
-            &catalogs,
-            &selection,
-        );
-
-        assert_eq!(default_run_in, Some(ManifestTaskRunIn::Container));
-        assert!(systems.is_none());
-        let containers = containers.expect("root containers should be reused");
+        assert_eq!(resolved.default_run_in, Some(ManifestTaskRunIn::Container));
+        assert!(resolved.systems.is_none());
+        let containers = resolved
+            .containers
+            .expect("root containers should be reused");
         assert_eq!(containers.default.as_deref(), Some("workspace"));
         assert!(containers.environments.contains_key("workspace"));
     }
 
     #[test]
     fn effective_task_binding_inputs_use_nearest_invocation_scope_catalog() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [task_defaults]
 run_in = "host"
 
@@ -237,14 +261,8 @@ default = "stack"
 [containers.stack]
 primary_service = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [task_defaults]
 run_in = "container"
 
@@ -257,41 +275,24 @@ primary_service = "api"
 [tasks.build]
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("build")
-                .expect("child task exists"),
+            task: "build",
             mode: CatalogSelectionMode::RootShallowest,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: "/workspace-root/acowtancy/farmyard",
+        }
+        .resolve();
 
-        let (default_run_in, _systems, containers) = effective_task_binding_inputs(
-            Path::new("/workspace-root/acowtancy/farmyard"),
-            &catalogs,
-            &selection,
-        );
-
-        assert_eq!(default_run_in, Some(ManifestTaskRunIn::Container));
-        let containers = containers.expect("child containers should win in child scope");
+        assert_eq!(resolved.default_run_in, Some(ManifestTaskRunIn::Container));
+        let containers = resolved
+            .containers
+            .expect("child containers should win in child scope");
         assert_eq!(containers.default.as_deref(), Some("farmyard"));
         assert!(containers.environments.contains_key("farmyard"));
     }
 
     #[test]
     fn effective_task_binding_inputs_merge_partial_child_containers_with_scope_root() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [task_defaults]
 run_in = "container"
 
@@ -301,44 +302,22 @@ default = "stack"
 [containers.stack]
 primary_service = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [containers.services.data]
 media = ["storage"]
 
 [tasks."db:migrate"]
 run = "cargo run -p farmyard-db --bin migrate_dev_db"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("db:migrate")
-                .expect("child task exists"),
+            task: "db:migrate",
             mode: CatalogSelectionMode::ExplicitPrefix,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: ROOT,
+        }
+        .resolve();
 
-        let (default_run_in, _systems, containers) = effective_task_binding_inputs(
-            Path::new("/workspace-root/acowtancy"),
-            &catalogs,
-            &selection,
-        );
-
-        assert_eq!(default_run_in, Some(ManifestTaskRunIn::Container));
-        let containers = containers.expect("merged containers should exist");
+        assert_eq!(resolved.default_run_in, Some(ManifestTaskRunIn::Container));
+        let containers = resolved.containers.expect("merged containers should exist");
         assert_eq!(containers.default.as_deref(), Some("stack"));
         assert!(containers.environments.contains_key("stack"));
         assert!(containers.environments.contains_key("services"));
@@ -346,63 +325,37 @@ run = "cargo run -p farmyard-db --bin migrate_dev_db"
 
     #[test]
     fn effective_task_binding_inputs_fall_back_to_ancestor_containers_from_child_scope() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [containers]
 default = "workspace"
 
 [containers.workspace]
 primary_service = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "cp-api",
-            "/workspace-root/acowtancy/cp-api",
-            manifest_from_toml(
-                r#"
+            child: "cp-api",
+            child_toml: r#"
 [tasks.build]
 run_in = "container"
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("build")
-                .expect("child task exists"),
+            task: "build",
             mode: CatalogSelectionMode::RootShallowest,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: "/workspace-root/acowtancy/cp-api",
+        }
+        .resolve();
 
-        let (_default_run_in, _systems, containers) = effective_task_binding_inputs(
-            Path::new("/workspace-root/acowtancy/cp-api"),
-            &catalogs,
-            &selection,
-        );
-
-        let containers = containers.expect("ancestor containers should fill the child scope");
+        let containers = resolved
+            .containers
+            .expect("ancestor containers should fill the child scope");
         assert_eq!(containers.default.as_deref(), Some("workspace"));
         assert!(containers.environments.contains_key("workspace"));
     }
 
     #[test]
     fn effective_task_binding_inputs_prefer_selected_catalog_systems_table() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [systems]
 default = "dev"
 
@@ -418,14 +371,8 @@ default = "workspace"
 [containers.workspace]
 primary_service = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [systems]
 default = "ranch"
 
@@ -445,42 +392,25 @@ primary_service = "cattle"
 run_in = "container"
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("check")
-                .expect("child task exists"),
+            task: "check",
             mode: CatalogSelectionMode::ExplicitPrefix,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: ROOT,
+        }
+        .resolve();
 
-        let (_default_run_in, systems, containers) = effective_task_binding_inputs(
-            Path::new("/workspace-root/acowtancy"),
-            &catalogs,
-            &selection,
-        );
-
-        let systems = systems.expect("selected catalog systems should be authoritative");
+        let systems = resolved
+            .systems
+            .expect("selected catalog systems should be authoritative");
         assert_eq!(systems.default.as_deref(), Some("ranch"));
         assert!(!systems.systems.contains_key("dev"));
-        let containers = containers.expect("merged containers should exist");
+        let containers = resolved.containers.expect("merged containers should exist");
         assert_eq!(containers.default.as_deref(), Some("cattle"));
     }
 
     #[test]
     fn execution_scope_root_follows_selected_catalog_when_it_declares_systems() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [systems]
 default = "dev"
 
@@ -490,14 +420,8 @@ default_workspace = "app"
 [systems.dev.workspaces.app]
 container = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [systems]
 default = "ranch"
 
@@ -510,39 +434,22 @@ container = "cattle"
 [tasks.check]
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("check")
-                .expect("child task exists"),
+            task: "check",
             mode: CatalogSelectionMode::ExplicitPrefix,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: ROOT,
+        }
+        .resolve();
 
         assert_eq!(
-            execution_scope_root(
-                Path::new("/workspace-root/acowtancy"),
-                &catalogs,
-                &selection
-            ),
+            resolved.scope_root,
             Path::new("/workspace-root/acowtancy/farmyard")
         );
     }
 
     #[test]
     fn execution_scope_root_falls_back_to_invocation_scope_without_selected_systems() {
-        let root = loaded_catalog(
-            "root",
-            "/workspace-root/acowtancy",
-            manifest_from_toml(
-                r#"
+        let resolved = Case {
+            root: r#"
 [systems]
 default = "dev"
 
@@ -552,40 +459,17 @@ default_workspace = "app"
 [systems.dev.workspaces.app]
 container = "workspace"
 "#,
-            ),
-            0,
-        );
-        let child = loaded_catalog(
-            "farmyard",
-            "/workspace-root/acowtancy/farmyard",
-            manifest_from_toml(
-                r#"
+            child: "farmyard",
+            child_toml: r#"
 [tasks.check]
 run = "cargo test"
 "#,
-            ),
-            1,
-        );
-        let catalogs = vec![root, child];
-        let selection = TaskSelection {
-            catalog: &catalogs[1],
-            task: catalogs[1]
-                .manifest
-                .tasks
-                .get("check")
-                .expect("child task exists"),
+            task: "check",
             mode: CatalogSelectionMode::ExplicitPrefix,
-            evidence: vec!["test".to_owned()],
-            surface: effigy_tasks::TaskSurface::Published,
-        };
+            cwd: ROOT,
+        }
+        .resolve();
 
-        assert_eq!(
-            execution_scope_root(
-                Path::new("/workspace-root/acowtancy"),
-                &catalogs,
-                &selection
-            ),
-            Path::new("/workspace-root/acowtancy")
-        );
+        assert_eq!(resolved.scope_root, Path::new("/workspace-root/acowtancy"));
     }
 }
