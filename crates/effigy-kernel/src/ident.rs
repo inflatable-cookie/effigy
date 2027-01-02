@@ -124,58 +124,6 @@ pub struct ProcessIdentity {
     pub start: ProcessStartIdentity,
 }
 
-/// Prove the process started no later than a filesystem timestamp.
-pub fn started_before(identity: &ProcessIdentity, time: std::time::SystemTime) -> bool {
-    let Some(limit) = time.duration_since(std::time::UNIX_EPOCH).ok() else {
-        return false;
-    };
-    match identity.start {
-        ProcessStartIdentity::MacOs {
-            seconds,
-            microseconds,
-        } => {
-            microseconds < 1_000_000
-                && Duration::new(seconds, (microseconds * 1_000) as u32) <= limit
-        }
-        ProcessStartIdentity::LinuxTicks(ticks) => {
-            #[cfg(target_os = "linux")]
-            {
-                let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
-                    return false;
-                };
-                let Some(boot) = stat
-                    .lines()
-                    .find_map(|line| line.strip_prefix("btime ")?.parse::<u64>().ok())
-                else {
-                    return false;
-                };
-                // SAFETY: sysconf reads a constant process-wide clock property.
-                let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-                let Ok(hz) = u64::try_from(hz) else {
-                    return false;
-                };
-                if hz == 0 {
-                    return false;
-                }
-                // btime is rounded to a second; use an upper bound, not a guess.
-                let Some(secs) = boot
-                    .checked_add(1)
-                    .and_then(|v| v.checked_add(ticks / hz))
-                    .and_then(|v| v.checked_add(1))
-                else {
-                    return false;
-                };
-                Duration::from_secs(secs) <= limit
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = ticks;
-                false
-            }
-        }
-    }
-}
-
 /// The executable a process was started from, read from the operating system
 /// rather than from its argument vector: `execve` lets a caller choose
 /// `argv[0]`, so only this fact names the program. Unreadable is uncertainty.
@@ -214,105 +162,6 @@ pub fn process_executable(pid: u32) -> std::io::Result<std::path::PathBuf> {
     {
         Err(std::io::ErrorKind::Unsupported.into())
     }
-}
-
-/// Read exact argument boundaries without using a process-table pattern scan.
-pub fn process_arguments(pid: u32) -> std::io::Result<Vec<std::ffi::OsString>> {
-    use std::os::unix::ffi::OsStringExt;
-    if pid == 0 || pid > i32::MAX as u32 {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
-        let mut bytes = vec![0u8; 1 << 20];
-        let mut size = bytes.len();
-        // SAFETY: the three-element MIB, size and byte buffer are initialized,
-        // writable, live and disjoint for the call; null newp makes it read-only.
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                bytes.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        if size > bytes.len() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        bytes.truncate(size);
-        let argc = i32::from_ne_bytes(
-            bytes
-                .get(..4)
-                .ok_or(std::io::ErrorKind::InvalidData)?
-                .try_into()
-                .map_err(|_| std::io::ErrorKind::InvalidData)?,
-        );
-        if !(1..=4096).contains(&argc) {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        let mut offset = 4;
-        while bytes
-            .get(offset)
-            .copied()
-            .ok_or(std::io::ErrorKind::InvalidData)?
-            != 0
-        {
-            offset += 1;
-        }
-        while bytes.get(offset) == Some(&0) {
-            offset += 1;
-        }
-        let mut args = Vec::new();
-        for _ in 0..argc {
-            let end = bytes
-                .get(offset..)
-                .ok_or(std::io::ErrorKind::InvalidData)?
-                .iter()
-                .position(|b| *b == 0)
-                .ok_or(std::io::ErrorKind::InvalidData)?
-                + offset;
-            args.push(std::ffi::OsString::from_vec(bytes[offset..end].to_vec()));
-            offset = end + 1;
-        }
-        return Ok(args);
-    };
-    #[cfg(target_os = "linux")]
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline"))?;
-    #[cfg(target_os = "linux")]
-    {
-        if bytes.is_empty() || bytes.last() != Some(&0) || bytes.len() > 1 << 20 {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        Ok(bytes[..bytes.len() - 1]
-            .split(|b| *b == 0)
-            .map(|part| std::ffi::OsString::from_vec(part.to_vec()))
-            .collect())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-/// A process's place in its session, for bounded caller attribution. The
-/// parent and session are read-only facts; an unreadable one is uncertainty.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessLineage {
-    pub parent: u32,
-    pub session: Option<u32>,
-}
-
-/// Read the parent and session of one process.
-pub fn process_lineage(pid: u32) -> std::io::Result<ProcessLineage> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    platform::lineage(pid)
 }
 
 /// The invoking process's controlling terminal, when it has one. The terminal is
@@ -405,15 +254,6 @@ pub struct BootInstant {
     pub boot: BootIdentity,
     pub elapsed: Duration,
 }
-impl BootInstant {
-    /// A reboot invalidates a persisted deadline, rather than comparing clocks
-    /// from different boots. Wall time is never involved.
-    pub fn elapsed_since(&self, earlier: &Self) -> Option<Duration> {
-        (self.boot.compare(&earlier.boot) == BootComparison::Same)
-            .then(|| self.elapsed.checked_sub(earlier.elapsed))
-            .flatten()
-    }
-}
 
 fn evidence(source: &str) -> Evidence {
     // These are fixed short, nonempty kernel source names, below the bound.
@@ -489,13 +329,6 @@ pub fn process_identity(pid: u32) -> Observed<ProcessIdentity> {
         Err(error) => Observed::Unknown(failure(error)),
     }
 }
-/// Read the effective owner of a single process from the kernel.
-pub fn process_effective_uid(pid: u32) -> std::io::Result<u32> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    platform::effective_uid(pid)
-}
 
 pub fn process_state(pid: u32) -> Observed<ProcessState> {
     #[cfg(all(test, feature = "fault-injection"))]
@@ -548,24 +381,6 @@ fn parse_linux_start(stat: &str, expected_pid: u32) -> Option<ProcessStartIdenti
     let (_, rest) = stat.rsplit_once(')')?;
     let start = rest.split_whitespace().nth(19)?.parse::<u64>().ok()?;
     Some(ProcessStartIdentity::LinuxTicks(start))
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_lineage(stat: &str, expected_pid: u32) -> Option<ProcessLineage> {
-    let (pid, _) = stat.split_once(" (")?;
-    if pid.parse::<u32>().ok()? != expected_pid {
-        return None;
-    }
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    // Field 3 is state, so parent is index 1 and session index 3.
-    fields.next()?;
-    let parent = fields.next()?.parse::<u32>().ok()?;
-    fields.next()?;
-    Some(ProcessLineage {
-        parent,
-        session: fields.next()?.parse::<u32>().ok(),
-    })
 }
 
 /// Field 7 of `/proc/<pid>/stat` is the session's controlling terminal device;
@@ -673,19 +488,6 @@ mod platform {
     pub fn start(pid: u32) -> io::Result<ProcessStartIdentity> {
         let stat = read_proc(&[&pid.to_string(), "stat"], 8192, true)?;
         parse_linux_start(&stat, pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
-    }
-    pub fn effective_uid(pid: u32) -> io::Result<u32> {
-        let status = read_proc(&[&pid.to_string(), "status"], 64 * 1024, true)?;
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("Uid:"))
-            .and_then(|uids| uids.split_whitespace().nth(1))
-            .and_then(|uid| uid.parse().ok())
-            .ok_or_else(|| io::ErrorKind::InvalidData.into())
-    }
-    pub fn lineage(pid: u32) -> io::Result<ProcessLineage> {
-        let stat = read_proc(&[&pid.to_string(), "stat"], 8192, true)?;
-        parse_linux_lineage(&stat, pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }
     pub fn controlling_terminal() -> Option<String> {
         // The kernel's stat line records the session's controlling terminal as a
@@ -799,25 +601,12 @@ mod platform {
             microseconds: info.pbi_start_tvusec,
         })
     }
-    pub fn effective_uid(pid: u32) -> io::Result<u32> {
-        bsdinfo(pid).map(|info| info.pbi_uid)
-    }
     pub fn controlling_terminal() -> Option<String> {
         // The controlling-terminal descriptor answers `/dev/tty` and carries the
         // alias device, so the kernel's own record of this session's terminal is
         // used: bsdinfo's effective terminal device names the pty slave.
         let info = bsdinfo(std::process::id()).ok()?;
         super::pty_device_path(info.e_tdev)
-    }
-    pub fn lineage(pid: u32) -> io::Result<ProcessLineage> {
-        let info = bsdinfo(pid)?;
-        // SAFETY: getsid takes one pid and has no other precondition. A
-        // negative result means no session fact, never a guessed session.
-        let session = unsafe { libc::getsid(pid as libc::pid_t) };
-        Ok(ProcessLineage {
-            parent: info.pbi_ppid,
-            session: (session > 0).then_some(session as u32),
-        })
     }
     pub fn state(pid: u32) -> io::Result<ProcessState> {
         // SSTOP and SZOMB from the macOS SDK's sys/proc.h.
@@ -940,14 +729,9 @@ compile_error!("effigy-kernel requires macOS or Linux");
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn colima_runtime_process_arguments_preserve_own_argv() {
-        let args = super::process_arguments(std::process::id()).expect("read own arguments");
-        assert_eq!(args, std::env::args_os().collect::<Vec<_>>());
-    }
     use super::*;
     #[test]
-    fn linux_stat_lineage_and_state_reject_bad_evidence() {
+    fn linux_stat_start_and_state_reject_bad_evidence() {
         let stat = format!(
             "42 (name ) with ( spaces\n) S {} 98765 0 0",
             vec!["0"; 18].join(" ")
@@ -963,30 +747,6 @@ mod tests {
         let stopped = stat.replace(") S ", ") T ");
         assert_eq!(parse_linux_state(&stopped, 42), Some(ProcessState::Stopped));
         assert_eq!(parse_linux_state(&stopped, 41), None);
-        assert_eq!(
-            parse_linux_lineage(&stat, 42),
-            Some(ProcessLineage {
-                parent: 0,
-                session: Some(0)
-            })
-        );
-        let lineage = format!("42 (n) S 7 8 9 {}", vec!["0"; 16].join(" "));
-        assert_eq!(
-            parse_linux_lineage(&lineage, 42),
-            Some(ProcessLineage {
-                parent: 7,
-                session: Some(9)
-            })
-        );
-        assert_eq!(parse_linux_lineage(&lineage, 41), None);
-        assert_eq!(parse_linux_lineage("42 (short) S 0", 42), None);
-        assert_eq!(parse_linux_lineage(&stat, 41), None);
-        // The invoking process always has a readable lineage, and a pid outside
-        // the process id domain is an error rather than a guessed parent.
-        let own = process_lineage(std::process::id()).expect("read own lineage");
-        assert_eq!(own.parent, std::os::unix::process::parent_id());
-        assert!(process_lineage(0).is_err());
-        assert!(process_lineage(i32::MAX as u32 + 1).is_err());
     }
     #[test]
     fn linux_stat_tty_names_the_controlling_device() {
@@ -1225,24 +985,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn boot_uuid_and_cross_boot_clock_are_strict() {
-        assert!(parse_boot_identity("not a UUID").is_none());
-        let a = parse_boot_identity("aaaaaaaa-0000-0000-0000-000000000000").unwrap();
-        let b = parse_boot_identity("bbbbbbbb-0000-0000-0000-000000000000").unwrap();
-        assert_eq!(
-            BootInstant {
-                boot: a,
-                elapsed: Duration::from_secs(10)
-            }
-            .elapsed_since(&BootInstant {
-                boot: b,
-                elapsed: Duration::ZERO
-            }),
-            None
-        );
-    }
-
     fn uuid_boot(value: &str) -> BootIdentity {
         parse_boot_identity(value).expect("canonical session identity")
     }
@@ -1279,18 +1021,13 @@ mod tests {
             session.compare_recorded("AAAAAAAA-0000-0000-0000-000000000000"),
             BootComparison::Same
         );
-        // Mixed schemes give no elapsed time either.
-        let at = |boot: &BootIdentity, secs: u64| BootInstant {
-            boot: boot.clone(),
-            elapsed: Duration::from_secs(secs),
-        };
-        assert_eq!(at(&launchd, 10).elapsed_since(&at(&session, 0)), None);
     }
 
     #[test]
     fn launchd_start_identity_parses_only_in_canonical_form() {
         assert!(parse_boot_identity("launchd-start:1700000000.000002").is_some());
         for malformed in [
+            "not a UUID",
             "launchd-start:1700000000.2",
             "launchd-start:1700000000.1000000",
             "launchd-start:+1700000000.000002",

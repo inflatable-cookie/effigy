@@ -1578,42 +1578,6 @@ fn gateway_settle_names_the_final_unresolved_custody_effect_and_reason() {
 }
 
 #[test]
-fn gateway_store_latest_run_tracks_generation_and_absence() {
-    let home = home();
-    let cx = context();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let mut fake = Fake::new(home.path());
-    let resource = ResourceId::gateway("operator").unwrap();
-    let run = begin(&cx, &root, resource.clone(), 63, &mut fake);
-    let observe = cx.operation().observe().unwrap();
-    let reader = match Store::read(&observe, &root) {
-        Observed::Verified(reader, _) => reader,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(reader.latest_run(&resource).verified().unwrap().0, id(63));
-    assert!(matches!(
-        reader.latest_run(&ResourceId::gateway("missing").unwrap()),
-        Observed::Absent(_)
-    ));
-    run.settle(&cleanup(&cx), &mut fake).unwrap();
-    drop(reader);
-    let run = begin(&cx, &root, resource.clone(), 64, &mut fake);
-    // Each observation reads the store as it is: the next read sees the new
-    // generation without keeping a filesystem connection open.
-    let fresh = Store::read(&observe, &root);
-    assert_eq!(
-        fresh
-            .verified()
-            .unwrap()
-            .latest_run(&resource)
-            .verified()
-            .unwrap()
-            .0,
-        id(64)
-    );
-    run.settle(&cleanup(&cx), &mut fake).unwrap();
-}
-#[test]
 fn environment_record_is_fenced_bounded_and_read_without_migration() {
     let home = home();
     let cx = context();
@@ -2055,7 +2019,6 @@ fn run_machine_owner_refusal_precedes_database_creation_and_shared_runs_reject_p
     )]))
     .unwrap();
     assert!(crate::objects::Objects::publish_desired(&mut run, &closure).is_err());
-    assert!(crate::objects::Objects::promote(&mut run, closure.digest()).is_err());
     assert!(crate::objects::Objects::reset(&mut run).is_err());
     assert_eq!(run.effects().unwrap().len(), before);
     assert!(run

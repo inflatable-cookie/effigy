@@ -443,10 +443,8 @@ fn inspect_raw_receipt(
                 pgids.push(pgid);
             }
         }
-        for key in ["interpolation_v1", "discard_v1"] {
-            if let Some(nested) = map.get(key) {
-                stack.push(nested);
-            }
+        if let Some(nested) = map.get("interpolation_v1") {
+            stack.push(nested);
         }
     }
 }

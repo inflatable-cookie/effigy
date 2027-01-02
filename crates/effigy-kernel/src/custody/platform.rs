@@ -440,7 +440,7 @@ impl ProcessTable for Host {
     }
 }
 /// Open a pidfd before observing generation and the caller's positive authority.
-pub(super) fn signal_checked(
+pub(crate) fn signal_checked(
     identity: &ProcessIdentity,
     signal: i32,
     authority: impl FnOnce() -> bool,

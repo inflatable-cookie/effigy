@@ -29,7 +29,8 @@ fn platform_boot_process_and_continuous_clock_are_positive_kernel_facts() {
     ));
     let first = boot_clock().verified().expect("first boot clock").clone();
     let second = boot_clock().verified().expect("second boot clock").clone();
-    assert!(second.elapsed_since(&first).is_some());
+    assert!(second.elapsed >= first.elapsed);
+    assert_eq!(first.boot, boot);
     assert_eq!(second.boot, boot);
     assert!(matches!(process_identity(0), Observed::Unknown(_)));
     assert!(matches!(process_identity(u32::MAX), Observed::Unknown(_)));

@@ -37,28 +37,6 @@ pub use terminal::{
     EVIDENCE as TERMINAL_RECORD_EVIDENCE, KEEP_MS as TERMINAL_RECORD_KEEP_MS,
 };
 
-/// Disposable-fixture support: record one environment's own `active`
-/// publication exactly as an activation commit does, through the same fence
-/// check and the same transaction, so a process-lifetime proof can admit a
-/// session run without a container activation.
-///
-/// This is never part of an ordinary build (`test-support` is off by default),
-/// and it adds no authority: it writes the row the activation itself writes, for
-/// the exact owner fence it is given, and refuses when that fence disagrees with
-/// the journal.
-#[cfg(feature = "test-support")]
-pub fn publish_active_for_fixture(
-    cx: &crate::ctx::EffectContext,
-    root: &crate::root::StateRoot,
-    owner: &Fence,
-) -> Result<(), RunError> {
-    let mut store = crate::store::Store::open(cx, root)?;
-    store.transaction(cx, |txn| {
-        journal::check_fence(txn.conn(), owner)?;
-        attachments::publish_active_state(txn, owner)
-    })
-}
-
 pub use attachments::{
     AttachMode, AttachmentTicket, Attachments, GuestPublicationReceipt, GuestPublicationTicket,
     Holder, Liveness, TransitionPermit, GUEST_PUBLICATION_KIND,
@@ -808,16 +786,6 @@ impl<'a> Run<'a> {
     pub fn fence(&self) -> &Fence {
         &self.owner
     }
-    /// The opaque engine payload of this run's gated resource. Observers use
-    /// `StoreReader::resource`; this read also works before first publication.
-    pub fn resource_state(&self) -> Result<Option<Value>, RunError> {
-        let state: Option<String> = self.store.conn().query_row(
-            "SELECT state FROM resources WHERE name=?1",
-            [self.owner.resource.name().to_string()],
-            |r| r.get(0),
-        )?;
-        Ok(state.map(|s| serde_json::from_str(&s)).transpose()?)
-    }
     pub fn phase(&self) -> Result<Phase, RunError> {
         if self.closed_effects.is_some() {
             return Ok(Phase::Closed);
@@ -1167,16 +1135,6 @@ impl<'a> Run<'a> {
             Ok::<_,RunError>(())
         })
     }
-    /// Register an action the run performs when it settles (or is dropped
-    /// un-settled).
-    pub fn on_settle(&mut self, action: impl FnOnce() + Send + 'static) {
-        self.guard.on_release(action);
-    }
-
-    /// Run everything registered with [`Run::on_settle`], exactly once.
-    fn run_settle_actions(&mut self) {
-        self.guard.release_actions();
-    }
 
     pub fn settle(
         mut self,
@@ -1184,7 +1142,6 @@ impl<'a> Run<'a> {
         adapter: &mut impl SettlementAdapter,
     ) -> Result<Outcome<Settled>, RunError> {
         self.require_environment_gate()?;
-        self.run_settle_actions();
         self.settle_inner(cleanup, adapter)
     }
 
@@ -1198,7 +1155,6 @@ impl<'a> Run<'a> {
         if let Err(error) = self.require_environment_gate() {
             return Err((error, Box::new(self)));
         }
-        self.run_settle_actions();
         match self.settle_inner(cleanup, adapter) {
             Ok(outcome) => Ok(outcome),
             Err(error) => Err((error, Box::new(self))),

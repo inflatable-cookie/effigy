@@ -29,7 +29,6 @@ pub const FAILED_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The machine-wide history bound. A store with thousands of short-lived
 /// checkout identities still stays proportionate: the newest settled runs win.
 pub const SETTLED_RUNS_KEPT_TOTAL: i64 = 4_000;
-pub const SUPERSEDED_OBJECTS_KEPT: i64 = 3;
 pub const LOG_TOTAL_MAX: i64 = 2 << 30;
 pub const TOMBSTONE_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// An unreferenced resource untouched this long records nothing.
@@ -278,13 +277,11 @@ pub fn retain(
         left -= 1;
     }
 
-    // Objects not referenced by a desired or last-applied generation and not
-    // among the newest 3 superseded per resource.
+    // Objects no resource references and no staging event names.
     let objects: Vec<String> = store
         .conn()
         .prepare(&format!(
-            "SELECT digest FROM objects o WHERE {} LIMIT ?1",
-            unreferenced_where()
+            "SELECT digest FROM objects o WHERE {UNREFERENCED} LIMIT ?1"
         ))?
         .query_map([left as i64], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
@@ -553,32 +550,23 @@ fn meta_value(store: &Store, key: &str) -> Result<Option<String>, StoreError> {
 }
 
 /// The object-candidate predicate (§7.4): nothing references the object — no
-/// staging event names it, and no desired or last-applied ref, nor one of the
-/// newest kept superseded refs per resource, points at it. Selection and the
-/// gate-held recheck share this one definition, so the two reads cannot
-/// drift apart.
-fn unreferenced_where() -> String {
-    format!(
-        "NOT EXISTS (\
-           SELECT 1 FROM events e WHERE e.kind='kernel:object-staging' AND \
-           e.state IN ('intended','applied','unknown','residue') AND \
-           json_extract(e.target,'$.payload')=o.digest) AND NOT EXISTS (\
-           SELECT 1 FROM object_refs r WHERE r.digest=o.digest AND \
-           (r.role IN ('desired','last_applied') OR (r.role='superseded' AND (\
-             SELECT count(*) FROM object_refs n WHERE n.resource=r.resource \
-             AND n.role='superseded' AND n.seq > r.seq) < {SUPERSEDED_OBJECTS_KEPT})))"
-    )
-}
+/// staging event names it and no resource reference points at it. An older
+/// Effigy also wrote `last_applied` and `superseded` references; they protect
+/// their object until that resource is reset. Selection and the gate-held
+/// recheck share this one definition, so the two reads cannot drift apart.
+const UNREFERENCED: &str = "NOT EXISTS (\
+     SELECT 1 FROM events e WHERE e.kind='kernel:object-staging' AND \
+     e.state IN ('intended','applied','unknown','residue') AND \
+     json_extract(e.target,'$.payload')=o.digest) AND NOT EXISTS (\
+     SELECT 1 FROM object_refs r WHERE r.digest=o.digest)";
 
 /// Whether a digest is still unreferenced. Publication journals its intent
 /// before the objects gate and commits its row and desired reference under
 /// it, so this read under the gate sees every in-flight publication either
 /// as an intent or as a reference.
 pub(crate) fn still_unreferenced(store: &Store, digest: &str) -> Result<bool, StoreError> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM objects o WHERE o.digest=?1 AND {})",
-        unreferenced_where()
-    );
+    let sql =
+        format!("SELECT EXISTS (SELECT 1 FROM objects o WHERE o.digest=?1 AND {UNREFERENCED})");
     Ok(store
         .conn()
         .query_row(&sql, [digest], |row| row.get::<_, bool>(0))?)

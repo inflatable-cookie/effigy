@@ -31,19 +31,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) mod anchor;
-// Ordinary builds do not consume these qualification-only observations.
 /// One owner for the length-prefixed frames every helper pipe speaks.
 mod frame;
-#[allow(dead_code)]
-#[cfg(not(test))]
-pub(crate) mod image_identity;
-#[cfg(test)]
-pub(crate) mod image_identity;
 pub(crate) mod memory;
 pub mod park;
-
-/// Qualification executables call this at process entry. It grants no spawn
-/// authority and is absent from ordinary product builds.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
@@ -1408,26 +1399,6 @@ impl EngineSession {
             fence: run.fence().clone(),
         });
         release_helper_log();
-        Ok(())
-    }
-    /// A workspace reader may poll immediately after admission. Establish both
-    /// redacted capture streams before publishing that acknowledgement.
-    pub fn admitted_with_capture(
-        &mut self,
-        run: &mut Run<'_>,
-        secrets: Vec<Vec<u8>>,
-    ) -> Result<(), RunError> {
-        self.channel.listener = Some(run.control_socket()?);
-        release_helper_log();
-        if self.capture_output(run, secrets).ok() != Some(crate::custody::CaptureState::Complete) {
-            return Err(RunError::unavailable(
-                "safe supervisor output capture is unavailable",
-            ));
-        }
-        self.emit(&Event::Admitted {
-            run: run.id(),
-            fence: run.fence().clone(),
-        });
         Ok(())
     }
     /// Admission refused: the client reads the category's own sentence around

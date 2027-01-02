@@ -1,15 +1,13 @@
 //! Test-support adapters (§12.2), available only with `fault-injection`.
 //! An expectation is consumed exactly once. Calls are recorded before matching,
 //! including forbidden calls. Partial effects happen even on Unknown replies.
-use crate::ctx::{CleanupContext, EffectContext, ObserveContext, OperationContext};
+use crate::ctx::{CleanupContext, EffectContext, OperationContext};
 use crate::ident::{BootIdentity, ProcessIdentity, ProcessState};
 use crate::observe::Observed;
-use crate::probe::{Probe, Readiness};
 use crate::remote::*;
 use crate::run::Fence;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct Step<C, R> {
@@ -91,33 +89,6 @@ pub enum PlatformReply {
 }
 pub type StrictPlatform = StrictFake<PlatformCall, PlatformReply>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProbeCall {
-    Observe,
-    Transport { name: String, target: String },
-}
-#[derive(Debug)]
-pub struct StrictProbe(pub Mutex<StrictFake<ProbeCall, Observed<Readiness>>>);
-impl Probe for StrictProbe {
-    fn observe(&self, cx: &ObserveContext) -> Observed<Readiness> {
-        assert!(!cx.remaining().is_zero(), "probe deadline expired");
-        self.0.lock().expect("fake lock").invoke(ProbeCall::Observe)
-    }
-}
-impl StrictProbe {
-    pub fn transport(
-        &self,
-        name: String,
-        target: String,
-        cx: &ObserveContext,
-    ) -> Observed<Readiness> {
-        assert!(!cx.remaining().is_zero(), "probe deadline expired");
-        self.0
-            .lock()
-            .expect("fake lock")
-            .invoke(ProbeCall::Transport { name, target })
-    }
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteCall {
     Identity(ContainerTarget),
@@ -248,10 +219,8 @@ impl StrictPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::*;
     use crate::observe::UnknownReason;
     use serde_json::json;
-    use std::time::{Duration, Instant};
     fn step<C, R>(call: C, reply: R) -> Step<C, R> {
         Step {
             call,
@@ -316,46 +285,6 @@ mod tests {
         assert!(matches!(platform.clock(), Observed::Unknown(_)));
         platform.assert_finished();
         assert_eq!(platform.calls().len(), 4);
-        let probe = StrictProbe(Mutex::new(StrictFake::new(
-            vec![
-                step(
-                    ProbeCall::Observe,
-                    Observed::Unknown(UnknownReason::Injected),
-                ),
-                step(
-                    ProbeCall::Transport {
-                        name: "http".into(),
-                        target: "disposable".into(),
-                    },
-                    Observed::Unknown(UnknownReason::TimedOut {
-                        phase: "transport".into(),
-                    }),
-                ),
-            ],
-            BTreeMap::new(),
-        )));
-        let cx = OperationContext::new(
-            Deadline::At(Instant::now() + Duration::from_secs(1)),
-            CancelToken::default(),
-            Limits {
-                capture_tail: 1,
-                log_rotate: 1,
-                log_keep: 1,
-                line_max: 1,
-                queue_bytes: 1,
-                probe_concurrency: 1,
-            },
-            EffectClass::Observe,
-            Placement::Host,
-        )
-        .observe()
-        .unwrap();
-        assert!(matches!(probe.observe(&cx), Observed::Unknown(_)));
-        assert!(matches!(
-            probe.transport("http".into(), "disposable".into(), &cx),
-            Observed::Unknown(_)
-        ));
-        probe.0.lock().unwrap().assert_finished();
     }
     #[test]
     fn unmodelled_mismatched_and_foreign_calls_fail_and_are_recorded() {

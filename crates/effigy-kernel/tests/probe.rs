@@ -311,7 +311,7 @@ fn probe_escaped_descendant_without_nonce_is_outside_every_owners_bound() {
     }
 }
 #[test]
-fn probe_permission_denied_roots_git_and_http_leave_empty_filesystem_diff() {
+fn probe_permission_denied_roots_and_git_leave_empty_filesystem_diff() {
     let home = tempfile::tempdir().unwrap();
     let checkout = home.path().join("checkout");
     std::fs::create_dir(&checkout).unwrap();
@@ -348,48 +348,6 @@ fn probe_permission_denied_roots_git_and_http_leave_empty_filesystem_diff() {
     let result = observer.result();
     assert_eq!(result["verified"], true);
     assert_eq!(result["exit"], 0);
-    use effigy_kernel::{ctx::*, probe::*};
-    let http = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = http.local_addr().unwrap();
-    let peer = std::thread::spawn(move || {
-        let (mut stream, _) = http.accept().unwrap();
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .unwrap();
-    });
-    let cx = OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(2)),
-        CancelToken::default(),
-        Limits {
-            capture_tail: 4096,
-            line_max: 4096,
-            log_keep: 0,
-            log_rotate: 0,
-            queue_bytes: 4096,
-            probe_concurrency: 1,
-        },
-        EffectClass::Observe,
-        Placement::Host,
-    )
-    .observe()
-    .unwrap();
-    assert!(matches!(
-        cx.connect(ObservationTarget::Http {
-            address,
-            host: "localhost".into(),
-            path: "/".into(),
-            method: HttpReadMethod::Get,
-            expect: StatusSet::default(),
-            // This fixture's own request budgets, not a bound under test: the
-            // proof is the verified HTTP observation inside the two-second
-            // operation budget above, and a loaded host must not spend the
-            // request window before the peer thread has run.
-            connect_timeout: effigy_test_support::load_scaled_guard(Duration::from_secs(1)),
-            total_timeout: effigy_test_support::load_scaled_guard(Duration::from_secs(1))
-        }),
-        Observed::Verified(ProbeIo::Http { ready: true, .. }, _)
-    ));
-    peer.join().unwrap();
     assert_eq!(snapshot(home.path()), before);
     assert!(
         std::fs::read_dir(&root).is_err(),

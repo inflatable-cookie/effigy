@@ -10,17 +10,9 @@ pub use merged::{FileIdentity, MergedLog, PlainLog, PlainRead, RecoveredAppend, 
 mod output;
 pub(crate) mod platform;
 mod terminal;
+pub use capture::Stream;
 pub use output::StyledOutput;
 pub(crate) use output::{OutputPipeline, OutputTag, Redactor};
-/// Signal one external process only after the caller's fresh authority check.
-pub fn signal_verified_process(
-    identity: &ProcessIdentity,
-    signal: i32,
-    authority: impl FnOnce() -> bool,
-) -> Observed<SignalDelivered> {
-    platform::signal_checked(identity, signal, authority)
-}
-pub use capture::Stream;
 pub(crate) mod spawn;
 use crate::ctx::{CleanupContext, EffectContext, OperationContext};
 use crate::ident::ProcessIdentity;
@@ -136,8 +128,6 @@ pub enum Lifetime {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Terminal {
     None,
-    /// Close stdin and discard both output streams before the child executes.
-    Discard,
     /// The child's stdin is a pipe whose write end the owner keeps, so an
     /// engine can send it framed messages. The owner can write bounded bytes
     /// and the child sees EOF when the owner drops it. Stdout and stderr are
@@ -236,41 +226,22 @@ struct ProcessRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor: Option<ProcessIdentity>,
 }
-// A distinct outer envelope makes a discard receipt unreadable to an older
-// process-record reader. In particular, an old sentinel must not acknowledge
-// a new output policy it cannot interpret.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredProcessRecord {
-    Discard {
-        discard_v1: ProcessRecord,
-    },
     Interpolated {
         interpolation_v1: ProcessRecord,
         binding: Value,
     },
-    InterpolatedDiscard {
-        interpolation_v1: DiscardRecord,
-        binding: Value,
-    },
     Legacy(ProcessRecord),
-}
-#[derive(Debug, Serialize, Deserialize)]
-struct DiscardRecord {
-    discard_v1: ProcessRecord,
 }
 impl StoredProcessRecord {
     fn into_parts(self) -> (ProcessRecord, Option<Value>) {
         match self {
-            Self::Discard { discard_v1 } => (discard_v1, None),
             Self::Interpolated {
                 interpolation_v1,
                 binding,
             } => (interpolation_v1, Some(binding)),
-            Self::InterpolatedDiscard {
-                interpolation_v1,
-                binding,
-            } => (interpolation_v1.discard_v1, Some(binding)),
             Self::Legacy(record) => (record, None),
         }
     }
@@ -644,42 +615,6 @@ fn retained_leader(receipt: &ProcessReceipt) -> Result<(), SpawnError> {
 }
 
 impl Custody {
-    pub fn spawn_foreground(
-        run: &mut crate::run::ForegroundRun,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            true,
-            None,
-            None,
-        )
-    }
-
-    /// An in-memory admission holder. Its exit is not a workload obligation;
-    /// the same receipt/ack barrier and guard cleanup still apply.
-    pub fn spawn_auxiliary_foreground(
-        run: &mut crate::run::ForegroundRun,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            false,
-            None,
-            None,
-        )
-    }
-
     pub fn spawn(
         run: &mut Run<'_>,
         spec: ProcessSpec,
@@ -792,17 +727,8 @@ impl Custody {
     }
     /// Capture both child pipes into one append-only plain log. The destination
     /// is installed before the child passes its execution barrier; inherited
-    /// output descriptors are refused rather than bypassing custody.
-    pub fn spawn_logged_auxiliary(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        output: CanonicalOutput,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_logged_auxiliary_with_handoff(run, spec, cx, output, None)
-    }
-    /// [`Self::spawn_logged_auxiliary`] for a child that also reads one
-    /// short-lived payload at [`HANDOFF_FD`].
+    /// output descriptors are refused rather than bypassing custody. The child
+    /// may also read one short-lived payload at [`HANDOFF_FD`].
     pub fn spawn_logged_auxiliary_with_handoff(
         run: &mut Run<'_>,
         spec: ProcessSpec,
@@ -845,9 +771,7 @@ impl Custody {
         file: crate::interpolation::RetainedInterpolation,
     ) -> Result<OwnedProcess, SpawnError> {
         let file = run.retain_prelaunch_interpolation(file)?;
-        if !matches!(spec.terminal, Terminal::Discard) {
-            run.hold_prelaunch_interpolation(&file)?;
-        }
+        run.hold_prelaunch_interpolation(&file)?;
         Self::spawn_inner_retained(
             run,
             spec,
@@ -858,8 +782,6 @@ impl Custody {
             None,
             None,
             Some(file),
-            None,
-            None,
         )
     }
     // Every parameter is a distinct spawn knob the public entry points set.
@@ -884,8 +806,6 @@ impl Custody {
             handoff,
             canonical_output,
             None,
-            None,
-            None,
         )
     }
     // Every parameter is a distinct spawn knob the public entry points set.
@@ -900,17 +820,7 @@ impl Custody {
         handoff: Option<OwnedFd>,
         canonical_output: Option<CanonicalOutput>,
         interpolation: Option<Arc<Mutex<crate::interpolation::PrelaunchInterpolation>>>,
-        qualification: Option<&crate::supervise::image_identity::CreatorImage>,
-        preparation_intent: Option<crate::id::Digest>,
     ) -> Result<OwnedProcess, SpawnError> {
-        // A discard receipt needs every recovery helper to understand the
-        // disposition before this owner records an intent or forks. Existing
-        // helper identities do not yet carry a verified image capability.
-        if matches!(spec.terminal, Terminal::Discard) && qualification.is_none() {
-            return Err(SpawnError::Refused(
-                "workspace discard helper capability unavailable".into(),
-            ));
-        }
         cx.require(capability)
             .map_err(|_| SpawnError::Refused(format!("spawn needs {capability:?}")))?;
         if crate::store::in_transaction() {
@@ -940,13 +850,7 @@ impl Custody {
         } else {
             secrets.clone()
         });
-        let mut intent = process_intent(&spec, run.fence().clone(), required)?;
-        if let Some(digest) = preparation_intent {
-            // This purpose-tagged protocol field is authority; the redacted
-            // human label remains diagnostic only (K10).
-            intent.payload["workspace_preparation_v1"] =
-                serde_json::to_value(digest).map_err(RunError::from)?;
-        }
+        let intent = process_intent(&spec, run.fence().clone(), required)?;
         let ticket = run.intend_process(intent)?;
         let nonce = format!("{}:{}", run.id(), ticket.sequence());
         let image = run.anchor_image()?;
@@ -994,22 +898,10 @@ impl Custody {
             // cannot positively prove. The child is still behind its barrier,
             // so a refusal is a pre-exec reaping, not an unknown workload.
             qualify_anchor(&receipt, anchor.as_ref())?;
-            if let Some(image) = qualification {
-                image.verify_process(
-                    anchor.as_ref().ok_or_else(|| {
-                        SpawnError::Refused("qualification anchor missing".into())
-                    })?,
-                )?;
-            }
-            let record = ProcessRecord {
+            let record = StoredProcessRecord::Legacy(ProcessRecord {
                 process: receipt.clone(),
                 anchor: anchor.clone(),
-            };
-            let record = if matches!(spec.terminal, Terminal::Discard) {
-                StoredProcessRecord::Discard { discard_v1: record }
-            } else {
-                StoredProcessRecord::Legacy(record)
-            };
+            });
             run.applied(
                 &ticket,
                 serde_json::to_value(record)
@@ -1021,13 +913,8 @@ impl Custody {
             run.ack_process(&ticket)?;
             let (stdout, stderr, terminal) = pending.take_streams();
             let stdin = pending.take_input();
-            let logs = if matches!(spec.terminal, Terminal::Discard) {
-                [Ok(None), Ok(None)]
-            } else {
-                [Stream::Stdout, Stream::Stderr].map(|stream| {
-                    run.capture_log(ticket.sequence(), stream, cx.operation().limits())
-                })
-            };
+            let logs = [Stream::Stdout, Stream::Stderr]
+                .map(|stream| run.capture_log(ticket.sequence(), stream, cx.operation().limits()));
             let capture = if logs.iter().all(Result::is_ok) {
                 CaptureState::Complete
             } else {
@@ -1853,10 +1740,7 @@ pub(crate) fn settle_effect(
         .as_ref()
         .map(|v| serde_json::from_value::<StoredProcessRecord>(v.clone()))
     {
-        Some(Ok(
-            StoredProcessRecord::Interpolated { .. }
-            | StoredProcessRecord::InterpolatedDiscard { .. },
-        )) if live.is_none() => {
+        Some(Ok(StoredProcessRecord::Interpolated { .. })) if live.is_none() => {
             return (EffectState::Residue, Some("retained interpolation requires its live descriptor owner; crash residue is Unknown".into()));
         }
         Some(Ok(r)) => r.into_record(),

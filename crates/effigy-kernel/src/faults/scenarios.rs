@@ -942,7 +942,7 @@ impl Drop for Linger {
         if crate::ident::process_identity(identity.pid).verified() != Some(identity) {
             return;
         }
-        crate::custody::signal_verified_process(identity, libc::SIGKILL, || {
+        crate::custody::platform::signal_checked(identity, libc::SIGKILL, || {
             matches!(
                 crate::ident::process_identity(identity.pid),
                 Observed::Verified(now, _) if now == *identity
@@ -1462,7 +1462,7 @@ fn faults_owner_loss_then_recovery_stop_over_reused_and_foreign_groups() {
     drive(&OwnerLoss);
 }
 
-// --- Observe with guarded subprocess and HTTP probes. ---
+// --- Observe with guarded subprocess and control-socket probes. ---
 
 fn probe_runtime() -> std::sync::Arc<crate::probe::ProbeRuntime> {
     static RUNTIME: std::sync::OnceLock<std::sync::Arc<crate::probe::ProbeRuntime>> =
@@ -1673,7 +1673,7 @@ impl Scenario for ObserveProbes {
         foreign_pid();
     }
     fn run(&self, home: &Path) -> Option<i32> {
-        use crate::probe::{HttpReadMethod, ObservationTarget, ProbeCommand, StatusSet};
+        use crate::probe::{ObservationTarget, ProbeCommand};
         let cx = observe().with_probes(probe_runtime());
         let before = world::tree(home);
         if let Observed::Verified(root, _) = StateRoot::observe(&cx, home) {
@@ -1682,35 +1682,15 @@ impl Scenario for ObserveProbes {
                 let _ = Attachments::holders(&cx, &root, &reader, &env());
             }
         }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        let address = listener.local_addr().ok()?;
-        listener.set_nonblocking(true).ok()?;
-        let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_nonblocking(false);
-                    let mut request = [0u8; 1024];
-                    let _ = std::io::Read::read(&mut stream, &mut request);
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+        // Beside `home`, so the socket is not part of the observed tree.
+        let directory = crate::fs::DirFd::open(&aux(home)).ok()?;
+        let socket = aux(home).join("s");
+        let _ = std::fs::remove_file(&socket);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).ok()?;
+        let _ = cx.connect(ObservationTarget::UnixSocketAt {
+            directory,
+            name: crate::fs::FileName::new("s").ok()?,
         });
-        let http = cx.connect(ObservationTarget::Http {
-            address,
-            host: "localhost".into(),
-            path: "/health".into(),
-            method: HttpReadMethod::Get,
-            expect: StatusSet::default(),
-            connect_timeout: Duration::from_millis(500),
-            total_timeout: Duration::from_secs(2),
-        });
-        // A connection that never happened leaves the server to its bound.
-        if !matches!(http, Observed::Unknown(_)) {
-            let _ = server.join();
-        }
         // One guarded subprocess per run, last: under load a closure exchange
         // may retire the guard, so no later crossing may depend on it. The
         // completing probe is `warm`, before arming.
@@ -1774,7 +1754,7 @@ impl Scenario for ObserveProbes {
     }
 }
 #[test]
-fn faults_observe_with_guarded_subprocess_and_http_probes() {
+fn faults_observe_with_guarded_subprocess_and_socket_probes() {
     drive(&ObserveProbes);
 }
 
@@ -1887,7 +1867,7 @@ fn faults_vault_write_resolves_one_complete_generation() {
     drive(&Vault);
 }
 
-// Immutable publication, promotion and staging settlement at every fault boundary.
+// Immutable publication and staging settlement at every fault boundary.
 struct ObjectPublication;
 fn object_value(value: &str) -> crate::objects::Closure {
     crate::objects::Closure::new(BTreeMap::from([
@@ -1906,7 +1886,6 @@ fn object_write(home: &Path, n: u8, value: &str) -> Result<(), RunError> {
     let mut run = begin(&cx, &root, task(0), n, None, vec![], &mut fake)?;
     let value = object_value(value);
     crate::objects::Objects::publish_desired(&mut run, &value)?;
-    crate::objects::Objects::promote(&mut run, value.digest())?;
     run.finish(WorkloadOutcome::Succeeded)?;
     run.settle(&cleanup(&cx), &mut fake).map(drop)
 }
@@ -1949,25 +1928,25 @@ impl Scenario for ObjectPublication {
             Observed::Verified(root, _) => root,
             other => panic!("{other:?}"),
         };
-        for role in [
+        let read = crate::objects::Objects::resolve(
+            &observe(),
+            &root,
+            &task(0),
             crate::objects::Role::Desired,
-            crate::objects::Role::LastApplied,
-        ] {
-            let read = crate::objects::Objects::resolve(&observe(), &root, &task(0), role);
-            let actual = read
-                .verified()
-                .map(|object| object.closure.digest().as_bytes().to_vec());
-            world.replaced.push((
-                format!("object {role:?}"),
-                vec![
-                    object_value("old").digest().as_bytes().to_vec(),
-                    object_value("new").digest().as_bytes().to_vec(),
-                ],
-                actual,
-            ));
-        }
+        );
+        let actual = read
+            .verified()
+            .map(|object| object.closure.digest().as_bytes().to_vec());
+        world.replaced.push((
+            "desired object".into(),
+            vec![
+                object_value("old").digest().as_bytes().to_vec(),
+                object_value("new").digest().as_bytes().to_vec(),
+            ],
+            actual,
+        ));
         // Recovery must remove all journalled staging, including a crash
-        // before its receipt. Only complete desired/applied objects remain.
+        // before its receipt. Only complete desired objects remain.
         if let Ok(entries) = std::fs::read_dir(root.path().join("staging")) {
             assert_eq!(
                 entries.count(),
@@ -1978,7 +1957,7 @@ impl Scenario for ObjectPublication {
     }
 }
 #[test]
-fn faults_objects_publish_promote_and_settle_preserve_complete_closures() {
+fn faults_objects_publish_and_settle_preserve_complete_closures() {
     drive(&ObjectPublication);
 }
 
@@ -2021,24 +2000,23 @@ impl Scenario for ObjectReset {
             Observed::Verified(root, _) => root,
             other => panic!("{other:?}"),
         };
-        let mut actual = vec![];
-        for role in [
+        let result = crate::objects::Objects::resolve(
+            &observe(),
+            &root,
+            &task(0),
             crate::objects::Role::Desired,
-            crate::objects::Role::LastApplied,
-        ] {
-            let result = crate::objects::Objects::resolve(&observe(), &root, &task(0), role);
-            match result {
-                Observed::Absent(_) => actual.push(b'-'),
-                Observed::Verified(object, _) => {
-                    assert_eq!(object.closure, object_value("old"));
-                    actual.push(b'+');
-                }
-                other => panic!("reset reference is unknown: {other:?}"),
+        );
+        let actual = match result {
+            Observed::Absent(_) => b"-".to_vec(),
+            Observed::Verified(object, _) => {
+                assert_eq!(object.closure, object_value("old"));
+                b"+".to_vec()
             }
-        }
+            other => panic!("reset reference is unknown: {other:?}"),
+        };
         world.replaced.push((
-            "object reset references".into(),
-            vec![b"++".to_vec(), b"--".to_vec()],
+            "object reset reference".into(),
+            vec![b"+".to_vec(), b"-".to_vec()],
             Some(actual),
         ));
         let sibling = crate::objects::Objects::resolve(

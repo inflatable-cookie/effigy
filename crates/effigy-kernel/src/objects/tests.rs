@@ -136,7 +136,6 @@ fn seed_orphan(home: &Path, value: &Closure, owner: &str, n: u8) -> String {
     let digest = value.digest().to_owned();
     with_run(home, owner, n, |run| {
         Objects::publish_desired(run, value).unwrap();
-        Objects::promote(run, &digest).unwrap();
     });
     with_run(home, owner, n + 1, |run| Objects::reset(run).unwrap());
     let cx = context(EffectClass::Mutate);
@@ -165,14 +164,6 @@ fn assert_published(home: &Path, owner: &str, value: &Closure) {
         read(home, owner, Role::Desired).verified().unwrap().closure,
         *value,
         "desired resolves to the published closure"
-    );
-    assert_eq!(
-        read(home, owner, Role::LastApplied)
-            .verified()
-            .unwrap()
-            .closure,
-        *value,
-        "last-applied resolves to the published closure"
     );
     let cx = context(EffectClass::Mutate);
     let root = StateRoot::effects(&cx, home).unwrap();
@@ -247,7 +238,6 @@ fn retention_publication_winning_the_gate_after_selection_preserves_the_object()
     // before the gate and commits its row and desired reference under it.
     with_run(home.path(), "other", 3, |run| {
         Objects::publish_desired(run, &value).unwrap();
-        Objects::promote(run, &digest).unwrap();
     });
     let cx = context(EffectClass::Mutate);
     let root = StateRoot::effects(&cx, home.path()).unwrap();
@@ -273,7 +263,6 @@ fn retention_publication_selected_after_publish_keeps_the_referenced_object() {
     let value = closure("inverse");
     with_run(home.path(), "dev", 1, |run| {
         Objects::publish_desired(run, &value).unwrap();
-        Objects::promote(run, value.digest()).unwrap();
     });
     let report = retain(home.path());
     assert_eq!(report.objects, 0, "a referenced object is not a candidate");
@@ -290,7 +279,6 @@ fn retention_publication_genuine_orphan_is_still_reclaimed() {
     let orphan_digest = seed_orphan(home.path(), &orphan, "gone", 1);
     with_run(home.path(), "stay", 3, |run| {
         Objects::publish_desired(run, &kept).unwrap();
-        Objects::promote(run, kept.digest()).unwrap();
     });
     let report = retain(home.path());
     assert_eq!(report.objects, 1, "only the genuine orphan is removed");
@@ -476,18 +464,10 @@ fn publication_is_pure_to_read_and_idempotent_to_republish() {
     let value = closure("old");
     with_run(home.path(), "dev", 1, |run| {
         Objects::publish_desired(run, &value).unwrap();
-        Objects::promote(run, value.digest()).unwrap();
     });
     let before = super_snapshot(home.path());
     assert_eq!(
         read(home.path(), "dev", Role::Desired)
-            .verified()
-            .unwrap()
-            .closure,
-        value
-    );
-    assert_eq!(
-        read(home.path(), "dev", Role::LastApplied)
             .verified()
             .unwrap()
             .closure,
@@ -521,7 +501,6 @@ fn a_published_object_tree_is_owner_writable_and_plainly_removable() {
     let value = closure("plain");
     with_run(home.path(), "dev", 1, |run| {
         Objects::publish_desired(run, &value).unwrap();
-        Objects::promote(run, value.digest()).unwrap();
     });
     let dir = home
         .path()
@@ -549,7 +528,6 @@ fn an_object_tree_written_read_only_by_an_older_build_reads_and_is_reclaimed() {
     let value = closure("legacy");
     with_run(home.path(), "dev", 1, |run| {
         Objects::publish_desired(run, &value).unwrap();
-        Objects::promote(run, value.digest()).unwrap();
     });
     let dir = home
         .path()
@@ -557,7 +535,7 @@ fn an_object_tree_written_read_only_by_an_older_build_reads_and_is_reclaimed() {
         .join(value.digest());
     seal_like_an_older_build(&dir);
     assert_eq!(
-        read(home.path(), "dev", Role::LastApplied)
+        read(home.path(), "dev", Role::Desired)
             .verified()
             .unwrap()
             .closure,
@@ -647,7 +625,6 @@ fn concurrent_same_digest_publication_and_retention_do_not_tear() {
                 barrier.wait();
                 with_run(home, &format!("env{n}"), n, |run| {
                     Objects::publish_desired(run, &closure("same")).unwrap();
-                    Objects::promote(run, closure("same").digest()).unwrap();
                 });
             });
         }
@@ -666,39 +643,13 @@ fn concurrent_same_digest_publication_and_retention_do_not_tear() {
     });
     for n in 1..=3 {
         assert_eq!(
-            read(home.path(), &format!("env{n}"), Role::LastApplied)
+            read(home.path(), &format!("env{n}"), Role::Desired)
                 .verified()
                 .unwrap()
                 .closure,
             closure("same")
         );
     }
-}
-#[test]
-fn stale_promotion_refuses_and_preserves_both_references() {
-    let home = tempfile::tempdir().unwrap();
-    with_run(home.path(), "a", 1, |run| {
-        Objects::publish_desired(run, &closure("old")).unwrap();
-        Objects::promote(run, closure("old").digest()).unwrap();
-        Objects::publish_desired(run, &closure("new")).unwrap();
-    });
-    with_run(home.path(), "a", 2, |run| {
-        assert!(Objects::promote(run, closure("old").digest()).is_err())
-    });
-    assert_eq!(
-        read(home.path(), "a", Role::Desired)
-            .verified()
-            .unwrap()
-            .closure,
-        closure("new")
-    );
-    assert_eq!(
-        read(home.path(), "a", Role::LastApplied)
-            .verified()
-            .unwrap()
-            .closure,
-        closure("old")
-    );
 }
 #[test]
 fn backend_metadata_round_trips_through_resource_record() {
@@ -725,38 +676,6 @@ fn backend_metadata_round_trips_through_resource_record() {
     );
 }
 
-#[test]
-fn promotion_race_cannot_restore_a_stale_desired_object() {
-    let home = tempfile::tempdir().unwrap();
-    with_run(home.path(), "dev", 1, |run| {
-        Objects::publish_desired(run, &closure("old")).unwrap();
-        Objects::promote(run, closure("old").digest()).unwrap();
-    });
-    let barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        let barrier = &barrier;
-        let home = home.path();
-        scope.spawn(move || {
-            barrier.wait();
-            with_run(home, "dev", 2, |run| {
-                Objects::publish_desired(run, &closure("new")).unwrap();
-                Objects::promote(run, closure("new").digest()).unwrap();
-            });
-        });
-        barrier.wait();
-        with_run(home, "dev", 3, |run| {
-            // Either this happens before the new generation, or its stale
-            // digest refuses after it. Neither ordering can revert new bytes.
-            let _ = Objects::promote(run, closure("old").digest());
-        });
-    });
-    for role in [Role::Desired, Role::LastApplied] {
-        assert_eq!(
-            read(home.path(), "dev", role).verified().unwrap().closure,
-            closure("new")
-        );
-    }
-}
 #[test]
 fn retention_preserves_in_flight_publications_after_reference_reset() {
     let home = tempfile::tempdir().unwrap();

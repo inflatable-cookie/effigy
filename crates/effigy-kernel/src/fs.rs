@@ -444,7 +444,6 @@ pub(crate) enum Trust {
 pub struct DirFd {
     fd: OwnedFd,
     path: PathBuf,
-    setup_uid: Option<u32>,
 }
 impl Clone for DirFd {
     /// A duplicate descriptor for the same verified directory: SQLite and the
@@ -453,7 +452,6 @@ impl Clone for DirFd {
         Self {
             fd: self.fd.try_clone().expect("duplicate directory descriptor"),
             path: self.path.clone(),
-            setup_uid: self.setup_uid,
         }
     }
 }
@@ -477,9 +475,6 @@ impl DirFd {
         Ok(stat.f_bsize as u64)
     }
     pub(crate) fn walk(path: &Path, last: Trust) -> Result<Self, FsError> {
-        Self::walk_with_setup(path, last, None)
-    }
-    fn walk_with_setup(path: &Path, last: Trust, setup_uid: Option<u32>) -> Result<Self, FsError> {
         if !path.is_absolute() {
             return Err(FsError::untrusted(path, "relative path"));
         }
@@ -488,7 +483,6 @@ impl DirFd {
             fd: open_raw(libc::AT_FDCWD, c"/", libc::O_RDONLY | libc::O_DIRECTORY, 0)
                 .map_err(|e| FsError::io("open", Path::new("/"), &e))?,
             path: PathBuf::from("/"),
-            setup_uid,
         };
         dir.check(&dir.stat()?, Trust::Ancestor, Kind::Dir, &dir.path)?;
         let parts: Vec<_> = real
@@ -627,135 +621,9 @@ impl DirFd {
                 FsError::io("open", &path, &e)
             }
         })?;
-        let dir = Self {
-            fd,
-            path,
-            setup_uid: self.setup_uid,
-        };
+        let dir = Self { fd, path };
         dir.check(&dir.stat()?, trust, Kind::Dir, &dir.path)?;
         Ok((dir, created))
-    }
-    /// Setup-only directory preparation with a checked creation mode.
-    /// Existing modes are verified, never relaxed.
-    pub fn prepare_setup_child(
-        &self,
-        cx: &crate::ctx::EffectContext,
-        name: &FileName,
-        mode: u32,
-    ) -> Result<Self, FsError> {
-        if cx.operation().class() != crate::ctx::EffectClass::Mutate
-            || mode & !0o777 != 0
-            || mode & 0o022 != 0
-        {
-            return Err(FsError::untrusted(
-                self.path(),
-                "setup directory requires Mutate and a safe mode",
-            ));
-        }
-        self.prepare_child_mode(cx, name, mode)
-    }
-    /// Setup-only owner transfer. Runtime state roots and Store continue to
-    /// accept only the effective operator; this handle cannot open a Store.
-    pub fn open_setup(
-        cx: &crate::ctx::EffectContext,
-        home: &Path,
-        uid: u32,
-    ) -> Result<Self, FsError> {
-        cx.require(crate::ctx::Capability::HostAuthority)
-            .map_err(|_| FsError::HostAuthorityRequired)?;
-        if cx.operation().class() != crate::ctx::EffectClass::Mutate
-            || (operator_uid() != 0 && operator_uid() != uid)
-        {
-            return Err(FsError::untrusted(home, "setup owner authority required"));
-        }
-        let dir = Self::walk_with_setup(home, Trust::Operator, Some(uid))?;
-        if dir.stat()?.st_uid != uid {
-            return Err(FsError::untrusted(home, "setup home owner mismatch"));
-        }
-        Ok(dir)
-    }
-    /// Reuse a verified directory for unprivileged setup-owner checks in tests.
-    ///
-    /// This bypasses `open_setup`'s authority and home-owner checks. It exists
-    /// only with `test-support` so tests can exercise the real foreign-owner
-    /// refusal without changing file ownership or running as root.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn with_setup_uid_for_test(&self, uid: u32) -> Self {
-        let mut dir = self.clone();
-        dir.setup_uid = Some(uid);
-        dir
-    }
-    /// Descriptor-relative descendants never canonicalize a mutable child.
-    pub fn setup_child(&self, name: &FileName) -> Result<Option<Self>, FsError> {
-        if self.setup_uid.is_none() {
-            return Err(FsError::untrusted(self.path(), "setup handle required"));
-        }
-        self.child(name.as_str(), Trust::Operator, false)
-    }
-    pub fn setup_entries(&self, max: usize) -> Result<Vec<OsString>, FsError> {
-        if self.setup_uid.is_none() {
-            return Err(FsError::untrusted(self.path(), "setup handle required"));
-        }
-        self.list(max)
-    }
-    /// Transfer one positive, bounded file/directory identity; no recursion,
-    /// symlink following, path-based chmod/chown, or unchecked hard links.
-    pub fn adopt_setup_entry(
-        &self,
-        cx: &crate::ctx::EffectContext,
-        name: &FileName,
-        directory: bool,
-        max: u64,
-    ) -> Result<(), FsError> {
-        cx.require(crate::ctx::Capability::HostAuthority)
-            .map_err(|_| FsError::HostAuthorityRequired)?;
-        if cx.operation().class() != crate::ctx::EffectClass::Mutate {
-            return Err(FsError::untrusted(self.path(), "setup mutation required"));
-        }
-        let uid = self
-            .setup_uid
-            .ok_or_else(|| FsError::untrusted(self.path(), "setup handle required"))?;
-        cx.operation()
-            .check("setup ownership")
-            .map_err(|e| FsError::untrusted(self.path(), format!("{e:?}")))?;
-        self.require_local()?;
-        let path = self.join(name.as_str());
-        let cname = cstring(name.as_str().as_bytes(), &path)?;
-        let fd = match open_raw(
-            self.raw(),
-            &cname,
-            libc::O_RDONLY
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | if directory { libc::O_DIRECTORY } else { 0 },
-            0,
-        ) {
-            Ok(fd) => fd,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
-            Err(e) => return Err(FsError::io("setup open", &path, &e)),
-        };
-        let stat = fstat(fd.as_raw_fd()).map_err(|e| FsError::io("setup stat", &path, &e))?;
-        self.check(
-            &stat,
-            Trust::Operator,
-            if directory { Kind::Dir } else { Kind::File },
-            &path,
-        )?;
-        if !directory && (stat.st_size as u64 > max || stat.st_nlink as u64 != 1) {
-            return Err(FsError::untrusted(&path, "unbounded or linked setup input"));
-        }
-        // SAFETY: verified live descriptor; selected operator UID and fixed safe mode.
-        if unsafe { libc::fchown(fd.as_raw_fd(), uid, !0) } != 0
-            || unsafe { libc::fchmod(fd.as_raw_fd(), if directory { 0o700 } else { 0o600 }) } != 0
-        {
-            return Err(FsError::io(
-                "setup transfer",
-                &path,
-                &io::Error::last_os_error(),
-            ));
-        }
-        Ok(())
     }
     fn check(
         &self,
@@ -764,18 +632,7 @@ impl DirFd {
         kind: Kind,
         path: &Path,
     ) -> Result<(), FsError> {
-        if let Some(uid) = self.setup_uid {
-            if !setup_owner_matches(stat.st_uid, uid) {
-                return Err(FsError::untrusted(path, "foreign setup owner"));
-            }
-            // Preserve the normal type/mode/link policy after checking the
-            // explicitly selected setup owner, without changing process UID.
-            let mut owned = *stat;
-            owned.st_uid = operator_uid();
-            check(&owned, trust, kind, path)
-        } else {
-            check(stat, trust, kind, path)
-        }
+        check(stat, trust, kind, path)
     }
     pub fn identity(&self) -> Result<DirectoryIdentity, FsError> {
         let stat = self.stat()?;
@@ -1125,10 +982,6 @@ pub(crate) fn operator_uid() -> u32 {
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
 }
-/// Whether a setup entry belongs to root or to the requested operator UID.
-pub(crate) fn setup_owner_matches(owner_uid: u32, target_uid: u32) -> bool {
-    owner_uid == 0 || owner_uid == target_uid
-}
 pub(crate) fn check(
     stat: &libc::stat,
     trust: Trust,
@@ -1367,26 +1220,6 @@ fn source_directory_refuses_wrong_class_guest_symlink_and_faults() {
         fault::arm(None);
         assert!(dir.prepare_child(&cx, &name).is_ok());
     }
-    let setup = FileName::new("setup").unwrap();
-    assert!(dir.prepare_setup_child(&cx, &setup, 0o700).is_err());
-    let mutate = context(EffectClass::Mutate, Placement::Host);
-    assert!(dir.prepare_setup_child(&mutate, &setup, 0o777).is_err());
-    assert!(!tmp.path().join("setup").exists());
-    for point in [Point::SourceDirOpen, Point::SourceDirSync] {
-        fault::arm_point(point, Fault::Enospc);
-        assert!(dir.prepare_setup_child(&mutate, &setup, 0o700).is_err());
-        fault::arm(None);
-        assert!(dir.prepare_setup_child(&mutate, &setup, 0o700).is_ok());
-    }
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(tmp.path().join("setup"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
     let foreign = tmp.path().join("foreign");
     std::fs::create_dir(&foreign).unwrap();
     std::os::unix::fs::symlink(&foreign, tmp.path().join("link")).unwrap();

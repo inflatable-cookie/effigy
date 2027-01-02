@@ -200,137 +200,6 @@ fn layered_helper_identities(log: &str) -> Result<Vec<ProcessIdentity>, serde_js
         .collect()
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-#[ignore = "child entry for the image-observation fixture"]
-fn image_observation_child() {
-    use std::io::Read;
-    let mut byte = [0u8; 1];
-    let _ = std::io::stdin().read(&mut byte);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_self_exe_child_uses_literal_path_and_refuses_other_image() {
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    let mut home = LayeredHome::new();
-    let image = crate::supervise::image_identity::TestCreatorImage::capture()
-        .expect("creator image observation");
-    let path = image.launch_path().expect("creator path");
-    assert_eq!(path, Path::new("/proc/self/exe"), "no fallback path");
-    let mut command = Command::new(path);
-    command
-        .args([
-            "--ignored",
-            "--exact",
-            "run::lifecycle::tests::image_observation_child",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut same = LayeredChild::spawn(&mut command, home.path()).expect("same-image child");
-    let identity = same.identity.clone().expect("same-image child identity");
-    assert!(
-        same.child().try_wait().unwrap().is_none(),
-        "child must be live"
-    );
-    image.verify(&identity).expect("matching child observation");
-    drop(same.child().stdin.take());
-    assert!(same
-        .wait(Duration::from_secs(3))
-        .expect("reap same child")
-        .success());
-
-    let mut other_command = Command::new("/bin/sleep");
-    other_command
-        .arg("30")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut other = LayeredChild::spawn(&mut other_command, home.path()).expect("different child");
-    let other_identity = other.identity.clone().expect("different child identity");
-    assert_eq!(
-        image.verify(&other_identity).unwrap_err().to_string(),
-        "helper image or process identity changed"
-    );
-    other.kill().expect("stop exact different child");
-    other
-        .wait(Duration::from_secs(3))
-        .expect("reap different child");
-    home.finish();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_live_child_image_is_path_evidence_not_mapped_image_proof() {
-    use std::process::{Command, Stdio};
-
-    let mut home = LayeredHome::new();
-    let image = crate::supervise::image_identity::TestCreatorImage::capture()
-        .expect("creator image observation");
-    let mut command = Command::new(image.launch_path().expect("creator path"));
-    command
-        .args([
-            "--ignored",
-            "--exact",
-            "run::lifecycle::tests::image_observation_child",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut same = LayeredChild::spawn(&mut command, home.path()).expect("same-image child");
-    let identity = same.identity.clone().expect("same-image child identity");
-    assert!(
-        same.child().try_wait().unwrap().is_none(),
-        "child must be live"
-    );
-    image.verify(&identity).expect("matching child observation");
-    drop(same.child().stdin.take());
-    assert!(same
-        .wait(Duration::from_secs(3))
-        .expect("reap same-image child")
-        .success());
-
-    let mut other_command = Command::new("/bin/sleep");
-    other_command
-        .arg("30")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut other = LayeredChild::spawn(&mut other_command, home.path()).expect("different child");
-    let other_identity = other.identity.clone().expect("different child identity");
-    assert_eq!(
-        image.verify(&other_identity).unwrap_err().to_string(),
-        "helper image or process identity changed"
-    );
-    other.kill().expect("stop exact different child");
-    other
-        .wait(Duration::from_secs(3))
-        .expect("reap different child");
-    // proc_pidpath plus stat observes a pathname, not the mapped image; an ABA
-    // replacement between observation and exec remains an accepted limitation.
-    home.finish();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_creator_same_path_replacement_refuses() {
-    let mut home = LayeredHome::new();
-    let path = home.path().join("image");
-    let replacement = home.path().join("replacement");
-    std::fs::write(&path, b"original image").unwrap();
-    let image = crate::supervise::image_identity::TestCreatorImage::capture_fixture_path(&path)
-        .expect("capture fixture image");
-    std::fs::write(&replacement, b"replacement image").unwrap();
-    std::fs::rename(&replacement, &path).unwrap();
-    assert_eq!(
-        image.launch_path().unwrap_err().to_string(),
-        "creator image changed"
-    );
-    std::fs::remove_file(&path).unwrap();
-    home.finish();
-}
-
 #[test]
 #[ignore = "requires an explicitly supplied older Effigy executable"]
 fn old_helpers_wait_for_config_and_exit_on_eof() {
@@ -1764,7 +1633,7 @@ fn prelaunch_interpolation_caller_drop_keeps_exact_descriptors_and_env_gate() {
     impl Drop for Helpers {
         fn drop(&mut self) {
             for identity in &self.0 {
-                let _ = crate::custody::signal_verified_process(identity, libc::SIGKILL, || {
+                let _ = crate::custody::platform::signal_checked(identity, libc::SIGKILL, || {
                     crate::ident::process_identity(identity.pid).verified() == Some(identity)
                 });
                 reap_test_child(identity);
