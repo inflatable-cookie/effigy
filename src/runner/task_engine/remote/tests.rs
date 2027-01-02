@@ -41,12 +41,6 @@ struct Model {
     /// proof reads the inherited value here rather than from a timed-out
     /// child's output, which host load can truncate.
     launched: Arc<Mutex<Vec<LaunchedEnv>>>,
-    /// When this fixture handed the process over, and when the enforced stop
-    /// reached the session. Their difference is how long the run was allowed
-    /// to live, measured from the launch rather than from the test's own
-    /// start-up and publication waits.
-    launch_moment: Arc<Mutex<Option<Instant>>>,
-    stop_moment: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Model {
@@ -54,30 +48,7 @@ impl Model {
         Self {
             dir,
             launched: Arc::new(Mutex::new(Vec::new())),
-            launch_moment: Arc::new(Mutex::new(None)),
-            stop_moment: Arc::new(Mutex::new(None)),
         }
-    }
-
-    fn record_launch_moment(&self) {
-        *self
-            .launch_moment
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-    }
-
-    fn launch_moment(&self) -> Option<Instant> {
-        *self
-            .launch_moment
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn stop_moment(&self) -> Option<Instant> {
-        *self
-            .stop_moment
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn launched_env(&self) -> Vec<LaunchedEnv> {
@@ -140,7 +111,6 @@ impl RemoteExecAdapter for Model {
             "stdin reaches the workload"
         );
         self.record_launched(&cmd.env);
-        self.record_launch_moment();
         let mut env = client_env();
         for (key, value) in cmd.env {
             // The exec client and the guest have distinct custody nonces.
@@ -189,10 +159,6 @@ impl RemoteExecAdapter for Model {
     ) -> Observed<SessionState> {
         if signal != Signal::Continue {
             std::fs::write(self.dir.join("stop"), b"").expect("remote stop");
-            *self
-                .stop_moment
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         }
         self.state()
     }
@@ -967,6 +933,41 @@ fn a_concurrent_environment_bring_up_leaves_the_outcome_truthful() {
     close(task_run, exit.workload);
 }
 
+/// The instant the run's post-registration timeout decision reads, in place
+/// of the wall clock, until this guard drops.
+struct TimeoutDecision;
+
+impl TimeoutDecision {
+    fn at(now: Instant) -> Self {
+        TEST_TIMEOUT_NOW.with(|slot| slot.set(Some(now)));
+        Self
+    }
+}
+
+impl Drop for TimeoutDecision {
+    fn drop(&mut self) {
+        TEST_TIMEOUT_NOW.with(|slot| slot.set(None));
+    }
+}
+
+/// The run-deadline clock, held at one reading so no real time passes for any
+/// deadline reader, whatever the host is doing. It is released on drop.
+struct HeldClock;
+
+impl HeldClock {
+    fn hold() -> (Self, Instant) {
+        effigy_core::run_deadline::clear_clock_for_tests();
+        effigy_core::run_deadline::freeze_clock_for_tests();
+        (Self, effigy_core::run_deadline::now())
+    }
+}
+
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        effigy_core::run_deadline::clear_clock_for_tests();
+    }
+}
+
 /// Controlled-time proof of the post-registration timeout boundary.
 #[test]
 fn timeout_decision_uses_the_original_deadline() {
@@ -988,16 +989,15 @@ fn timeout_decision_uses_the_original_deadline() {
 }
 
 /// Controlled post-registration timeout decision, genuine registration and
-/// settlement. Registration itself uses its ordinary real context; this is
-/// not an end-to-end real-clock 300 ms timing proof.
+/// settlement. The run's own deadline is an hour away, so the real clock never
+/// reaches it; the decision reads an instant after it, once the registration
+/// is recorded.
 #[test]
 fn a_timeout_reaches_the_remote_session_and_settles_it() {
     let fixture = fixture();
     let mut task_run = begin(&fixture.root, "remote:timeout");
     let run_id = task_run.id();
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(300);
-    TEST_TIMEOUT_DECISION.with(|clock| clock.set(Some((deadline, deadline))));
+    let decision = TimeoutDecision::at(Instant::now() + Duration::from_secs(2 * 3600));
     let exit = run(
         &fixture,
         &mut task_run,
@@ -1005,10 +1005,10 @@ fn a_timeout_reaches_the_remote_session_and_settles_it() {
             &fixture.root,
             "while [ ! -f \"$MODEL_STOP\" ]; do sleep 0.05; done; exit 143",
             true,
-            None,
+            Some(3_600_000),
         ),
     );
-    TEST_TIMEOUT_DECISION.with(|clock| clock.set(None));
+    drop(decision);
     let store = kernel::effects_root(&fixture.root).expect("store root");
     let Observed::Verified(reader, _) = Store::read(&kernel::observe(), store) else {
         panic!("cannot read registration");
@@ -1647,19 +1647,21 @@ fn a_container_workload_never_receives_session_vault_access() {
 /// Real registration, stop and settlement under an explicitly inherited
 /// nested scope, with both parent-shorter and child-shorter budgets.
 ///
-/// The enforced budget is measured where it acts: from the launch the adapter
-/// receives to the stop that reaches the session. That window is the run's
-/// life, so it neither contains the fixture's own store set-up nor the client's
-/// start-up, and it still discriminates the one-second minimum from the
-/// five-second maximum.
+/// The deadline clock is held, so both scopes are minted at one instant and the
+/// enforced budget is the nested minimum to the nanosecond, not to within what
+/// a busy host leaves. The run then decides its timeout at exactly that
+/// minimum, after its session registered: it expires only if the run minted the
+/// minimum, and the five-second maximum would not have expired. The only real
+/// time left is the watchdog, which stops the workload after a minute so a run
+/// that never enforced the minimum fails its assertions instead of hanging.
 #[test]
 fn nested_remote_deadlines_take_the_minimum_and_settle_the_registered_session() {
     for (parent, child) in [(1000, 5000), (5000, 1000)] {
         let fixture = fixture();
-        // The run is admitted first, so the scope's clock is minted as late as
-        // production mints it: immediately before the launch.
+        // The run is admitted first, as in production, then the clock is held
+        // for the scopes and the launch.
         let mut task_run = begin(&fixture.root, "nested:remote:timeout");
-        let scoped_at = Instant::now();
+        let (_clock, held) = HeldClock::hold();
         let _parent = super::super::SpawnScope::enter(
             &BTreeMap::from([("SCOPED".into(), "inherited".into())]),
             None,
@@ -1681,28 +1683,20 @@ fn nested_remote_deadlines_take_the_minimum_and_settle_the_registered_session() 
             panic!("finite nested budget required");
         };
         let minimum = Duration::from_millis(parent.min(child));
-        // The scope's deadline was minted when it was entered, so the exact
-        // remaining budget is the minimum less the time measured here.
-        let inside_scope = scoped_at.elapsed();
-        assert!(budget <= minimum, "{budget:?} exceeds {minimum:?}");
-        assert!(
-            budget + inside_scope + Duration::from_millis(50) >= minimum,
-            "{budget:?} after {inside_scope:?} is not the nested minimum {minimum:?}"
-        );
+        assert_eq!(budget, minimum, "not the nested minimum");
+        let _decision = TimeoutDecision::at(held + minimum);
+        let (finished, ended) = mpsc::channel::<()>();
+        let stop = fixture.model.dir.join("stop");
+        let watchdog = std::thread::spawn(move || {
+            if ended.recv_timeout(Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                std::fs::write(stop, b"").expect("watchdog stop");
+            }
+        });
         let exit = run(&fixture, &mut task_run, command);
+        drop(finished);
+        watchdog.join().expect("watchdog");
         assert_eq!(exit.code, 124);
         assert!(matches!(exit.workload, WorkloadOutcome::TimedOut { .. }));
-        // The enforced budget is the window from the hand-over to the stop, so
-        // it excludes the client's start-up. A two-second margin keeps a loaded
-        // delivery inside the bound while staying well under the five-second
-        // child budget the inherited minimum must beat.
-        let launched = fixture.model.launch_moment().expect("the launch");
-        let stopped = fixture.model.stop_moment().expect("the enforced stop");
-        let enforced = stopped.saturating_duration_since(launched);
-        assert!(
-            enforced < minimum + Duration::from_secs(2),
-            "the run lived {enforced:?} from launch to stop, past the nested minimum {minimum:?}"
-        );
         // Environment inheritance is asserted where production hands it over,
         // so a deadline that stops the child before it can print cannot hide
         // whether the nested scope carried its value.

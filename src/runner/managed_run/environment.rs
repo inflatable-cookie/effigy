@@ -1597,24 +1597,46 @@ mod tests {
     /// A route the workloads serve answers only once they run: health stays
     /// pending without blocking, then turns ready (the deadlock that kept
     /// consumers on `health_wait = false`).
+    ///
+    /// The proof never reads elapsed time. Every reading of the poll's clock is
+    /// five seconds after the last, so a backoff never holds back the next
+    /// probe and a poll that waited for the route on its own would spend its
+    /// budget and fail, not hang. What is left is the probe itself, a real curl
+    /// against a real listener, which a busy machine can only make slower.
     #[test]
     fn route_health_waits_for_a_route_its_workloads_serve() {
         let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut health = health(route(serving.clone()), Duration::from_secs(30));
+        let mut health = health(route(serving.clone()), Duration::from_secs(3600));
         let liveness = WorkloadLiveness::default();
-        let polled = Instant::now();
-        assert!(matches!(health.poll(&liveness), Health::Pending));
-        assert!(polled.elapsed() < ROUTE_PROBE + Duration::from_secs(1));
-        assert!(health.last.contains("503"), "{}", health.last);
-        serving.store(true, std::sync::atomic::Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match health.poll(&liveness) {
-                Health::Ready => break,
-                Health::Pending => assert!(Instant::now() < deadline, "never ready"),
+        let origin = Instant::now();
+        let mut seconds = 0;
+        let mut clock = || {
+            seconds += 5;
+            origin + Duration::from_secs(seconds)
+        };
+        // A probe that could not observe the route (a slow curl start-up)
+        // leaves health pending too, so poll until one saw the 503.
+        let mut polls = 0;
+        while !health.last.contains("503") {
+            polls += 1;
+            assert!(polls <= 20, "the route never answered 503: {}", health.last);
+            match health.poll_with_clock(&mut clock, &liveness) {
+                Health::Pending => {}
+                Health::Ready => panic!("ready while the workloads are not serving"),
                 Health::Failed(reason) => panic!("{reason}"),
             }
-            std::thread::sleep(Duration::from_millis(20));
+        }
+        serving.store(true, std::sync::atomic::Ordering::Release);
+        let mut polls = 0;
+        loop {
+            match health.poll_with_clock(&mut clock, &liveness) {
+                Health::Ready => break,
+                Health::Pending => {
+                    polls += 1;
+                    assert!(polls <= 50, "never ready: {}", health.last);
+                }
+                Health::Failed(reason) => panic!("{reason}"),
+            }
         }
         assert!(health.ready_lines.is_empty(), "ready lines print once");
     }
