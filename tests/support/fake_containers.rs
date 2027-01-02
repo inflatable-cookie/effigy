@@ -56,6 +56,13 @@ pub(crate) fn path_with(bin: &Path) -> OsString {
     .expect("fixture PATH")
 }
 
+/// Install one script as both `colima` and `docker`.
+pub(crate) fn install(bin: &Path, script: &str) {
+    for program in ["colima", "docker"] {
+        write_executable(&bin.join(program), script);
+    }
+}
+
 pub(crate) fn write_executable(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write executable");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
@@ -116,12 +123,7 @@ impl FakeContainers {
             inspect.to_string(),
         )
         .expect("owned container inspect");
-        for program in ["colima", "docker"] {
-            write_executable(
-                &bin.join(program),
-                include_str!("fake_container_runtime.sh"),
-            );
-        }
+        install(&bin, include_str!("fake_container_runtime.sh"));
         Self {
             root,
             home,

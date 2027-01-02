@@ -6,7 +6,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext, Placement};
@@ -16,6 +15,8 @@ use effigy_kernel::store::Store;
 use effigy_test_support::process::FixtureCommandExt;
 use serde_json::{json, Value};
 
+use crate::fake_containers::Backend;
+
 use super::retire_label_tests::{names, report, Fixture};
 
 const PROJECT: &str = "acme-web";
@@ -24,19 +25,11 @@ const OTHER: &str = "other-web";
 /// Run `effigy --json container down <args>` from outside any checkout, with
 /// the scripted runtime. `gateway` names a private gateway state root.
 fn down(fixture: &Fixture, args: &[&str], gateway: Option<&Path>) -> (bool, Value) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    let mut command = fixture.effigy(Backend::Docker);
     command
-        .arg("--json")
-        .arg("container")
-        .arg("down")
+        .args(["--json", "container", "down"])
         .args(args)
-        .current_dir(&fixture.home)
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path);
+        .current_dir(&fixture.home);
     if let Some(root) = gateway {
         command.env("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT", root);
     }
