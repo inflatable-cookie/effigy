@@ -3,6 +3,7 @@ mod docs_and_contracts;
 mod help_and_flag;
 mod json_mode;
 mod passthrough;
+mod retired;
 mod rhai;
 
 use crate::{parse_command, Command, DoctorArgs, GlobalCliOptions, TaskInvocation};
