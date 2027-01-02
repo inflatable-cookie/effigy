@@ -587,6 +587,25 @@ check recommendation, do not repair, reset, restart, delete, or prune the
 profile as a troubleshooting step. Escalate to the host operator for offline
 filesystem maintenance; a runtime failure alone does not establish its cause.
 
+### Symptom: `error retrieving current runtime: empty value`
+
+Colima prints `error retrieving current runtime: empty value` when a profile is
+still listed as running but its runtime state can no longer be read (for
+example, after an external drive holding the profile's disk briefly dropped
+off). Effigy reports that the Colima container machine stopped responding and
+includes the original error underneath.
+
+If the guest is not reporting filesystem or I/O errors (see the section above),
+restart the profile in place without losing data:
+
+```sh
+effigy container profile repair
+```
+
+This restarts the profile VM and keeps its data volumes, but interrupts every
+project using that profile. Do not delete or recreate the profile — deleting it
+destroys every project's databases and volumes.
+
 ### Symptom: `colima [profile=effigy] is not running`, or a Colima profile was deleted
 
 A deleted or stopped profile is repaired on the next command that needs it, so
