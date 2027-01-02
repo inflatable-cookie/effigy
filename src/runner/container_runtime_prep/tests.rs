@@ -573,6 +573,17 @@ fn task_apply_stages_and_clears_runtime_secrets_before_compose_on_both_sources()
             apply(true, false).expect("startup sees the populated files");
             apply(true, true).expect_err("failed apply still leaves a consistent pair");
             apply(false, false).expect("startup sees the cleared files");
+            apply(true, false).expect("repopulate before removing the declaration");
+            let mut policy = policy;
+            policy.secret_runtime_dir = None;
+            crate::runner::container_command::secret_env::stage_container_secret_runtime(
+                root,
+                &policy,
+                &resolved_runtime(Vec::new()),
+            )
+            .expect("removing the last declaration clears the old bind source");
+            assert!(fs::read(dir.join("runtime.env")).unwrap().is_empty());
+            assert_eq!(fs::read_to_string(dir.join("runtime.json")).unwrap(), "{}");
         }
     });
 }
