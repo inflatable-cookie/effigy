@@ -106,7 +106,6 @@ fn run_attached_container_tui(
             name: plan.name,
             run: plan.run,
             cwd: repo_root.to_path_buf(),
-            start_after_ms: 0,
             shutdown_on_exit: plan.shutdown_on_exit,
             pty: true,
             env: Default::default(),

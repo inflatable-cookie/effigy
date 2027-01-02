@@ -65,32 +65,6 @@ fn managed_tui_startup_visibility_production_pty() {
         return;
     }
 
-    let delayed = FixtureWorkspace::new();
-    let mut unrelated = FixtureChild::spawn("sleep", "30");
-    let mut session = PtySession::spawn("delayed-cancel", delayed.path());
-    session.wait_for_or_panic("later ◌");
-    assert!(!delayed.path().join("later.started").exists());
-    session.wait_for_or_panic("first-output");
-    assert!(!delayed.path().join("later.started").exists());
-    session.send_key(b"\x03");
-    session.finish_successfully();
-    wait_for_pid_to_exit(&delayed.path().join("first.pid"));
-    assert!(
-        unrelated.is_running(),
-        "session cleanup touched an unrelated child"
-    );
-    session.assert_terminal_restored();
-
-    let before = FixtureWorkspace::new();
-    let mut session = PtySession::spawn("before-delay-cancel", before.path());
-    session.wait_for_or_panic("first ◌");
-    session.wait_for_or_panic("startup: pending");
-    assert!(!before.path().join("first.started").exists());
-    session.send_key(b"\x03");
-    session.finish_successfully();
-    assert!(!before.path().join("first.started").exists());
-    session.assert_terminal_restored();
-
     let normal = FixtureWorkspace::new();
     let mut session = PtySession::spawn("normal", normal.path());
     // Each tab must show its starting state before its running state. The
@@ -154,56 +128,10 @@ fn managed_tui_startup_visibility_production_pty() {
 
 fn run_child_case(case: &str, root: &Path) {
     match case {
-        "delayed-cancel" => {
-            let processes = vec![
-                fixture_process("first", &root.join("first.pid"), "first-output", root, 0),
-                fixture_process(
-                    "later",
-                    &root.join("later.pid"),
-                    "later-output",
-                    root,
-                    30_000,
-                ),
-            ];
-            super::run_multiprocess_tui(
-                root.to_path_buf(),
-                processes,
-                Vec::new(),
-                MultiProcessTuiOptions::default(),
-            )
-            .unwrap_or_else(|error| panic!("cancelled managed session: {error}"));
-        }
-        "before-delay-cancel" => {
-            let processes = vec![fixture_process(
-                "first",
-                &root.join("first.pid"),
-                "first-output",
-                root,
-                30_000,
-            )];
-            let outcome = super::run_multiprocess_tui(
-                root.to_path_buf(),
-                processes,
-                Vec::new(),
-                MultiProcessTuiOptions::default(),
-            )
-            .unwrap_or_else(|error| panic!("cancelled before first child starts: {error}"));
-            // The child never started, so the session records no result for
-            // it: a stop before an attempt is not a failure and not a pass.
-            assert!(outcome.stopped_by_user);
-            assert_eq!(
-                outcome.entries,
-                vec![super::SessionEntry {
-                    name: "first".to_owned(),
-                    state: super::SessionEntryState::NotStarted,
-                }],
-                "a cancelled attempt that never started is not started"
-            );
-        }
         "normal" => {
             let processes = vec![
-                fixture_process("first", &root.join("first.pid"), "first-output", root, 0),
-                fixture_process("second", &root.join("second.pid"), "second-output", root, 0),
+                fixture_process("first", &root.join("first.pid"), "first-output", root),
+                fixture_process("second", &root.join("second.pid"), "second-output", root),
             ];
             super::run_multiprocess_tui(
                 root.to_path_buf(),
@@ -222,7 +150,6 @@ fn run_child_case(case: &str, root: &Path) {
                     shell_quote(&root.join("descendant.pid")),
                 ),
                 cwd: root.to_path_buf(),
-                start_after_ms: 0,
                 shutdown_on_exit: false,
                 pty: false,
                 env: Default::default(),
@@ -233,7 +160,6 @@ fn run_child_case(case: &str, root: &Path) {
                     name: "broken".to_owned(),
                     run: "true".to_owned(),
                     cwd: root.join("missing-cwd"),
-                    start_after_ms: 1_000,
                     shutdown_on_exit: false,
                     pty: false,
                     env: Default::default(),
@@ -253,10 +179,10 @@ fn run_child_case(case: &str, root: &Path) {
         }
         "controlled-stop-after-failure" => {
             let mut failed =
-                fixture_process("failed", &root.join("failed.pid"), "failed-output", root, 0);
+                fixture_process("failed", &root.join("failed.pid"), "failed-output", root);
             failed.run = "exit 7".to_owned();
             let processes = vec![
-                fixture_process("first", &root.join("first.pid"), "first-output", root, 0),
+                fixture_process("first", &root.join("first.pid"), "first-output", root),
                 failed,
             ];
             let poll = |_: &dyn super::SessionProcesses| Ok(root.join("stop.requested").exists());
@@ -306,12 +232,11 @@ fn run_child_case(case: &str, root: &Path) {
                 name: "fast".to_owned(),
                 run: format!("touch {}; exit 0", shell_quote(&root.join("fast.done"))),
                 cwd: root.to_path_buf(),
-                start_after_ms: 0,
                 shutdown_on_exit: false,
                 pty: false,
                 env: Default::default(),
             };
-            let slow = fixture_process("slow", &root.join("slow.pid"), "slow-output", root, 0);
+            let slow = fixture_process("slow", &root.join("slow.pid"), "slow-output", root);
             let poll = |_: &dyn super::SessionProcesses| Ok(root.join("stop.requested").exists());
             let none = |_: &dyn super::SessionProcesses| Ok(());
             let control = super::MultiProcessTuiControl {
@@ -358,13 +283,7 @@ fn run_child_case(case: &str, root: &Path) {
     }
 }
 
-fn fixture_process(
-    name: &str,
-    pid_path: &Path,
-    output: &str,
-    root: &Path,
-    start_after_ms: u64,
-) -> ProcessSpec {
+fn fixture_process(name: &str, pid_path: &Path, output: &str, root: &Path) -> ProcessSpec {
     let started_path = root.join(format!("{name}.started"));
     let run = format!(
         "printf '%s\\n' $$ > {}; touch {}; printf '{}\\n'; exec sleep 30",
@@ -376,7 +295,6 @@ fn fixture_process(
         name: name.to_owned(),
         run,
         cwd: root.to_path_buf(),
-        start_after_ms,
         shutdown_on_exit: false,
         pty: false,
         env: Default::default(),

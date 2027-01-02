@@ -736,7 +736,7 @@ run = "bun run dev"
 mode = "tui"
 concurrent = [
   { name = "api", run = "bun run api", after = ["environment"] },
-  { name = "jobs", run = "bun run jobs", start_after_ms = 1500 }
+  { name = "jobs", run = "bun run jobs" }
 ]
 "#;
         let (_root, plan) = plan_for(manifest, "dev", &[]);
@@ -752,10 +752,7 @@ concurrent = [
             .iter()
             .find(|process| process.name == "jobs")
             .expect("jobs");
-        assert_eq!(
-            jobs.start_after_ms, 1500,
-            "the retired timer still delays its entry for the v0.15 line"
-        );
+        assert!(jobs.after.is_empty());
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod platform;
 mod qa_groups;
 mod retired_bootstrap;
 mod retired_config;
+mod retired_host_order;
 mod retired_keys;
 mod retired_notice;
 mod retired_sections;
@@ -321,42 +322,7 @@ pub fn load_task_manifest(manifest_path: &Path) -> Result<TaskManifest, Manifest
     Ok(load_task_manifest_with_inspection(manifest_path)?.manifest)
 }
 
-/// The profile label the default `concurrent` list runs under.
-const DEFAULT_PROFILE_LABEL: &str = "default";
-
 impl TaskManifest {
-    /// Every `start_after_ms` still declared in this manifest's tasks, as
-    /// `(task, profile, entry)`. The key still delays its entry for the v0.15
-    /// line but no longer orders a managed session (effigy#322).
-    pub fn retired_start_after_entries(&self) -> Vec<(String, String, String)> {
-        let mut retired = Vec::new();
-        for (task_name, task) in &self.tasks {
-            let profiles = std::iter::once((DEFAULT_PROFILE_LABEL, task.concurrent.as_slice()))
-                .chain(task.profiles.iter().filter_map(|(name, profile)| {
-                    profile
-                        .concurrent_entries()
-                        .map(|entries| (name.as_str(), entries))
-                }));
-            for (profile, entries) in profiles {
-                for entry in entries
-                    .iter()
-                    .filter(|entry| entry.start_after_ms.is_some())
-                {
-                    let entry_name = entry
-                        .name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .or(entry.task.as_deref())
-                        .or(entry.run.as_deref())
-                        .unwrap_or("<unnamed>");
-                    retired.push((task_name.clone(), profile.to_owned(), entry_name.to_owned()));
-                }
-            }
-        }
-        retired
-    }
-
     /// Resolve a task's declared platform against its manifest default.
     pub fn task_platform(&self, task: &ManifestTask) -> ManifestTaskPlatform {
         parse_platform_requirement(task.platform.as_deref().or_else(|| {
@@ -725,12 +691,6 @@ fn validate_host_processes(
     let mut entries_by_name = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let scope = format!("containers.{container_name}.host_processes[{index}]");
-        if entry.background && entry.listener.is_some() {
-            return Err(ManifestError::Compose {
-                path: manifest_path.to_path_buf(),
-                detail: format!("{scope}.background requires a plain host process; remove background or listener"),
-            });
-        }
         let trimmed_name = entry.name.trim();
         if trimmed_name.is_empty() {
             return Err(ManifestError::Compose {
@@ -1280,13 +1240,6 @@ shutdown_grace_secs = 10
     }
 
     #[test]
-    fn host_process_background_defaults_to_false() {
-        let process: crate::ManifestContainerHostProcess =
-            toml::from_str("name = \"jobs\"\nrun = \"worker\"\n").unwrap();
-        assert!(!process.background);
-    }
-
-    #[test]
     fn host_process_secrets_accepts_only_required() {
         let process = |secrets: &str| {
             toml::from_str::<crate::ManifestContainerHostProcess>(&format!(
@@ -1301,38 +1254,6 @@ shutdown_grace_secs = 10
         for other in ["\"optional\"", "\"\"", "true", "[\"database_url\"]"] {
             assert!(process(&format!("secrets = {other}")).is_err(), "{other}");
         }
-    }
-
-    #[test]
-    fn background_is_allowed_only_for_plain_host_processes() {
-        let plain = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-[[containers.web.host_processes]]
-name = "jobs"
-run = "worker"
-background = true
-"#,
-        );
-        plain.validate(Path::new("/tmp/effigy.toml")).unwrap();
-        let listener = parse(
-            r#"
-[containers.web]
-primary_service = "app"
-[[containers.web.host_processes]]
-name = "api"
-run = "server"
-background = true
-[containers.web.host_processes.listener]
-bind = "127.0.0.1:0"
-[containers.web.host_processes.listener.readiness]
-path = "/health"
-[containers.web.host_processes.listener.route]
-domain = "api.example.test"
-"#,
-        );
-        assert!(err(&listener).contains("background requires a plain host process"));
     }
 
     #[test]

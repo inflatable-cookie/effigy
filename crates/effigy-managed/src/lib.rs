@@ -67,7 +67,6 @@ pub struct ManagedProcessSpec {
     pub setup_steps: Vec<ManifestManagedRunStep>,
     pub cwd: PathBuf,
     pub service: Option<String>,
-    pub start_after_ms: u64,
     /// What this entry declared it waits for (`after`). `environment` names
     /// the run's environment phase, which already precedes every workload;
     /// host processes order among themselves through `depends_on`.

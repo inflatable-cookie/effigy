@@ -4,8 +4,6 @@ use std::path::Path;
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
 #[cfg(unix)]
 use nix::unistd::{setpgid, Pid};
@@ -19,11 +17,7 @@ const BROWSER_TERMINAL_ROWS_ENV: &str = "EFFIGY_BROWSER_TERMINAL_ROWS";
 pub(super) fn spawn_process_instance(
     spec: &ProcessSpec,
     events_tx: &Sender<ProcessEvent>,
-    honor_start_delay: bool,
 ) -> Result<Arc<Mutex<Child>>, ProcessManagerError> {
-    if honor_start_delay && spec.start_after_ms > 0 {
-        thread::sleep(Duration::from_millis(spec.start_after_ms));
-    }
     let mut process = if spec.pty {
         spawn_with_pty_wrapper(spec)
     } else {
@@ -244,7 +238,6 @@ mod postfork_safety_tests {
             name: "postfork-safety".to_owned(),
             run: run.to_owned(),
             cwd: PathBuf::from("/"),
-            start_after_ms: 0,
             shutdown_on_exit: false,
             pty: false,
             env: BTreeMap::new(),

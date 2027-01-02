@@ -526,7 +526,6 @@ mod tests {
                 .collect(),
             depends_on: Vec::new(),
             secrets_required: false,
-            background: false,
             listener,
             restart: HostProcessRestart::Never,
             restart_delay_ms: 10,

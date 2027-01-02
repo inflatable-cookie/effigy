@@ -63,7 +63,6 @@ pub struct ProcessSpec {
     pub name: String,
     pub run: String,
     pub cwd: PathBuf,
-    pub start_after_ms: u64,
     pub shutdown_on_exit: bool,
     pub pty: bool,
     /// Additional environment variables to inject via `Command::env()`.
@@ -181,7 +180,7 @@ impl ProcessSupervisor {
         let mut specs_map: HashMap<String, ProcessSpec> = HashMap::new();
 
         for spec in processes {
-            let child = lifecycle::spawn_process_instance(&spec, &events_tx, true)?;
+            let child = lifecycle::spawn_process_instance(&spec, &events_tx)?;
             specs_map.insert(spec.name.clone(), spec.clone());
             process_map.insert(spec.name.clone(), child);
         }
@@ -196,7 +195,7 @@ impl ProcessSupervisor {
     }
 
     /// Starts managed children in the configured order without blocking the
-    /// caller during per-process start delays.
+    /// caller.
     pub fn spawn_progressively(_repo_root: PathBuf, processes: Vec<ProcessSpec>) -> Self {
         let (events_tx, events_rx) = mpsc::channel::<ProcessEvent>();
         let process_map = Arc::new(Mutex::new(HashMap::new()));
@@ -214,9 +213,6 @@ impl ProcessSupervisor {
         let worker_error = error.clone();
         let handle = thread::spawn(move || {
             for spec in processes {
-                if wait_for_start_delay(&worker_cancelled, spec.start_after_ms) {
-                    break;
-                }
                 if worker_cancelled.load(Ordering::Acquire) {
                     break;
                 }
@@ -226,7 +222,7 @@ impl ProcessSupervisor {
                     payload: String::new(),
                     chunk: None,
                 });
-                match lifecycle::spawn_process_instance(&spec, &worker_events_tx, false) {
+                match lifecycle::spawn_process_instance(&spec, &worker_events_tx) {
                     Ok(child) => {
                         crate::locks::lock_tolerant(&worker_process_map)
                             .insert(spec.name.clone(), child);
@@ -305,27 +301,6 @@ impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         self.cancel_startup();
     }
-}
-
-fn wait_for_start_delay(cancelled: &AtomicBool, start_after_ms: u64) -> bool {
-    if cancelled.load(Ordering::Acquire) {
-        return true;
-    }
-    let delay = Duration::from_millis(start_after_ms);
-    let started_at = std::time::Instant::now();
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            return true;
-        }
-        let Some(remaining) = delay.checked_sub(started_at.elapsed()) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        thread::park_timeout(remaining);
-    }
-    cancelled.load(Ordering::Acquire)
 }
 
 #[cfg(all(test, unix))]

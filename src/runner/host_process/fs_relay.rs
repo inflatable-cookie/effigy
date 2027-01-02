@@ -48,7 +48,6 @@ fn relay_policy(
         env,
         depends_on: Vec::new(),
         secrets_required: false,
-        background: false,
         listener: None,
         restart: HostProcessRestart::OnFailure,
         restart_delay_ms: 1000,

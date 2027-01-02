@@ -605,11 +605,6 @@
       "additionalProperties": false,
       "description": "A host-side process tied to a container's lifecycle.\n\nStarted after `compose up` for the parent container, stopped before\n`compose down`. Output is appended to a per-process log file under\n`.effigy/runtime/host-processes/<container>/<name>.log`. The kernel run\nowns the process lifecycle; legacy PID, spec and listener records in this\ndirectory are ignored and do not establish ownership.",
       "properties": {
-        "background": {
-          "default": false,
-          "description": "Allow later independent processes to start while this plain process waits.",
-          "type": "boolean"
-        },
         "cwd": {
           "description": "Optional working directory, resolved relative to the manifest\ncheckout. Defaults to the checkout root.",
           "type": "string"
@@ -1231,12 +1226,6 @@
         },
         "start": {
           "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "start_after_ms": {
-          "description": "Retired ordering timer: a\nmanaged session starts workloads after observed readiness, never on a\nfixed delay. It still delays the entry for the v0.15 line and warns\ntowards `after`/`depends_on`.",
-          "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },

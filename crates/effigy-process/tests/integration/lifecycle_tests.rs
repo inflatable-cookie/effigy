@@ -2,8 +2,7 @@ use effigy_process::{ProcessEventKind, ProcessManagerError, ProcessSupervisor};
 use std::time::{Duration, Instant};
 
 use super::support::{
-    load_guard, process_exists, process_spec, process_spec_with_delay, temp_workspace,
-    wait_for_event, wait_until,
+    load_guard, process_exists, process_spec, temp_workspace, wait_for_event, wait_until,
 };
 use std::fs;
 
@@ -30,34 +29,6 @@ fn supervisor_graceful_shutdown_terminates_long_running_process() {
     assert_eq!(
         exit.payload, "signal=15",
         "a graceful stop must report its terminating signal"
-    );
-}
-
-#[test]
-fn supervisor_respects_process_start_delay() {
-    let root = temp_workspace("supervisor-start-delay");
-    let start = Instant::now();
-    let supervisor = ProcessSupervisor::spawn(
-        root.clone(),
-        vec![process_spec_with_delay(
-            "delayed",
-            "printf delayed-ready",
-            &root,
-            150,
-        )],
-    )
-    .expect("spawn");
-
-    assert!(
-        wait_for_event(&supervisor, Duration::from_secs(1), |event| {
-            event.kind == ProcessEventKind::Stdout && event.process == "delayed"
-        })
-        .is_some(),
-        "expected delayed process output"
-    );
-    assert!(
-        start.elapsed() >= Duration::from_millis(120),
-        "expected process start delay to be applied"
     );
 }
 
@@ -186,20 +157,14 @@ fn wait_for_descendant_pid(pid_file: &std::path::Path) -> i32 {
 
 /// `spawn_progressively` is the `effigy open` shell startup path: managed_run
 /// and the tui session drive its event vocabulary, its cancellation and its
-/// exit diagnostics. This pins the whole sequence: lifecycle events for the
-/// first spec, a pending delayed start that keeps startup unfinished, a
-/// cancel that joins the worker before the pending spec can spawn, and the
-/// diagnostics a never-started spec reports (`not-tracked`) against a
-/// finished one (`exit=0`).
+/// exit diagnostics. This pins the sequence: lifecycle events for a spec, a
+/// finished startup, and the `exit=0` diagnostic it leaves behind.
 #[test]
-fn supervisor_progressive_startup_reports_lifecycle_and_cancel_stops_pending_start() {
-    let root = temp_workspace("supervisor-progressive-cancel");
+fn supervisor_progressive_startup_reports_lifecycle_and_finishes() {
+    let root = temp_workspace("supervisor-progressive-startup");
     let supervisor = ProcessSupervisor::spawn_progressively(
         root.clone(),
-        vec![
-            process_spec("boots", "printf boots-ready", &root),
-            process_spec_with_delay("never-starts", "sleep 30", &root, 2000),
-        ],
+        vec![process_spec("boots", "printf boots-ready", &root)],
     );
 
     let mut starting_seen = false;
@@ -220,13 +185,7 @@ fn supervisor_progressive_startup_reports_lifecycle_and_cancel_stops_pending_sta
     });
     assert!(
         lifecycle_complete,
-        "expected the first spec to report Starting, Started and Exit in order"
-    );
-
-    // The worker is parked inside the delayed start, so startup is unfinished.
-    assert!(
-        !supervisor.startup_finished(),
-        "a pending delayed start must keep startup unfinished"
+        "expected the spec to report Starting, Started and Exit in order"
     );
 
     supervisor.cancel_startup();
@@ -236,29 +195,13 @@ fn supervisor_progressive_startup_reports_lifecycle_and_cancel_stops_pending_sta
     );
     assert!(
         supervisor.take_startup_error().is_none(),
-        "a cancelled start is not a startup error"
+        "a finished start is not a startup error"
     );
 
     let diagnostics = supervisor.exit_diagnostics();
-    let find = |name: &str| {
-        diagnostics
-            .iter()
-            .find(|(process, _)| process == name)
-            .map(|(_, diagnostic)| diagnostic.as_str())
-    };
-    assert_eq!(find("never-starts"), Some("not-tracked"));
-    assert_eq!(find("boots"), Some("exit=0"));
-
-    let mut delayed_seen = false;
-    for _ in 0..10 {
-        if let Some(event) = supervisor.next_event_timeout(Duration::from_millis(100)) {
-            if event.process == "never-starts" {
-                delayed_seen = true;
-            }
-        }
-    }
-    assert!(
-        !delayed_seen,
-        "a cancelled pending start must never report Starting or Started"
-    );
+    let boots = diagnostics
+        .iter()
+        .find(|(process, _)| process == "boots")
+        .map(|(_, diagnostic)| diagnostic.as_str());
+    assert_eq!(boots, Some("exit=0"));
 }

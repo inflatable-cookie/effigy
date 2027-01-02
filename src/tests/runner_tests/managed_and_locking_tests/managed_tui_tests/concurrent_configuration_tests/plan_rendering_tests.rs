@@ -13,7 +13,7 @@ fn setup_concurrent_entries(root: &Path) {
 mode = "tui"
 concurrent = [
   { task = "api", start = 1, tab = 3, shutdown_on_exit = true },
-  { run = "printf background", start = 2, tab = 2, start_after_ms = 250 },
+  { run = "printf background", start = 2, tab = 2 },
   { task = "front", start = 3, tab = 1 }
 ]
 
@@ -39,7 +39,7 @@ concurrent = [
 }
 
 fn setup_single_definition_ordered_profile_entries(root: &Path) {
-    write_ranked_task_ref_manifest(root, Some(1200));
+    write_ranked_task_ref_manifest(root);
     write_ranked_catalog_tasks(root);
 }
 
@@ -123,7 +123,6 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
                 "printf api",
                 "printf background",
                 "printf front",
-                "250",
                 "enabled",
             ],
             expected_absent: &[],
@@ -133,12 +132,8 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
             workspace: "managed-single-definition-ordered-profile",
             invocation: ManagedInvocation::DevWithRepo,
             args: &["--plan"],
-            expected: &[
-                "tab-order: catalog_b/dev, catalog_c/dev, catalog_a/api, catalog_a/jobs",
-                "start-after-ms",
-                "1200",
-            ],
-            expected_absent: &[],
+            expected: &["tab-order: catalog_b/dev, catalog_c/dev, catalog_a/api, catalog_a/jobs"],
+            expected_absent: &["start-after-ms"],
             setup: setup_single_definition_ordered_profile_entries,
         },
         ManagedOutputCase {
@@ -245,7 +240,6 @@ fn run_manifest_task_managed_tui_plan_renders_explicit_concurrent_setup() {
             root_path,
             "rhai scripts/front-setup.rhai".to_owned(),
             expected_run,
-            "0".to_owned(),
             "enabled".to_owned(),
         ]
     );

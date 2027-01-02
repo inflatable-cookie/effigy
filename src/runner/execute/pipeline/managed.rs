@@ -732,7 +732,6 @@ fn tui_tabs(
             name: process.name.clone(),
             run: shell_command(context, process)?,
             cwd: process.cwd.clone(),
-            start_after_ms: 0,
             shutdown_on_exit: process.shutdown_on_exit,
             pty: true,
             // A shell tab is the operator's own terminal, so it is user code:
@@ -1806,7 +1805,6 @@ fn managed_workloads(
             cwd: process.cwd.clone(),
             env: managed_run::workload_env(&plain, &secret),
             pty: true,
-            start_after_ms: process.start_after_ms,
             shutdown_on_exit: process.shutdown_on_exit,
             exec_group,
         });
@@ -2435,7 +2433,6 @@ working_dir = "/workspace"
             setup_steps: Vec::new(),
             cwd: std::path::PathBuf::from("/repo"),
             service: None,
-            start_after_ms: 0,
             after: Vec::new(),
             shutdown_on_exit: role == ManagedProcessRole::Lifecycle,
             run_on_host: false,

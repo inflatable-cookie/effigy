@@ -592,7 +592,6 @@ mod tests {
                 .collect(),
             depends_on: Vec::new(),
             secrets_required: false,
-            background: false,
             listener: None,
             restart: crate::policy::model::HostProcessRestart::Never,
             restart_delay_ms: 10,

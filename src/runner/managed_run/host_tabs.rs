@@ -907,43 +907,6 @@ mod tests {
         );
     }
 
-    /// A delay counts its remaining time down while it holds the process; the
-    /// countdown is one wait, announced once (effigy#1407).
-    #[test]
-    fn a_counting_down_delay_is_announced_once() {
-        use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
-        let dir = tempfile::tempdir().expect("wait dir");
-        let publisher =
-            crate::runner::managed_wait::WaitPublisher::fixture(dir.path(), Some("app"));
-        let mut tab = tab(HostProcessRestart::Never, None);
-        tab.wait_ledger = publisher.environment_source(dir.path(), "app");
-        let delay = |remaining_ms: u64, elapsed_ms: u64| {
-            publisher.publish_hosts(&[EntryState {
-                entry: "api".to_owned(),
-                phase: EntryPhase::Waiting,
-                waiting_on: Some(WaitOn::Delay { remaining_ms }),
-                not_started_because: None,
-                detail: None,
-                elapsed_ms,
-            }]);
-        };
-
-        delay(3_000, 0);
-        let mut follower = HostFollower::new(tab.clone());
-        assert_eq!(
-            follower.poll().statuses,
-            vec![HostStatus::Waiting(
-                "scheduled delay: 3s remaining".to_owned()
-            )]
-        );
-        delay(2_000, 1_000);
-        std::thread::sleep(ListenerPollWait::value());
-        assert!(
-            follower.poll().statuses.is_empty(),
-            "a delay counting down is the same wait"
-        );
-    }
-
     /// A late TUI attach reads the record named by its own tab, even when two
     /// accepted names differ only by a character a lossy file name would have
     /// folded together (effigy#458).

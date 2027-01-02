@@ -132,13 +132,11 @@ when the real cause was two named services failing their health checks.
   and status say what actually blocks it: the entry the resolved start order or
   a host process's `depends_on` puts first and that entry's current phase, the
   environment phase with the containers that are healthy, the listener's
-  declared readiness request with its elapsed time, or the accepted legacy
-  `start_after_ms` delay with what remains of it. A prerequisite failure is
+  declared readiness request with its elapsed time. A prerequisite failure is
   terminal and attributed (`front: not started — api failed (status 500)`), and
   no dependent starts, and a host tab is never announced as started while its
   published wait still holds it (a missing record is never evidence of a start),
-  the scheduler's own hold names the launch being performed now and that
-  entry's actual phase (never a queued neighbour, never an invented dependency),
+  no host waits for a launch that is not its own `depends_on`,
   an aborted plan leaves every unstarted entry terminal with the plan's own
   attribution, and the environment's phase and host entries share one complete kernel-run
   snapshot, selected by exact parent run. The same state reaches the tab, the

@@ -427,9 +427,9 @@ to a private gateway instead (see below).
 
 After the container services are ready, independent host listeners can start
 while other listeners are still building or answering their readiness probes.
-An earlier plain host process holds later entries until its launch settles.
-Use `depends_on` when a process needs another listener's verified route before
-it starts. Bring-up still waits for every listener's readiness result before
+A host process waits only for the processes its `depends_on` names; no earlier
+process holds it. Use `depends_on` when a process needs another listener's
+verified route before it starts. Bring-up still waits for every listener's readiness result before
 reporting the stack ready or reporting partial exposure.
 
 Switching between the container environment and managed host listeners needs no
@@ -595,10 +595,11 @@ replaces its child generation, the dependent process restarts with its new
 endpoint environment. Effigy withdraws the route before stopping or replacing a
 child generation.
 
-Plain host processes normally hold later entries until they start. Set
-`background = true` on a plain worker to let independent later processes start
-while it waits for its own `depends_on` listeners. The worker remains supervised
-and stops with the environment. Listeners cannot use this option.
+A host process starts when the listeners in its `depends_on` are ready, and
+holds no later process. Launches still run one at a time, in declared order
+among the processes that are ready to start. `background` and `start_after_ms`
+were removed; a manifest that sets either is refused with the file and the
+entry named.
 
 Fixed ports must bind exactly and fail on collision. Static `target_host` routes
 keep their existing external-target behavior.

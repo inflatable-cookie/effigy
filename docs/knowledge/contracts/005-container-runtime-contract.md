@@ -801,12 +801,11 @@ semantics above; this sentence covers the start seam those reports already
 name for listener-bearing environments.
 
 On each `up`, Effigy considers host processes in resolved dependency order.
-Listeners that can start proceed without waiting for unrelated readiness.
-Plain host processes wait for earlier entries to settle and hold later
-entries until their own launch settles. A plain process with `background = true`
-waits for its declared dependencies without holding unrelated later entries;
-it does not act as an ordering barrier. Listeners cannot set `background`.
-Supervision and shutdown remain unchanged. Each process's previous owned
+A host process waits only for the processes its `depends_on` names, and
+holds no later process: a plain process is no ordering barrier. Launches still
+run one at a time, in declared order among the processes that are ready to
+start. `background` and `start_after_ms` no longer exist, and a manifest that
+sets either is refused with the file and the entry named. Supervision and shutdown remain unchanged. Each process's previous owned
 generation is settled before its successor launches.
 A listener is included in `exposed_routes` only after that successor verifies
 the current readiness request and publishes its declared route. An independent

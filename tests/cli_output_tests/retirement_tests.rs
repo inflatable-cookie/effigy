@@ -204,7 +204,7 @@ run = "printf built"
 }
 
 const RETIRED_MARKER_MANIFEST: &str =
-    "[scan.attention_markers]\nwarn = 1\n\n[tasks.build]\nrun = \"printf built\"\nconcurrent = [{ name = 'api', run = 'a', start_after_ms = 0 }, { name = 'jobs', run = 'b', start_after_ms = 1500 }]\n";
+    "[scan.attention_markers]\nwarn = 1\n\n[tasks.build]\nrun = \"printf built\"\nconcurrent = [{ name = 'api', run = 'a' }, { name = 'jobs', run = 'b' }]\n";
 
 fn retired_notice_fixture(name: &str) -> effigy_test_support::Fixture {
     let fixture = effigy_test_support::Fixture::new("effigy-cli-private-").expect(name);
@@ -248,7 +248,6 @@ fn the_retired_sections_notice_moves_to_the_json_envelope_warnings() {
     for text in [
         "retired v0.15 config still loads for one release",
         "`[scan.attention_markers]` is ignored",
-        "`start_after_ms` is deprecated and will be removed in v0.16",
         "CHANGELOG.md",
     ] {
         assert!(warning.contains(text), "{warning}");
@@ -256,7 +255,7 @@ fn the_retired_sections_notice_moves_to_the_json_envelope_warnings() {
 }
 
 #[test]
-fn retired_sections_and_start_after_ms_notice_prints_once_for_manifests_and_bundles() {
+fn retired_sections_notice_prints_once_for_manifests_and_bundles() {
     for bundled in [false, true] {
         let fixture = retired_notice_fixture("retired-notice-once");
         if bundled {
@@ -280,10 +279,7 @@ fn retired_sections_and_start_after_ms_notice_prints_once_for_manifests_and_bund
         for notice in [&first, &doctor] {
             for text in [
                 "retired v0.15 config still loads for one release",
-                "`start_after_ms` is deprecated",
-                "removed in v0.16",
-                "after = [\"environment\"]",
-                "depends_on",
+                "`[scan.attention_markers]` is ignored",
             ] {
                 assert_eq!(notice.matches(text).count(), 1, "{notice}");
             }
@@ -298,6 +294,82 @@ fn retired_sections_and_start_after_ms_notice_prints_once_for_manifests_and_bund
             edited.contains("`[shell]` is ignored"),
             "an edited manifest is named again: {edited}"
         );
+    }
+}
+
+/// A manifest, or a pinned bundle that lags behind Effigy, that still sets a
+/// removed ordering key is refused with the file and the entry named.
+#[test]
+fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
+    let with_timer = "[tasks.dev]\nmode = 'tui'\nconcurrent = [{ name = 'jobs', run = 'b', start_after_ms = 1500 }]\n";
+    let with_background = "[containers.web]\nprimary_service = 'app'\n[[containers.web.host_processes]]\nname = 'worker'\nrun = 'w'\nbackground = true\n";
+    for (bundled, manifest, expected) in [
+        (
+            false,
+            with_timer,
+            [
+                "`start_after_ms` was removed",
+                "effigy.toml",
+                "task `dev` profile `default` entry `jobs`",
+            ],
+        ),
+        (
+            true,
+            with_timer,
+            [
+                "`start_after_ms` was removed",
+                "export.toml",
+                "task `dev` profile `default` entry `jobs`",
+            ],
+        ),
+        (
+            false,
+            with_background,
+            [
+                "`background` was removed",
+                "effigy.toml",
+                "container `web` host process `worker`",
+            ],
+        ),
+        (
+            true,
+            with_background,
+            [
+                "`background` was removed",
+                "export.toml",
+                "container `web` host process `worker`",
+            ],
+        ),
+    ] {
+        let fixture = retired_notice_fixture("removed-ordering-keys");
+        if bundled {
+            let bundle = fixture.path().join("bundle");
+            fs::create_dir(&bundle).unwrap();
+            fs::write(
+                bundle.join("bundle.toml"),
+                "[bundle]\nname = 'lagging'\ndescription = 'Pinned'\ndefaults = 'export.toml'\n",
+            )
+            .unwrap();
+            fs::write(bundle.join("export.toml"), manifest).unwrap();
+            fs::write(
+                fixture.path().join("effigy.toml"),
+                "[bundle]\nbase = { type = 'path', dir = 'bundle' }\n",
+            )
+            .unwrap();
+        } else {
+            fs::write(fixture.path().join("effigy.toml"), manifest).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .current_dir(fixture.path())
+            .args(["tasks"])
+            .env("NO_COLOR", "1")
+            .output_owned()
+            .expect("tasks inventory");
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        for text in expected {
+            assert!(stderr.contains(text), "{text}: {stderr}");
+        }
     }
 }
 

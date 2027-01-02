@@ -347,11 +347,9 @@ Status, text and panes read these journal observations; best-effort events only
 wake them. New owners write no wait directories, session files or owner pointers.
 
 The host plan launches entries
-one at a time in its resolved dependency order, so each queued entry names the
-launch the plan is performing now, with that entry's actual phase, as its own
-wait (`launch`) — distinct from a declared `depends_on` edge and never
-attributed as one. A launch's hold ends when that launch returns, so a
-non-listener that finished its launch is never the queued entry's hold. An entry
+one at a time in its resolved dependency order. An entry waits only for the
+environment phase and the readers its own `depends_on` declares, so no other
+entry's launch is ever its wait. An entry
 nothing has observed yet — no published record, no settled launch, no log line
 and no ready URL — reports no status at all: neither the text nor a tab claims a
 host is starting before the plan launched it. A launch that aborts the plan marks every entry it never

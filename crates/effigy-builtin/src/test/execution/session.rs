@@ -53,7 +53,6 @@ pub(in crate::test) fn run_builtin_test_targets_tui(
                     _ => execution_command,
                 },
                 cwd: suite.root.clone(),
-                start_after_ms: 0,
                 shutdown_on_exit: false,
                 pty: true,
                 env: if host {

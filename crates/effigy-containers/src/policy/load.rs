@@ -1131,7 +1131,6 @@ fn resolve_host_process(
             Some(effigy_manifest::ManifestTaskSecretsMode::Required)
         ),
         depends_on: entry.depends_on.clone(),
-        background: entry.background,
         listener: entry.listener.as_ref().map(|listener| {
             let declared = listener.route.domain.clone();
             EffectiveManagedHostListener {

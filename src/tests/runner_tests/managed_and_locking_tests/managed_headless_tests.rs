@@ -273,35 +273,6 @@ fn managed_controls_without_a_run_name_the_task() {
     );
 }
 
-/// A stop during a long start delay ends the run before the delayed child
-/// ever starts.
-#[test]
-fn managed_headless_stop_during_a_long_start_delay_starts_nothing_more() {
-    let _guard = lock_test();
-    let root = temp_workspace("managed-headless-delayed-start");
-    write_root_manifest(
-        &root,
-        r#"[tasks.dev]
-mode = "tui"
-concurrent = [
-  { name = "first", run = "while true; do sleep 1; done", start = 1 },
-  { name = "later", run = "touch child-started", start = 2, start_after_ms = 120000 }
-]
-"#,
-    );
-    let run_root = root.clone();
-    let run = std::thread::spawn(move || run_dev(&run_root, &["--headless"]));
-    wait_for_dev(&root, &["status"], "first        running");
-    run_dev(&root, &["stop"]).expect("stop cancels pending startup");
-    run.join()
-        .expect("owner joins")
-        .expect("pending startup settles");
-    assert!(
-        !root.join("child-started").exists(),
-        "cancelled children must never start"
-    );
-}
-
 #[test]
 fn retirement_stream_mode_refuses_before_effects_even_with_headless() {
     let _lock = lock_test();

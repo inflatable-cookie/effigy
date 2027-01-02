@@ -388,11 +388,11 @@ enum LaunchStage {
     Complete,
 }
 
-/// Start eligible listeners in resolved order and poll each outstanding
-/// observation once per pass. A launch or stop still runs serially. A plain
-/// process waits for the earlier entries and holds the later entries until
-/// its launch settles. Every declared reader must verify readiness before its
-/// dependent may launch.
+/// Start eligible processes in resolved order and poll each outstanding
+/// observation once per pass. A launch or stop still runs serially. A process
+/// waits only for what its `depends_on` names: every declared reader must
+/// verify readiness before its dependent may launch, and no other process
+/// holds it.
 pub(in crate::runner) fn run_host_activation(
     ordered: &[&EffectiveHostProcess],
     selection: Option<&BTreeSet<String>>,
@@ -410,43 +410,23 @@ pub(in crate::runner) fn run_host_activation(
         .iter()
         .map(|(process, _)| process.name.as_str())
         .collect::<BTreeSet<_>>();
-    graph.waits.set_host_launch_order(
-        entries
-            .iter()
-            .map(|(process, _)| process.name.clone())
-            .collect(),
-        entries
-            .iter()
-            .filter(|(process, _)| process.listener.is_none() && !process.background)
-            .map(|(process, _)| process.name.clone())
-            .collect(),
-        entries
-            .iter()
-            .filter(|(process, _)| process.background)
-            .map(|(process, _)| process.name.clone())
-            .collect(),
-    );
     graph.publish_all(now());
     let mut next_refresh = now();
     let mut withheld = BTreeMap::new();
 
     while !unresolved.is_empty() {
-        let mut earlier_unfinished = false;
-        let mut earlier_plain_unfinished = false;
         for (process, stage) in &mut entries {
-            let plain = process.listener.is_none() && !process.background;
             if matches!(
                 *stage,
                 LaunchStage::Queued | LaunchStage::CheckingDependencies
             ) {
-                let launch_held = earlier_plain_unfinished || (plain && earlier_unfinished);
                 // A selected reader must finish this activation. Its previous
                 // generation may still be published while its replacement is queued.
                 let reader_pending = process
                     .depends_on
                     .iter()
                     .any(|dependency| unresolved.contains(dependency.as_str()));
-                if !launch_held && !reader_pending {
+                if !reader_pending {
                     *stage = try_launch_host(process, kernel, graph, &mut withheld, now)?;
                 }
             }
@@ -470,9 +450,6 @@ pub(in crate::runner) fn run_host_activation(
             }
             if *stage == LaunchStage::Complete {
                 unresolved.remove(process.name.as_str());
-            } else {
-                earlier_unfinished |= !process.background;
-                earlier_plain_unfinished |= plain;
             }
         }
         let at = now();
@@ -612,7 +589,6 @@ mod tests {
             env: Vec::new(),
             depends_on: depends_on.iter().map(|name| (*name).to_owned()).collect(),
             secrets_required: false,
-            background: false,
             listener: declares_listener.then(listener),
             restart: HostProcessRestart::Never,
             restart_delay_ms: 0,
@@ -776,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_plain_process_holds_later_listeners() {
+    fn a_plain_process_waiting_on_its_reader_holds_no_later_process() {
         let (_dir, checkout, publisher) = fixture();
         let mut policy = four_entry_policy(&checkout);
         policy.host_processes = vec![
@@ -806,51 +782,22 @@ mod tests {
 
         run_plan(&ordered, None, &mut graph, &mut launcher, &clock).unwrap();
 
-        // The script's first API observation is pending. Setup must launch
-        // after that readiness observation settles, and front must follow it.
-        assert_eq!(launcher.spawns, ["api", "setup", "front"]);
+        // The script's first API observation is pending. Setup waits for it by
+        // `depends_on`; front declares nothing, so setup does not hold it.
+        assert_eq!(launcher.spawns, ["api", "front", "setup"]);
         let while_api_probes = &launcher.frames[0];
         assert_eq!(
             state_of(while_api_probes, "api").phase,
             EntryPhase::Starting
         );
+        assert_eq!(state_of(while_api_probes, "front").waiting_on, None);
         assert_eq!(
-            state_of(while_api_probes, "front").waiting_on,
-            Some(WaitOn::Launch {
-                name: "setup".to_owned(),
-                phase: EntryPhase::Waiting
+            state_of(while_api_probes, "setup").waiting_on,
+            Some(WaitOn::Entry {
+                name: "api".to_owned(),
+                phase: EntryPhase::Starting
             })
         );
-    }
-
-    #[test]
-    fn background_job_does_not_hold_an_independent_listener() {
-        let (_dir, checkout, publisher) = fixture();
-        let mut policy = four_entry_policy(&checkout);
-        let mut jobs = process("jobs", &["api"], false);
-        jobs.background = true;
-        policy.host_processes = vec![process("api", &[], true), jobs, process("front", &[], true)];
-        let ordered =
-            crate::runner::host_process::order_host_processes(&policy.host_processes).unwrap();
-        let selected = ordered.iter().map(|process| process.name.clone()).collect();
-        let ledger = publisher.environment_source(&checkout, ENVIRONMENT);
-        let clock = Clock::new();
-        let mut graph = HostWaitGraph::for_policy(&policy, &selected, &publisher, clock.at());
-        let mut launcher = FakeLauncher {
-            ledger: &ledger,
-            clock: &clock,
-            withheld: None,
-            barrier: Some(("api", "front")),
-            observed_dependencies: BTreeSet::new(),
-            observed_listeners: BTreeSet::new(),
-            spawns: Vec::new(),
-            withdrawn: Vec::new(),
-            pending: Vec::new(),
-            spec_dependencies: Vec::new(),
-            frames: Vec::new(),
-        };
-        run_plan(&ordered, None, &mut graph, &mut launcher, &clock).unwrap();
-        assert_eq!(launcher.spawns, ["api", "front", "jobs"]);
     }
 
     #[test]
@@ -986,8 +933,9 @@ mod tests {
             );
         }
 
-        // Both dependents started, in order, and every wait settled.
-        assert_eq!(launcher.spawns, vec!["api", "front", "admin"]);
+        // Both dependents started, and every wait settled. `front` re-confirms
+        // `api` first and finds it pending; `admin` is not held by that.
+        assert_eq!(launcher.spawns, vec!["api", "admin", "front"]);
         let settled = records(&checkout, &publisher);
         assert!(
             settled.iter().all(|state| !state.holds_a_wait()),
@@ -1258,7 +1206,7 @@ mod environment_tests {
         let ordered = policy.host_processes.iter().collect::<Vec<_>>();
         run_plan(&ordered, None, &mut graph, &mut launcher, &clock)
             .expect("the plan finishes once the environment is ready");
-        assert_eq!(launcher.spawns, vec!["api", "front", "admin"]);
+        assert_eq!(launcher.spawns, vec!["api", "admin", "front"]);
         assert!(
             records(&checkout, &publisher)
                 .iter()
@@ -1413,13 +1361,11 @@ mod environment_tests {
         );
     }
 
-    /// A host that declares no dependency of its own is still held while the
-    /// plan launches entries one at a time. It names the launch the plan is
-    /// performing now — the real scheduler position, with its actual phase, in
-    /// the resolved order — not an invented dependency and not a queued
-    /// neighbour (effigy#458).
+    /// A host that declares no dependency of its own waits for nothing: no
+    /// other host's launch holds it, and it starts while `api` probes
+    /// (effigy#1473).
     #[test]
-    fn an_independent_host_names_the_schedulers_active_launch() {
+    fn an_independent_host_waits_for_no_other_host() {
         let (_dir, checkout, publisher) = fixture();
         let policy = policy_with_an_independent_host(&checkout);
         let clock = Clock::new();
@@ -1443,8 +1389,6 @@ mod environment_tests {
         graph.environment_progress(healthy, total, clock.at());
         graph.environment_ready(clock.at());
 
-        // While `api` starts and becomes ready, the independent `jobs` names
-        // the entry whose launch holds it.
         let mut launcher = FakeLauncher {
             ledger: &ledger,
             clock: &clock,
@@ -1462,43 +1406,19 @@ mod environment_tests {
             .expect("the plan order resolves");
         run_plan(&ordered, None, &mut graph, &mut launcher, &clock).expect("the plan finishes");
 
-        // While `api` probes, `jobs` names that active launch — several
-        // positions ahead of it — not the queued `admin` behind it.
+        // While `api` probes, `jobs` waits for nothing: it is only queued.
         let during_api = &launcher.frames[0];
         let jobs = state_of(during_api, "jobs");
-        assert_eq!(jobs.phase, EntryPhase::Waiting);
+        assert_eq!(jobs.waiting_on, None);
         assert_eq!(
-            jobs.waiting_on,
-            Some(WaitOn::Launch {
+            state_of(during_api, "front").waiting_on,
+            Some(WaitOn::Entry {
                 name: "api".to_owned(),
                 phase: EntryPhase::Starting
             }),
-            "the hold names the active launch in the resolved order"
+            "front still waits for the reader it declared"
         );
-        assert_eq!(
-            jobs.waiting_on.as_ref().and_then(WaitOn::dependency),
-            None,
-            "the scheduler hold is not a dependency"
-        );
-        let presented = frame_of(&["api", "front", "admin", "jobs"], "jobs", during_api);
-        assert!(presented.contains("jobs ◌"), "{presented}");
-        assert!(
-            presented.contains("waiting for api's launch (starting)"),
-            "{presented}"
-        );
-        assert_eq!(
-            jobs.headless_line().as_deref(),
-            Some("[managed] jobs: waiting for api's launch (starting) (0s)")
-        );
-        // The same record carries the machine-readable identity and state; the
-        // status projection reads exactly these records (the plan has finished
-        // by now, so its own snapshot is settled).
-        let json = serde_json::to_value(jobs).expect("record json");
-        assert_eq!(json["phase"], "waiting");
-        assert_eq!(json["waiting_on"]["kind"], "launch");
-        assert_eq!(json["waiting_on"]["name"], "api");
-        assert_eq!(json["waiting_on"]["phase"], "starting");
-        assert_eq!(launcher.spawns, vec!["api", "front", "admin", "jobs"]);
+        assert_eq!(launcher.spawns, vec!["api", "jobs", "admin", "front"]);
     }
 
     /// A host with two dependencies is withheld when its second reader is:
@@ -1565,69 +1485,6 @@ mod environment_tests {
         );
         // And the independent host started with no dependency edge at all.
         assert_eq!(state_of(&published, "jobs").phase, EntryPhase::Ready);
-    }
-
-    /// A completed non-listener launch stops holding the scheduler: while the
-    /// next entry blocks re-confirming a reader another activation started, an
-    /// independent queued entry names nothing, and once that next entry's own
-    /// launch is active it names that launch (effigy#458).
-    #[test]
-    fn a_completed_non_listener_launch_does_not_hold_the_scheduler() {
-        let (_dir, checkout, publisher) = fixture();
-        let mut policy = four_entry_policy(&checkout);
-        // `api` runs outside this call; `seed` completes before `front` blocks.
-        policy.host_processes = vec![
-            process("api", &[], true),
-            process("seed", &[], false),
-            process("front", &["api"], true),
-            process("jobs", &[], false),
-        ];
-        let selected = BTreeSet::from(["seed".to_owned(), "front".to_owned(), "jobs".to_owned()]);
-        let ledger = publisher.environment_source(&checkout, ENVIRONMENT);
-        let clock = Clock::new();
-        let ordered = crate::runner::host_process::order_host_processes(&policy.host_processes)
-            .expect("the plan order resolves");
-        let mut graph = HostWaitGraph::for_policy(&policy, &selected, &publisher, clock.at());
-        let mut launcher = FakeLauncher {
-            ledger: &ledger,
-            clock: &clock,
-            withheld: None,
-            barrier: None,
-            observed_dependencies: BTreeSet::new(),
-            observed_listeners: BTreeSet::new(),
-            spawns: Vec::new(),
-            withdrawn: Vec::new(),
-            pending: Vec::new(),
-            spec_dependencies: Vec::new(),
-            frames: Vec::new(),
-        };
-        run_plan(&ordered, Some(&selected), &mut graph, &mut launcher, &clock)
-            .expect("the plan finishes");
-
-        // Frame 0 is `front` blocked re-confirming `api`, after `seed`'s launch
-        // returned and before `front` launches: the scheduler holds nothing, so
-        // the independent `jobs` never names `seed`'s finished launch.
-        let after_seed = &launcher.frames[0];
-        let jobs = state_of(after_seed, "jobs");
-        assert_eq!(
-            jobs.waiting_on, None,
-            "a finished non-listener launch is not the scheduler's hold: {jobs:?}"
-        );
-        // Frame 2 is `front` launched with its own probe unanswered: now the
-        // hold is that active launch, named for the queued entry.
-        let during_front = &launcher.frames[2];
-        assert_eq!(
-            state_of(during_front, "jobs").waiting_on,
-            Some(WaitOn::Launch {
-                name: "front".to_owned(),
-                phase: EntryPhase::Starting
-            })
-        );
-        assert_eq!(
-            launcher.spawns,
-            vec!["seed", "front", "jobs"],
-            "the selected entries started once each"
-        );
     }
 
     /// A restart of one dependent re-confirms a reader another call started.
@@ -1720,10 +1577,9 @@ mod environment_tests {
 
     /// Declaration order is not launch order: a host declared before its
     /// reader still waits for the reader's readiness, and a host declared first
-    /// is not held by anything. The scheduler hold names the active launch out
-    /// of the resolved plan (effigy#458).
+    /// is not held by anything (effigy#458).
     #[test]
-    fn the_hold_follows_the_resolved_launch_order_not_the_declaration_order() {
+    fn a_dependent_waits_for_its_reader_whatever_the_declaration_order() {
         let (_dir, checkout, publisher) = fixture();
         let mut policy = four_entry_policy(&checkout);
         // Declared before the reader it depends on, and with an independent
@@ -1779,7 +1635,7 @@ mod environment_tests {
         run_plan(&ordered, None, &mut graph, &mut launcher, &clock).expect("the plan finishes");
 
         // While api probes, `front` names its declared dependency and `jobs`
-        // names the active launch; nothing names a queued entry.
+        // waits for nothing.
         let during_api = &launcher.frames[0];
         assert_eq!(
             state_of(during_api, "front").waiting_on,
@@ -1788,22 +1644,12 @@ mod environment_tests {
                 phase: EntryPhase::Starting
             })
         );
-        assert_eq!(
-            state_of(during_api, "jobs").waiting_on,
-            Some(WaitOn::Launch {
-                name: "api".to_owned(),
-                phase: EntryPhase::Starting
-            })
-        );
+        assert_eq!(state_of(during_api, "jobs").waiting_on, None);
         assert_eq!(
             state_of(during_api, "front").tab_label(),
             "front [waiting: api starting]"
         );
-        assert_eq!(
-            state_of(during_api, "jobs").tab_label(),
-            "jobs [waiting: api starting]"
-        );
-        assert_eq!(launcher.spawns, vec!["api", "front", "jobs"]);
+        assert_eq!(launcher.spawns, vec!["api", "jobs", "front"]);
     }
 
     /// When a launch aborts the plan, every entry it never started is terminal

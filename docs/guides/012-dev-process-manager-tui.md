@@ -528,8 +528,7 @@ process, its log command and the log's tail in the task error. `stop` is
 idempotent: on a closed run it reports the run's outcome. If the supervisor
 died, the run's sentinel has already settled it, or `stop` settles it.
 
-Start delays remain interruptible: stop cancels children that have not
-started yet. While a run is live, recovery, lease expiry and another
+Stop cancels children that have not started yet. While a run is live, recovery, lease expiry and another
 environment's handover cannot stop its environment before that run settles;
 a handover asks the run to stop and waits for its settle. Use the task's
 `stop` control before an unrelated explicit `container down`.
