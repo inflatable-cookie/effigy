@@ -594,6 +594,10 @@ an invented one. Nothing in those fixtures pushes, tags or publishes.
 `build`, `smoke` and `metadata` certify gates, the `binary` artifact, and the
 `tag` and `binaries` targets. §13 records the choices §4.4 left open.
 
+The secret-audit fixture receipt approves each exact matching line by path,
+rule and SHA-256, in the candidate tree and scanned history. Findings expose
+line numbers and hashes, never matched values; see the [release contract](release.md).
+
 **The Effigy-only commands are repo tasks, and two of them are gates.** The
 retired `release validate|preflight|proof|check-binary|verify-install|evidence`
 commands became `release:metadata`, `release:preflight`, `release:proof`,

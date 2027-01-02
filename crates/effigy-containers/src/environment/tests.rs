@@ -148,7 +148,6 @@ pub(super) fn policy(root: &Path) -> crate::EffectiveContainerPolicy {
         pull_production_hook: None,
         health_check: None,
         health_timeout_secs: 60,
-        secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
         secret_runtime_dir: None,
         source_secret_runtime_for_deferrals: false,
         workspace_user: None,
@@ -1530,11 +1529,11 @@ fn an_interrupted_activation_settles_without_another_effect() {
     let fake = Fake::new();
     let mut run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
     run.publish_desired(&closure("one")).unwrap();
-    run.apply_owned(
+    run.apply_backend(
         &selection(),
         PROJECT,
         std::time::Instant::now() + RUN_BUDGET,
-        |_, _, _| fake.apply(),
+        |_| fake.apply(),
     )
     .unwrap();
     // The operator stops the activation after the backend acted. The activation

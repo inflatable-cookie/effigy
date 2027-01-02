@@ -87,7 +87,9 @@ impl Executable {
 /// record the run it settles (effigy#986). 6: the guard's start frame carries
 /// the owner's absolute deadline and its closure wait is bounded by it
 /// (effigy#992), so a pre-992 guard cannot settle a post-992 owner's run.
-pub const HELPER_PROTOCOL: u32 = 6;
+/// 7: the foreground guard no longer accepts Compose interpolation frames and
+/// acknowledges `Finish` with the request number alone (effigy#1462).
+pub const HELPER_PROTOCOL: u32 = 7;
 /// Refuse a helper frame this binary cannot read, naming both versions.
 fn check_protocol(version: u32) -> Result<(), RunError> {
     if version == HELPER_PROTOCOL {
@@ -524,6 +526,10 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let op = context(CancelToken::default(), Duration::from_secs(30));
     frame::read(reader, &op).map_err(io::Error::other)
 }
+fn read_initial_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let op = context(CancelToken::default(), Duration::from_secs(30));
+    frame::read_optional(reader, &op).map_err(io::Error::other)
+}
 fn nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: borrowed live fd, F_GETFL observes and F_SETFL adds O_NONBLOCK.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -628,7 +634,10 @@ fn sentinel(
 ) -> Result<(), RunError> {
     let mut input = std::io::stdin();
     nonblocking(input.as_raw_fd())?;
-    let config: serde_json::Value = serde_json::from_slice(&read_frame(&mut input)?)?;
+    let Some(frame) = read_initial_frame(&mut input)? else {
+        return Ok(());
+    };
+    let config: serde_json::Value = serde_json::from_slice(&frame)?;
     if config.get("memory").and_then(serde_json::Value::as_bool) == Some(true) {
         return memory::serve(config, &mut input);
     }

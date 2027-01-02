@@ -10,7 +10,7 @@
 pub(in crate::runner) enum Count {
     /// A `wait_for_container_ready` call.
     Readiness,
-    /// An `environment::reconcile_owned` apply run.
+    /// An environment reconciliation run.
     Reconcile,
     /// A workspace guest publication pass (`publish_workspace_guest_in`).
     Publication,

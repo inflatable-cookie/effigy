@@ -64,6 +64,17 @@ fn visibility_default_is_grouped_and_all_matches_json_inventory() {
         assert!(row.get("visibility_reason").is_some());
         assert!(row.get("group").is_some());
     }
+    let output = json(
+        root.path(),
+        &["config", "completion", "candidates", "--json"],
+    );
+    let candidates = output["result"]["candidates"]
+        .as_array()
+        .expect("candidates");
+    assert!(candidates.iter().any(|name| name == "build"));
+    for hidden in ["step:helper", "internal"] {
+        assert!(!candidates.iter().any(|name| name == hidden), "{hidden}");
+    }
 }
 
 #[test]
@@ -100,61 +111,22 @@ fn internal_and_referenced_tasks_run_directly() {
 }
 
 #[test]
-fn completion_visibility_lists_public_only() {
-    let root = fixture(MANIFEST);
-    let output = json(
-        root.path(),
-        &["config", "completion", "candidates", "--json"],
-    );
-    let candidates = output["result"]["candidates"]
-        .as_array()
-        .expect("candidates");
-    assert!(candidates.iter().any(|name| name == "build"));
-    for hidden in ["step:helper", "internal"] {
-        assert!(!candidates.iter().any(|name| name == hidden), "{hidden}");
-    }
-}
-
-#[test]
-fn retired_draft_commands_name_their_replacement() {
-    let root = fixture(MANIFEST);
-    for (args, replacement) in [
-        (vec!["drafts"], "effigy tasks --all"),
-        (vec!["draft", "build"], "effigy <task>"),
+fn retired_draft_surfaces_name_their_replacements() {
+    for (manifest, args, expected) in [
+        (MANIFEST, &["drafts"][..], &["removed in v0.15", "effigy tasks --all"][..]),
+        (MANIFEST, &["draft", "build"][..], &["removed in v0.15", "effigy <task>"][..]),
+        ("[tasks]\nproof = 'echo public'\n[drafts.proof]\ncreated = '2026-09-15'\nrun = 'echo old'",
+            &["tasks"][..], &["`[drafts]` was removed in v0.15", "[tasks.<name>]", "visibility = \"internal\""][..]),
+        ("[tasks]\nproof = { run = [{ draft = 'helper' }] }\nhelper = 'echo helper'",
+            &["tasks"][..], &["`draft` step reference", "task ="][..]),
     ] {
-        let output = run(root.path(), &args);
-        assert!(!output.status.success(), "{args:?}");
+        let root = fixture(manifest);
+        let output = run(root.path(), args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("removed in v0.15"), "{stderr}");
-        assert!(stderr.contains(replacement), "{stderr}");
         assert!(stderr.contains("CHANGELOG.md"), "{stderr}");
+        for marker in expected {
+            assert!(stderr.contains(marker), "{args:?}: missing {marker}: {stderr}");
+        }
     }
-}
-
-#[test]
-fn retired_drafts_table_is_refused_with_the_task_namespace_replacement() {
-    let root = fixture(
-        "[tasks]\nproof = 'echo public'\n[drafts.proof]\ncreated = '2026-09-15'\nrun = 'echo old'",
-    );
-    let output = run(root.path(), &["tasks"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("`[drafts]` was removed in v0.15"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("[tasks.<name>]"), "{stderr}");
-    assert!(stderr.contains("visibility = \"internal\""), "{stderr}");
-    assert!(stderr.contains("CHANGELOG.md"), "{stderr}");
-}
-
-#[test]
-fn retired_draft_step_reference_is_refused() {
-    let root = fixture("[tasks]\nproof = { run = [{ draft = 'helper' }] }\nhelper = 'echo helper'");
-    let output = run(root.path(), &["tasks"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("`draft` step reference"), "{stderr}");
-    assert!(stderr.contains("task ="), "{stderr}");
-    assert!(stderr.contains("CHANGELOG.md"), "{stderr}");
 }

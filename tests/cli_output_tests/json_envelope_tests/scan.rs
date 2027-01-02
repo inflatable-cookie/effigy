@@ -1,59 +1,44 @@
 use super::*;
 
 #[test]
-fn cli_json_mode_scan_wraps_scan_payload() {
-    let root = temp_workspace("cli-json-scan-success");
-    fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    write_god_file_fixture(&root);
-
-    let parsed = run_scan_command(&root, "god-files", &["--threshold", "10"]);
-
-    assert_scan_success(&parsed, "effigy.scan.god-files.v1", "god-files");
-    assert_eq!(parsed["result"]["finding_count"], 1);
-}
-
-#[test]
-fn cli_json_mode_scan_non_zero_wraps_rendered_scan_payload_in_error_details() {
-    let root = temp_workspace("cli-json-scan-failure");
-    fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    write_god_file_fixture(&root);
-
-    let parsed = run_scan_command(
-        &root,
-        "god-files",
-        &["--threshold", "10", "--fail-on-findings", "--json"],
+fn cli_json_mode_scan_wraps_successes_and_findings() {
+    type Scanner = (
+        &'static str,
+        fn(&Path),
+        &'static [&'static str],
+        &'static [&'static str],
     );
-
-    assert_scan_failure(&parsed, "effigy.scan.god-files.v1");
-    assert_eq!(parsed["error"]["details"]["finding_count"], 1);
-}
-
-#[test]
-fn cli_json_mode_scan_duplicate_blocks_wraps_scan_payload() {
-    let root = temp_workspace("cli-json-scan-duplicate-blocks-success");
-    fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    write_duplicate_block_fixture(&root);
-
-    let parsed = run_scan_command(&root, "duplicate-blocks", &[]);
-
-    assert_scan_success(
-        &parsed,
-        "effigy.scan.duplicate-blocks.v1",
-        "duplicate-blocks",
-    );
-    assert_eq!(parsed["result"]["finding_count"], 1);
-}
-
-#[test]
-fn cli_json_mode_scan_duplicate_blocks_non_zero_wraps_rendered_scan_payload_in_error_details() {
-    let root = temp_workspace("cli-json-scan-duplicate-blocks-failure");
-    fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    write_duplicate_block_fixture(&root);
-
-    let parsed = run_scan_command(&root, "duplicate-blocks", &["--fail-on-findings"]);
-
-    assert_scan_failure(&parsed, "effigy.scan.duplicate-blocks.v1");
-    assert_eq!(parsed["error"]["details"]["finding_count"], 1);
+    let cases: &[Scanner] = &[
+        (
+            "god-files",
+            write_god_file_fixture,
+            &["--threshold", "10"],
+            &["--threshold", "10", "--fail-on-findings", "--json"],
+        ),
+        (
+            "duplicate-blocks",
+            write_duplicate_block_fixture,
+            &[],
+            &["--fail-on-findings"],
+        ),
+    ];
+    for &(scan, fixture, success, findings) in cases {
+        for (ok, args) in [(true, success), (false, findings)] {
+            let root = temp_workspace(&format!("scan-{scan}"));
+            fs::write(root.join("effigy.toml"), "").expect("write manifest");
+            fixture(&root);
+            let parsed = run_scan_command(&root, scan, args);
+            let schema = format!("effigy.scan.{scan}.v1");
+            let result = if ok {
+                assert_scan_success(&parsed, &schema, scan);
+                &parsed["result"]
+            } else {
+                assert_scan_failure(&parsed, &schema);
+                &parsed["error"]["details"]
+            };
+            assert_eq!(result["finding_count"], 1, "{scan} {args:?}");
+        }
+    }
 }
 
 #[test]

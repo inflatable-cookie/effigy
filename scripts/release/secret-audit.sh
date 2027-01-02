@@ -2,7 +2,7 @@
 # Release secret-history audit (lead 68110986; contract 054 §4.4 repo task).
 #
 # Scans the tracked tree at HEAD and the commits since the release base tag
-# for credential-shaped text. It reports rule ids, paths and commit ids only,
+# for credential-shaped text. It reports rule ids, paths, line numbers, hashes and commit ids only,
 # never the matched text. A complete result is cached under its commit key, so
 # an unchanged HEAD repeats no git scan. Every refusal names its next action.
 #
@@ -16,7 +16,7 @@ set -eu
 export LC_ALL=C
 
 SCHEMA=effigy.release.secret-audit.v1
-VERSION=2
+VERSION=3
 BUDGET=600
 BASE=""
 EXPECTED_BASE=""
@@ -199,11 +199,11 @@ trap cancelled INT TERM
 : > "$TMP/findings"
 DEADLINE=$(($(now) + BUDGET))
 
-# A match is exempt only when the complete blob is listed for this exact path.
-# 0 = exact exemption, 1 = match not exempt, 2 = no match. Git errors and
-# deadlines stop the audit instead of turning an incomplete check into a pass.
+# A match is exempt only when every matching line is listed for its path and
+# rule. Hash the exact line bytes excluding the line terminator; never emit it.
+# 0 = all exempt, 1 = findings emitted, 2 = no match.
 check_blob() {
-  blob_rev=$1 blob_path=$2 blob_rule=$3
+  blob_rev=$1 blob_path=$2 blob_rule=$3 blob_kind=$4 blob_commit=$5
   blob_status=0
   bounded "$TMP/blob-match" "$GIT" -C "$ROOT" grep -q -I -i -E -e "$(rule_pattern "$blob_rule")" "$blob_rev" -- ":(literal)$blob_path" || blob_status=$?
   check_bounded "fixture match lookup" "$blob_status"
@@ -214,8 +214,37 @@ check_blob() {
     check_bounded "fixture blob lookup" "$blob_status"
     fail "could not read a matching blob; no result recorded."
   fi
-  blob_digest=$(digest_stdin < "$TMP/blob")
-  awk -F '\t' -v path="$blob_path" -v digest="$blob_digest" '$1 == digest && $2 == path { found=1 } END { exit !found }' "$ALLOWLIST"
+  blob_status=0
+  bounded "$TMP/lines" grep -n -I -i -E -e "$(rule_pattern "$blob_rule")" "$TMP/blob" || blob_status=$?
+  check_bounded "fixture line lookup" "$blob_status"
+  [ "$blob_status" -eq 0 ] || fail "could not read matching lines; no result recorded."
+  blob_status=0
+  bounded "$TMP/line-findings" perl -MDigest::SHA=sha256_hex -e '
+    use strict; use warnings;
+    my ($allow, $path, $rule, $kind, $commit) = @ARGV;
+    open my $fh, "<", $allow or die "allowlist unavailable\n";
+    my %approved;
+    while (<$fh>) {
+      next if /^#/;
+      chomp;
+      my ($p, $r, $hash) = split /\t/, $_, 4;
+      $approved{$hash} = 1 if defined($hash) && $p eq $path && $r eq $rule;
+    }
+    my $missing = 0;
+    while (<STDIN>) {
+      s/\n\z//;
+      my ($number, $line) = split /:/, $_, 2;
+      die "invalid line lookup\n" unless defined($line) && $number =~ /^\d+$/;
+      my $hash = sha256_hex($line);
+      next if $approved{$hash};
+      print join("\t", $kind, $rule, ($kind eq "history" ? ($commit) : ()), $path, $number, $hash), "\n";
+      $missing = 1;
+    }
+    exit $missing;
+  ' "$ALLOWLIST" "$blob_path" "$blob_rule" "$blob_kind" "$blob_commit" < "$TMP/lines" || blob_status=$?
+  check_bounded "fixture line hashing" "$blob_status"
+  cat "$TMP/line-findings"
+  return "$blob_status"
 }
 
 total=$(rule_ids | wc -l | tr -d ' ')
@@ -230,10 +259,8 @@ for rule in $(rule_ids); do
     sed 's/^[^:]*://' "$TMP/tracked" > "$TMP/paths"
     while IFS= read -r path; do
       blob_result=0
-      check_blob "$HEAD_SHA" "$path" "$rule" || blob_result=$?
-      if [ "$blob_result" -ne 0 ]; then
-        printf 'tracked\t%s\t%s\n' "$rule" "$path"
-      fi
+      check_blob "$HEAD_SHA" "$path" "$rule" tracked "" || blob_result=$?
+      [ "$blob_result" -le 1 ] || fail "fixture check failed; no result recorded."
     done < "$TMP/paths" >> "$TMP/findings"
   fi
 done
@@ -286,21 +313,18 @@ while IFS="$tab" read -r kind rule commit path; do
   bounded "$TMP/parents" "$GIT" -C "$ROOT" rev-list --parents -n 1 "$commit" || status=$?
   check_bounded "history parent lookup" "$status"
   [ "$status" -eq 0 ] || fail "could not read history parents; no result recorded."
-  exempt=true
   matched=false
   for revision in $(cat "$TMP/parents"); do
     blob_result=0
-    check_blob "$revision" "$path" "$rule" || blob_result=$?
+    check_blob "$revision" "$path" "$rule" "$kind" "$commit" >> "$TMP/findings" || blob_result=$?
     case $blob_result in
       0) matched=true ;;
-      1) matched=true; exempt=false ;;
+      1) matched=true ;;
       2) ;;
       *) fail "fixture check failed; no result recorded." ;;
     esac
   done
-  if [ "$exempt" != true ] || [ "$matched" != true ]; then
-    printf '%s\t%s\t%s\t%s\n' "$kind" "$rule" "$commit" "$path" >> "$TMP/findings"
-  fi
+  [ "$matched" = true ] || fail "history match disappeared; no result recorded."
 done < "$TMP/history-findings"
 
 if [ -s "$TMP/findings" ]; then

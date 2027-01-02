@@ -546,20 +546,22 @@ pub(crate) fn resolve_compose_source(
         &mut compose_document,
         resolve_staged_workspace_source,
     )?;
-    if let Some(secrets) = config.secrets.as_ref().filter(|secrets| {
-        secrets.delivery == Some(effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles)
-    }) {
-        let runtime_dir = secrets
-            .runtime_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ContainerPolicyError::TaskInvocation(format!(
-                    "container `{container_name}` has no secret runtime directory"
-                ))
-            })?;
+    if let Some(secrets) = &config.secrets {
+        let runtime_dir = secrets.runtime_dir();
         let primary = config.primary_service.as_deref().unwrap_or_default();
+        let source = crate::runtime_secret_stage_dir(repo_root, container_name)?;
+        let stage_root = crate::runtime_secrets::runtime_secret_store()?;
+        for (name, service) in &mut compose_document.services {
+            if name != primary {
+                hide_staged_secrets(repo_root, &stage_root, name, service)?;
+                hide_staged_secrets(
+                    repo_root,
+                    &repo_root.join(".effigy/runtime/secrets"),
+                    name,
+                    service,
+                )?;
+            }
+        }
         let service = compose_document.services.get_mut(primary).ok_or_else(|| {
             ContainerPolicyError::TaskInvocation(format!(
                 "container `{container_name}` has no primary service `{primary}`"
@@ -581,15 +583,12 @@ pub(crate) fn resolve_compose_source(
                 _ => {}
             }
         }
-        if runtime_dir == "/run/effigy/secrets" {
+        if runtime_dir == effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR {
             service.environment_mapping_mut()?.insert(
                 "EFFIGY_SECRET_RUNTIME_READONLY".to_owned(),
                 YamlValue::String("1".to_owned()),
             );
         }
-        let source = repo_root
-            .join(".effigy/runtime/secrets")
-            .join(container_name);
         service.append_mounts(&[format!("{}:{runtime_dir}:ro", source.display())]);
     }
     // The checkout label, fence and generation name the checkout that owns
@@ -674,6 +673,85 @@ pub(crate) fn resolve_compose_source(
         effective_ports,
         shared_services,
     ))
+}
+
+/// A sibling may bind the checkout for its own inputs (nginx serves files from
+/// it). Cover the staging directory inside that bind so the sibling does not
+/// receive the primary service's runtime files through the checkout.
+fn hide_staged_secrets(
+    repo_root: &Path,
+    stage_root: &Path,
+    name: &str,
+    service: &mut GeneratedComposeService,
+) -> Result<(), ContainerPolicyError> {
+    let mut masks = std::collections::BTreeSet::new();
+    for volume in service.volumes.iter().flatten() {
+        let (source, target) = match volume {
+            GeneratedComposeVolume::String(raw) => {
+                let Some((source, target, _)) = crate::parse_mount_parts(raw) else {
+                    continue;
+                };
+                if !crate::looks_like_bind_mount_source(source) {
+                    continue;
+                }
+                (source, target)
+            }
+            GeneratedComposeVolume::Other(value) if value["type"].as_str() == Some("bind") => {
+                let (Some(source), Some(target)) =
+                    (value["source"].as_str(), value["target"].as_str())
+                else {
+                    continue;
+                };
+                (source, target)
+            }
+            GeneratedComposeVolume::Other(_) => continue,
+        };
+        let source = repo_root.join(source);
+        let source = source.canonicalize().unwrap_or(source);
+        if source.starts_with(stage_root) {
+            return Err(ContainerPolicyError::TaskInvocation(format!(
+                "sibling service `{name}` binds the container secret staging directory; mount only the files that service needs"
+            )));
+        }
+        if let Ok(relative) = stage_root.strip_prefix(&source) {
+            let guest = Path::new(target).join(relative);
+            masks.insert(guest.display().to_string());
+        }
+    }
+    if masks.is_empty() {
+        return Ok(());
+    }
+    let tmpfs = service
+        .extra
+        .entry("tmpfs".into())
+        .or_insert(YamlValue::Null);
+    match tmpfs {
+        YamlValue::Mapping(entries) => {
+            for mask in masks {
+                entries
+                    .entry(YamlValue::String(mask))
+                    .or_insert(YamlValue::Null);
+            }
+        }
+        value => {
+            let mut entries = match std::mem::take(value) {
+                YamlValue::Sequence(entries) => entries,
+                YamlValue::Null => Vec::new(),
+                entry => vec![entry],
+            };
+            for mask in masks {
+                if !entries.iter().any(|entry| {
+                    entry
+                        .as_str()
+                        .is_some_and(|path| path.split(':').next() == Some(&mask))
+                }) {
+                    entries.push(YamlValue::String(mask));
+                }
+            }
+            *value = YamlValue::Sequence(entries);
+        }
+    }
+    Ok(())
 }
 
 fn validate_scoped_generated_compose(
@@ -2304,11 +2382,29 @@ shm_size = "1g"
     }
 
     #[test]
-    fn generated_compose_mounts_runtime_secrets_read_only() {
+    fn generated_compose_mounts_default_runtime_secrets_only_in_primary() {
         let _lock = crate::test_env_lock();
         let repo = tempfile::tempdir().expect("private checkout");
         let root = repo.path().canonicalize().expect("canonical checkout");
-        std::fs::write(root.join("effigy.toml"), "[containers.web]\nprimary_service = 'app'\nworking_dir = '/workspace'\n[containers.web.secrets]\ndelivery = 'runtime-files'\nruntime_dir = '/run/effigy/secrets'\n[containers.web.services.app]\ncatalog = 'php-fpm'\nversion = '8.3'\n").expect("manifest");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[secrets]
+backend = "effigy-vault"
+[secrets.keys.token]
+targets = ["containers"]
+
+[containers.web]
+primary_service = "app"
+working_dir = "/workspace"
+[containers.web.services.app]
+catalog = "php-fpm"
+version = "8.3"
+[containers.web.services.web]
+catalog = "nginx"
+"#,
+        )
+        .expect("manifest");
         let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
         let yaml = policy
             .read_compose(&policy.compose_files[0])
@@ -2317,7 +2413,9 @@ shm_size = "1g"
         let service = &document["services"]["app"];
         let mount = format!(
             "{}:/run/effigy/secrets:ro",
-            root.join(".effigy/runtime/secrets/web").display()
+            crate::runtime_secret_stage_dir(&root, "web")
+                .expect("secret stage")
+                .display()
         );
         assert!(service["volumes"]
             .as_sequence()
@@ -2327,7 +2425,30 @@ shm_size = "1g"
         assert!(!service["tmpfs"].as_sequence().is_some_and(|items| items
             .iter()
             .any(|entry| entry.as_str() == Some("/run/effigy/secrets"))));
-        assert!(!yaml.contains("plaintext-secret-value"));
+        let sibling = &document["services"]["web"];
+        let sibling_checkout = sibling["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .find_map(|volume| {
+                let (source, target, _) = crate::parse_mount_parts(volume)?;
+                (source == root.to_str().unwrap()).then_some(target)
+            })
+            .expect("nginx binds the checkout");
+        assert_eq!(
+            sibling["tmpfs"][0].as_str(),
+            Some(format!("{sibling_checkout}/.effigy/runtime/secrets").as_str()),
+        );
+        assert!(sibling["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .all(|volume| {
+                volume
+                    .as_str()
+                    .is_none_or(|entry| !entry.contains("/run/effigy/secrets"))
+            }));
     }
 
     /// A recorded Barge lease labels every generated service beside its

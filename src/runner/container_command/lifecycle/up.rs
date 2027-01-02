@@ -22,9 +22,9 @@ use crate::runner::container_command::{
 use crate::runner::environment;
 use effigy_containers::environment::{BackendError, Retention};
 use effigy_containers::exec::{
-    declared_persistent_volumes, parse_compose_step_event, run_compose_up_with_env_owner,
+    declared_persistent_volumes, parse_compose_step_event, run_compose_up,
     run_compose_up_with_volumes, ColimaProfileBringupGuard, ComposeStepEventExt, ComposeUpRequest,
-    RetainedComposeOwner, UpVolumeDisposition, UpVolumeEntry, VolumeReusePolicy,
+    UpVolumeDisposition, UpVolumeEntry, VolumeReusePolicy,
 };
 use effigy_containers::{
     ContainerAction, ContainerComposeInvocationPlan, EffectiveAttachMode, EffectiveContainerPolicy,
@@ -44,7 +44,6 @@ pub(super) struct ContainerUpPlan {
     pub(super) requested_container: Option<String>,
     pub(super) secret_runtime: ResolvedContainerSecretRuntime,
     pub(super) host_process_secrets: crate::runner::secret_session::ProcessSecrets,
-    pub(super) compose_secret_env: Vec<(String, OsString)>,
     pub(super) warnings: Vec<String>,
     pub(super) attach_mode: EffectiveAttachMode,
     pub(super) colima_started: bool,
@@ -247,14 +246,11 @@ fn run_container_up_inner(
         };
         let recorded_volumes: std::cell::RefCell<Option<Vec<UpVolumeEntry>>> =
             std::cell::RefCell::new(None);
-        // The Compose apply runs under this reconcile run's own retained
-        // custody: a value-bearing VM launch is spawned by the Env Run that
-        // holds `Gate(Env)`, never by a direct child (effigy#1003).
-        let reconciled = environment::reconcile_owned(
+        let reconciled = environment::reconcile_with_reuse(
             repo_root,
             &plan.policy,
             retention,
-            |run, effect, deadline| {
+            |deadline| {
                 if let Err(error) =
                     crate::runner::container_command::secret_env::stage_container_secret_runtime(
                         repo_root,
@@ -266,13 +262,6 @@ fn run_container_up_inner(
                     *detached_failure.borrow_mut() = Some(error);
                     return Err(BackendError::NotStarted(message));
                 }
-                let delivery =
-                    crate::runner::container_command::secret_env::ComposeDelivery::prepare(
-                        repo_root,
-                        &plan.policy,
-                        &plan.secret_runtime,
-                    )
-                    .map_err(|error| BackendError::NotStarted(error.to_string()))?;
                 let admitted = std::cell::Cell::new(false);
                 let mut on_admitted = |volumes: &[UpVolumeEntry]| {
                     admitted.set(true);
@@ -281,13 +270,10 @@ fn run_container_up_inner(
                 };
                 match run_container_up_compose(
                     &plan,
-                    delivery.as_ref().is_some_and(|delivery| delivery.recreate),
                     volume_policy,
                     &mut on_admitted,
                     &mut compose_steps.borrow_mut(),
                     &observation,
-                    run,
-                    effect,
                     deadline,
                 ) {
                     Ok(None) => {}
@@ -313,11 +299,6 @@ fn run_container_up_inner(
                         *detached_failure.borrow_mut() = Some(error);
                         return Err(BackendError::Uncertain(message));
                     }
-                }
-                if let Some(delivery) = delivery {
-                    delivery
-                        .record()
-                        .map_err(|error| BackendError::Uncertain(error.to_string()))?;
                 }
                 let has_named_volumes = plan.policy.workspace_user.is_some()
                     && effigy_containers::load_workspace_ownership_plan(&plan.policy)
@@ -369,16 +350,14 @@ fn run_container_up_inner(
                                 services: vec![plan.policy.primary_service.clone()],
                                 compose_files_override: None,
                             };
-                            run_compose_up_with_env_owner(
+                            run_compose_up(
                                 repo_root,
                                 &plan.policy,
                                 &recreate_request,
                                 "docker compose recreate detached volume",
-                                &plan.compose_secret_env,
                                 Some(&plan.stop_flag),
                                 &mut |_| {},
                                 Some(deadline),
-                                Some(&mut RetainedComposeOwner::new(run, effect)),
                             )
                             .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
                             observation.set(if unbounded_test_observation_budget() {
@@ -408,10 +387,8 @@ fn run_container_up_inner(
                     let port_repair = crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
                         repo_root,
                         &plan.policy,
-                        &plan.compose_secret_env,
                         Some(&plan.stop_flag),
                         Some(port_repair_deadline),
-                        &mut RetainedComposeOwner::new(run, effect),
                         &mut || {
                             crate::runner::environment::ensure_mount_repair_unheld(&plan.policy)?;
                             measured_readiness.forget();
@@ -688,16 +665,12 @@ fn reject_conflicting_container_up_modes(attach: bool, detach: bool) -> Result<(
 /// web`, `creating db` and `starting web` appear while they happen in both
 /// attached and detached mode. A stop request ends the invocation, exactly as
 /// before; the steps then end with what the runtime did.
-#[allow(clippy::too_many_arguments)]
 fn run_container_up_compose(
     plan: &ContainerUpPlan,
-    recreate: bool,
     volume_policy: VolumeReusePolicy,
     on_admitted: &mut dyn FnMut(&[UpVolumeEntry]),
     compose_steps: &mut ComposeSteps,
     observation: &std::cell::Cell<Option<std::time::Instant>>,
-    run: &mut effigy_kernel::run::Run<'_>,
-    effect: &effigy_kernel::ctx::EffectContext,
     deadline: std::time::Instant,
 ) -> Result<Option<AttachedComposeEnd>, RunnerError> {
     // The stack's own step names the Compose call it waits on and the last
@@ -725,7 +698,7 @@ fn run_container_up_compose(
         detached: true,
         build: true,
         remove_orphans: true,
-        force_recreate: recreate,
+        force_recreate: false,
         no_deps: false,
         services: Vec::new(),
         compose_files_override: None,
@@ -736,11 +709,9 @@ fn run_container_up_compose(
         &up_request,
         volume_policy,
         &plan.up_plan.label,
-        &plan.compose_secret_env,
         Some(&plan.stop_flag),
         &mut observe,
         Some(deadline),
-        Some(&mut RetainedComposeOwner::new(run, effect)),
         Some(on_admitted),
     );
     match output {
@@ -847,7 +818,6 @@ pub(super) fn complete_container_up_runtime_integrations(
     let context = RuntimeIntegrationContext {
         root: repo_root,
         policy: &plan.policy,
-        secrets: &plan.secret_runtime,
         host_process_secrets: &plan.host_process_secrets,
         container_name: plan.requested_container.as_deref(),
         outcome: match plan.attach_mode {

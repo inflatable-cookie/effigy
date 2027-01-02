@@ -27,8 +27,8 @@ use effigy_containers::exec::{
     colima_advice_mode, colima_profile_recovery_advice,
     list_compose_containers_for_policy_including_stopped_with_timeout,
     list_running_compose_containers_for_policy,
-    list_running_compose_containers_for_policy_with_deadline, run_compose_up_with_env_owner,
-    ComposeUpRequest, RetainedComposeOwner, RunningComposeContainer,
+    list_running_compose_containers_for_policy_with_deadline, run_compose_up, ComposeUpRequest,
+    RunningComposeContainer,
 };
 use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
 use effigy_ui::steps::ContainerPhase;
@@ -387,8 +387,7 @@ fn should_guard_primary_recreate(policy: &EffectiveContainerPolicy, services: &[
 }
 
 /// Check and repair ephemeral published host-port collisions inside a bring-up
-/// `reconcile_owned` run, where `RetainedComposeOwner` and secret env are
-/// available if a colliding service must be recreated.
+/// `reconcile_with_reuse` run.
 ///
 /// Stacks without ephemeral published ports, or whose routes are not yet
 /// published on the single initial snapshot read, return `Ok(false)` so the
@@ -396,14 +395,11 @@ fn should_guard_primary_recreate(policy: &EffectiveContainerPolicy, services: &[
 /// Explicit/fixed port collisions are left untouched so `integrations` reports
 /// them on its standard `Routes` stage. Returns `true` if any service was
 /// recreated.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    compose_env: &[(String, OsString)],
     stop_requested: Option<&AtomicBool>,
     deadline: Option<Instant>,
-    owner: &mut RetainedComposeOwner<'_, '_>,
     on_recreate_primary: &mut dyn FnMut() -> Result<(), RunnerError>,
 ) -> Result<bool, RunnerError> {
     let is_colima = matches!(
@@ -419,16 +415,14 @@ pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
         |override_files, services| {
             let request =
                 build_ephemeral_port_recreate_request(services, override_files, is_colima);
-            run_compose_up_with_env_owner(
+            run_compose_up(
                 repo_root,
                 policy,
                 &request,
                 "docker compose recreate ephemeral port",
-                compose_env,
                 stop_requested,
                 &mut |_| {},
                 deadline,
-                Some(owner),
             )
             .map(|_| ())
             .map_err(|error| RunnerError::task_invocation(error.to_string()))

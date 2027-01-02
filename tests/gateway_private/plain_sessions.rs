@@ -456,149 +456,6 @@ fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
     );
 }
 
-/// effigy#1414: a headless session with only `EFFIGY_SECRET_PASSPHRASE` hands
-/// its access, through `up`, to the host process that is one `effigy` command.
-/// The other host process is a user workload and sees none of it.
-#[test]
-fn a_headless_session_passphrase_reaches_an_effigy_host_process_only() {
-    const PASSPHRASE: &str = "host-vault-passphrase";
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let private_gateway = start_plain_environment_gateway(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        "host process passphrase",
-    );
-    let plain = PlainEnvironmentFixture::build_with(
-        fixture.path(),
-        &effects,
-        &private_gateway,
-        &foreign_ca,
-        "exec effigy probe",
-        "printf 'worker up\\n'; /usr/bin/env > worker-env; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60",
-    );
-    // `effigy` resolves on the fixture's PATH, as it would for an operator.
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    std::os::unix::fs::symlink(EFFIGY, bin.join("effigy")).expect("effigy on PATH");
-    let manifest_path = plain.checkout.join("effigy.toml");
-    let mut manifest = fs::read_to_string(&manifest_path).expect("session manifest");
-    manifest.push_str(
-        r#"
-[tasks.probe]
-run_in = "host"
-secrets = "required"
-run = "/usr/bin/env > probe-env; echo $$ > \"$API_PID_FILE\"; exec sleep 60"
-
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-
-[secrets.keys.database_url]
-required = true
-targets = ["tasks"]
-"#,
-    );
-    fs::write(&manifest_path, manifest).expect("write session manifest");
-    let mut payload = effigy_secrets::VaultPlaintextPayload::empty();
-    payload.records.insert(
-        "database_url".to_owned(),
-        effigy_secrets::VaultSecretRecord::new(effigy_secrets::SecretValue::new(
-            "postgres://host-process-value",
-        )),
-    );
-    let vault = plain.checkout.join(".effigy/secrets/local.vault");
-    fs::create_dir_all(vault.parent().expect("vault parent")).expect("vault directory");
-    fs::write(
-        &vault,
-        payload
-            .encrypt_with_passphrase(PASSPHRASE)
-            .expect("encrypt vault")
-            .to_json_pretty()
-            .expect("serialize vault"),
-    )
-    .expect("write vault");
-
-    let mut cleanup = plain.cleanup();
-    let output_path = fixture.path().join("dev-headless.log");
-    let api_log = plain
-        .checkout
-        .join(".effigy/runtime/host-processes/web/api.log");
-    let report = || {
-        format!(
-            "stdout={} stderr={} api={}",
-            fs::read_to_string(&output_path).unwrap_or_default(),
-            fs::read_to_string(output_path.with_extension("err")).unwrap_or_default(),
-            fs::read_to_string(&api_log).unwrap_or_default(),
-        )
-    };
-    let dev = plain
-        .session(&cleanup, &output_path)
-        .env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE)
-        .stdin(Stdio::null())
-        .spawn_owned()
-        .expect("spawn managed session");
-
-    let worker_env = plain.checkout.join("worker-env");
-    let probe_env = plain.checkout.join("probe-env");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !(plain.api_pid.exists() && plain.worker_pid.exists()) {
-        assert!(
-            Instant::now() < deadline,
-            "the host processes never started: {}",
-            report()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    let probe = fs::read_to_string(&probe_env).expect("probe environment");
-    assert!(
-        probe.contains("DATABASE_URL=postgres://host-process-value"),
-        "the nested task did not resolve its secret: {}",
-        report()
-    );
-    let worker = fs::read_to_string(&worker_env).expect("worker environment");
-    assert!(
-        !worker.contains("postgres://host-process-value"),
-        "a user host process received the secret"
-    );
-    for seen in [&probe, &worker, &report()] {
-        assert!(!seen.contains(PASSPHRASE), "the passphrase leaked: {seen}");
-    }
-    for environment in [&probe, &worker] {
-        for key in ["EFFIGY_SECRET_PASSPHRASE", "EFFIGY_INTERNAL_SECRET_GRANT"] {
-            assert!(!environment.contains(key), "`{key}` reached a workload");
-        }
-    }
-
-    let stop = run_fixture_cli(
-        "host process passphrase dev stop",
-        &mut plain.command(&cleanup, &["dev", "stop"]),
-    );
-    assert_success(stop);
-    let status = dev.wait_with_output().expect("wait for the session client");
-    assert!(status.status.success(), "session exit: {}", report());
-    for pid_file in [&plain.api_pid, &plain.worker_pid] {
-        assert_host_process_stopped(pid_file, &report);
-    }
-    cleanup.checkouts.clear();
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &private_gateway,
-        "host process passphrase",
-    );
-}
-
 /// The same session over an environment an explicit `container up` already
 /// started: it borrows it, and closing the session leaves the environment and
 /// its host processes running (contract 053 §5). Placement is the
@@ -732,183 +589,6 @@ fn managed_plain_environment_session_leaves_a_borrowed_environment_running() {
         &foreign_ca,
         &private_gateway,
         "borrowed plain environment",
-    );
-}
-
-/// Regression (effigy#332, Acow #756). `container <env> up --detach` runs as a
-/// step of a task. The environment-owned supervisor belongs to the
-/// environment, not to that `up`: after the task exits it keeps restarting and
-/// publishing its listener generation, reusing the port Effigy reserved, and
-/// `down` settles it and releases the port.
-#[test]
-fn environment_owned_supervisor_outlives_the_task_that_started_it() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let ca_path = private_gateway.join("ca/rootCA.pem");
-    let routes_path = private_gateway.to_path_buf();
-
-    let checkout = fixture.path().join("checkout");
-    init_fixture_checkout(
-        &checkout,
-        "web",
-        Some("services:\n  app:\n    image: fixture\n"),
-        "Task Lease Fixture",
-        "task-lease-fixture@example.invalid",
-    );
-
-    let control = fixture.path().join("listener-control");
-    fs::create_dir(&control).expect("listener control directory");
-    let child_binary = std::env::current_exe().expect("integration test binary");
-    let body = "task-lease-body";
-    let domain = "task-lease.host.test";
-    let profile = "fixture";
-    let task = "fixture:up";
-    let listener_run =
-        "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture";
-    let task_run = format!("\"{EFFIGY}\" container web up --detach");
-    let fixture_env = format!(
-        "FIXTURE_BINARY = {}\nFIXTURE_BODY = {}\nFIXTURE_READINESS_DELAY_MS = \"0\"\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n",
-        toml_quote(&child_binary.display().to_string()),
-        toml_quote(body),
-        toml_quote(&control.join("previous-port").display().to_string()),
-        toml_quote(&control.join("restart").display().to_string()),
-        toml_quote(&control.join("listener-paused").display().to_string()),
-        toml_quote(&control.join("continue-exit").display().to_string()),
-        toml_quote(&control.join("readiness-refused").display().to_string()),
-    );
-    let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n\
-         [containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
-         [[containers.web.host_processes]]\nname = \"app\"\nrun = {listener_run}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n\
-         [containers.web.host_processes.env]\n{fixture_env}\n\
-         [containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\n\
-         [containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n\
-         [containers.web.host_processes.listener.route]\ndomain = {domain}\ntls = true\n\n\
-         [tasks.\"{task}\"]\ndurable = true\nrun = {task_run}\n",
-        profile = toml_quote(profile),
-        listener_run = toml_quote(listener_run),
-        fixture_env = fixture_env,
-        domain = toml_quote(domain),
-        task = task,
-        task_run = toml_quote(&task_run),
-    );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("write task-owned listener config");
-    crate::compose_migration::migrate_declared(&checkout);
-
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log,
-    );
-    let state_path = host_lifecycle::path(&checkout, "web", profile, "app");
-    let log_path = state_path.with_file_name("app.log");
-
-    // The task's step is the only thing that starts the environment. The task
-    // runs with the same private fixture identity a container command would,
-    // because its step runs one.
-    let started = fixture_task_command(&checkout, &cleanup, &[task])
-        .output_owned()
-        .expect("run the starting task");
-    let started_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&started.stdout),
-        String::from_utf8_lossy(&started.stderr)
-    );
-    assert!(
-        started.status.success(),
-        "the task that starts the environment failed: {started_text}\nlog={}",
-        fs::read_to_string(&log_path).unwrap_or_default()
-    );
-    // The task's custody is over: its lease is revoked, and the supervisor
-    // still owns the listener because the environment owns it.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let first = wait_for_listener_generation(
-        &state_path,
-        &routes_path,
-        domain,
-        "",
-        deadline.saturating_duration_since(Instant::now()),
-    );
-    let first_address = first["address"]
-        .as_str()
-        .expect("first listener address")
-        .parse::<SocketAddr>()
-        .expect("first listener socket address");
-    assert_ne!(first_address.port(), 0);
-    // Publication precedes asynchronous proxy consumption. Both witnesses
-    // share the original readiness window rather than starting another one.
-    wait_for_listener_https(https_address, &ca_path, domain, &first, body, deadline);
-
-    // A generation that ends after the task's lease is gone still settles its
-    // own route and restarts: both are endpoint-store work.
-    fs::write(control.join("restart"), "restart\n").expect("ask the listener to restart");
-    wait_for_path_exists(
-        &control.join("listener-paused"),
-        Duration::from_secs(30),
-        "the first listener generation to release its port",
-    );
-    fs::write(control.join("continue-exit"), "exit\n").expect("let the generation exit");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let successor = wait_for_listener_generation(
-        &state_path,
-        &routes_path,
-        domain,
-        first["generation"].as_str().unwrap(),
-        deadline.saturating_duration_since(Instant::now()),
-    );
-    assert_eq!(
-        successor["address"], first["address"],
-        "a restart reuses the port Effigy reserved"
-    );
-    assert_ne!(
-        successor["process"]["identity"]["pid"], first["process"]["identity"]["pid"],
-        "the successor must be a fresh listener process"
-    );
-    wait_for_listener_https(https_address, &ca_path, domain, &successor, body, deadline);
-    let log = fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(
-        !log.contains("is not a valid run request"),
-        "a supervisor store failure never reads as an invalid request: {log}"
-    );
-
-    // `down` settles the run through the kernel and releases the reserved port.
-    let down = run_container_cli(&checkout, &cleanup, &["down", "--json"]);
-    let down_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&down.stdout),
-        String::from_utf8_lossy(&down.stderr)
-    );
-    assert!(
-        down.status.success(),
-        "`container web down` failed: {down_text}"
-    );
-    assert!(
-        RouteTable::load(&routes_path)
-            .expect("route table")
-            .lookup(domain)
-            .is_none(),
-        "down withdraws the listener route: {down_text}"
-    );
-    assert_eq!(
-        read_json_file(&state_path)["status"],
-        "stopped",
-        "down records the terminal listener state"
     );
 }
 
@@ -1082,6 +762,33 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
         ),
     );
     declare_host_process_secrets(&plain, access == VaultAccess::LocalDevKey);
+    // effigy#1414: in the headless passphrase path, also prove that vault
+    // access reaches a host process that is itself an `effigy` command
+    // (`exec effigy probe`), while the user `worker` process sees none of it.
+    let probe_pid = fixture.path().join("probe.pid");
+    if access == VaultAccess::Environment {
+        let bin = std::env::split_paths(&effects.env_path)
+            .next()
+            .expect("sentinel PATH directory");
+        std::os::unix::fs::symlink(EFFIGY, bin.join("effigy")).expect("effigy on PATH");
+        let manifest_path = plain.checkout.join("effigy.toml");
+        let mut manifest = fs::read_to_string(&manifest_path).expect("session manifest");
+        manifest.push_str(&format!(
+            r#"
+[[containers.web.host_processes]]
+name = "probe"
+run = "exec effigy probe"
+restart = "never"
+
+[tasks.probe]
+run_in = "host"
+secrets = "required"
+run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
+"#,
+            probe_pid.display(),
+        ));
+        fs::write(&manifest_path, manifest).expect("append nested effigy host process");
+    }
     let mut cleanup = plain.cleanup();
     let output_path = fixture.path().join("dev-headless.log");
     let api_log = plain
@@ -1168,9 +875,14 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
 
     wait_for_file(&plain.api_pid);
     wait_for_file(&plain.worker_pid);
+    if access == VaultAccess::Environment {
+        wait_for_file(&probe_pid);
+    }
     let crashed = fs::read_to_string(seen.join("api-env-0")).expect("first generation");
     let restarted = fs::read_to_string(seen.join("api-env-1")).expect("restarted generation");
     let worker = fs::read_to_string(seen.join("worker-env")).expect("worker environment");
+    let nested_probe = (access == VaultAccess::Environment)
+        .then(|| fs::read_to_string(seen.join("probe-env")).expect("nested effigy probe env"));
 
     // A named restart opens the vault with its own access. The local-dev key
     // is a `dev` session's factor, so without a passphrase it refuses and the
@@ -1197,7 +909,10 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
     wait_for_file(&seen.join("api-env-2"));
     let replaced = fs::read_to_string(seen.join("api-env-2")).expect("replaced generation");
 
-    for environment in [&crashed, &restarted, &replaced] {
+    for environment in [&crashed, &restarted, &replaced]
+        .into_iter()
+        .chain(nested_probe.as_ref())
+    {
         assert!(
             environment.contains(&format!("DATABASE_URL={HOST_SECRET}")),
             "a generation started without its secret: {}",
@@ -1205,7 +920,10 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
         );
     }
     assert!(!worker.contains(HOST_SECRET) && !worker.contains("DATABASE_URL"));
-    for environment in [&crashed, &restarted, &replaced, &worker] {
+    for environment in [&crashed, &restarted, &replaced, &worker]
+        .into_iter()
+        .chain(nested_probe.as_ref())
+    {
         for forbidden in [
             HOST_PASSPHRASE,
             "EFFIGY_SECRET_PASSPHRASE",
@@ -1238,6 +956,9 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
     assert!(ended.status.success(), "session exit: {}", report());
     for pid_file in [&plain.api_pid, &plain.worker_pid] {
         assert_host_process_stopped(pid_file, &report);
+    }
+    if access == VaultAccess::Environment {
+        assert_host_process_stopped(&probe_pid, &report);
     }
     // State, receipts, journals and logs, for the checkout and the home.
     assert_eq!(

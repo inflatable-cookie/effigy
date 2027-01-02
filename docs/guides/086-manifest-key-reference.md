@@ -792,8 +792,8 @@ At `containers.<name>.secrets`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `delivery` | `"compose-env"` or `"runtime-files"` | How secrets reach the container: compose environment or runtime files. |
-| `runtime_dir` | string | Directory for runtime-file secret delivery. |
+| `delivery` | `"runtime-files"` | Container secrets use runtime files. The explicit `runtime-files` value is optional. |
+| `runtime_dir` | string | Container directory for runtime secret files. Defaults to `/run/effigy/secrets`. |
 | `source_for_deferrals` | boolean | Allow declared secret values as a source for deferred requests. |
 
 ## ContainerServiceConfig

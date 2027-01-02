@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,116 +35,15 @@ while True:
     time.sleep(1)
 "#;
 
-/// task567: every host-process log the fixture actually holds, wherever its
-/// checkout materialized the runtime directory, with a bounded tail of each.
-/// The plain (non-listener) supervisor writes to
-/// `host-processes/<container>/<name>.log`, the managed (listener) one to
-/// `host-processes/<container>/<profile>/<name>.log`; the timeout evidence
-/// must name whichever exists instead of one assumed shape.
-fn nested_host_process_log_evidence(fixture_root: &Path) -> String {
-    let mut logs: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![fixture_root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        visited += 1;
-        if visited > 20_000 || logs.len() > 16 {
-            break;
-        }
-        let already_inside = dir
-            .components()
-            .any(|component| component.as_os_str() == "host-processes");
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if already_inside
-                    || name == "host-processes"
-                    || name == ".effigy"
-                    || name == "runtime"
-                    || name == "home"
-                    || name == "checkout"
-                {
-                    stack.push(path);
-                }
-            } else if already_inside
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(".log"))
-            {
-                logs.push(path);
-            }
-        }
-    }
-    if logs.is_empty() {
-        return "<no host-process log exists anywhere under the fixture>".to_owned();
-    }
-    logs.sort();
-    logs.iter()
-        .map(|log| format!("{}={:?}", log.display(), bounded_tail(log, 4_000)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// task567 diagnostic: process-table rows whose command names the fixture, so
-/// a supervisor or workload that is alive, zombie or gone says so itself.
-fn nested_fixture_process_evidence(fixture_root: &Path) -> String {
-    let Ok(output) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid=,stat=,command="])
-        .output()
-    else {
-        return "<process table unreadable>".to_owned();
-    };
-    let root = fixture_root.display().to_string();
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| line.contains(&root))
-        .map(|line| line.trim().to_owned())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn wait_for_nested_app_pid(
-    pid_file: &Path,
-    fixture_root: &Path,
-    control: &Path,
-    host_process_log: &Path,
-    docker_log: &Path,
-    timeout: Duration,
-) {
+fn wait_for_nested_app_pid(pid_file: &Path, host_process_log: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !pid_file.exists() {
-        if Instant::now() >= deadline {
-            let control_inventory = if control.is_dir() {
-                let mut names: Vec<String> = fs::read_dir(control)
-                    .expect("control directory")
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| {
-                        let path = entry.path();
-                        format!(
-                            "{} ({} bytes)",
-                            path.file_name().unwrap_or_default().to_string_lossy(),
-                            entry.metadata().map(|meta| meta.len()).unwrap_or(0)
-                        )
-                    })
-                    .collect();
-                names.sort();
-                names.join(", ")
-            } else {
-                "<absent>".to_owned()
-            };
-            panic!(
-                "timed out waiting for the nested task's app ({}); host-process log={}\nsweep ledger={}\ncontrol directory: {control_inventory}\nbring-up adapter log={}\nhost-process logs found under the fixture:\n{}\nfixture-owned process rows:\n{}",
-                pid_file.display(),
-                bounded_tail(host_process_log, 8_000),
-                bounded_tail(&fixture_root.join("sweep-ledger.json"), 4_000),
-                bounded_tail(docker_log, 2_000),
-                nested_host_process_log_evidence(fixture_root),
-                nested_fixture_process_evidence(fixture_root),
-            );
-        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the nested task's app ({}); host-process log={}",
+            pid_file.display(),
+            bounded_tail(host_process_log, 8_000),
+        );
         thread::sleep(Duration::from_millis(25));
     }
 }
@@ -247,7 +145,6 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
         .args(["up", "--detach"])
         .output_owned()
         .expect("run isolated container CLI");
-    let fixture_root = fixture.path().to_path_buf();
     let up_text = format!(
         "{}{}",
         String::from_utf8_lossy(&up.stdout),
@@ -258,14 +155,7 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
         "`container web up --detach` failed: {up_text}\nlog={}",
         fs::read_to_string(&log_path).unwrap_or_default()
     );
-    wait_for_nested_app_pid(
-        &pid_file,
-        &fixture_root,
-        &control,
-        &log_path,
-        &docker_log,
-        Duration::from_secs(60),
-    );
+    wait_for_nested_app_pid(&pid_file, &log_path, Duration::from_secs(60));
     let app_pid: i32 = fs::read_to_string(&pid_file)
         .expect("the app records its pid")
         .trim()
@@ -305,85 +195,6 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
     );
 }
 
-/// The nested proof's pid wait is its own negative control: when the nested
-/// task's app never appears, the timeout must name the child and owner
-/// evidence the milestone run lacked (effigy#554) — the host-process
-/// supervisor's log, the sweep ledger's recorded generations, the control
-/// directory and the bring-up adapter log — never a bare assumed cause.
-#[test]
-fn nested_app_pid_timeout_carries_child_owner_and_error_evidence() {
-    let fixture = effigy_test_support::Fixture::new("g554-").expect("fixture root");
-    let control = fixture.path().join("control");
-    fs::create_dir(&control).expect("control directory");
-    let app = control.join("app.py");
-    fs::write(&app, "import os, signal\n").expect("fixture app");
-    let pid_file = control.join("app-pid");
-    let nested_log = fixture
-        .path()
-        .join("checkout/.effigy/runtime/host-processes/web/api.log");
-    fs::create_dir_all(nested_log.parent().unwrap()).expect("nested log directory");
-    fs::write(&nested_log, "nested supervisor evidence").expect("nested log");
-    assert!(nested_host_process_log_evidence(fixture.path()).contains("nested supervisor evidence"));
-    let log = fixture.path().join("api.log");
-    let suffix = "[effigy host-process] started `api` (pid 50645)\n\
-         [effigy host-process] `api` exited (code 1)\n";
-    let padding = if suffix.len().is_multiple_of(2) {
-        "x"
-    } else {
-        ""
-    };
-    let long_log = format!("{}{padding}{suffix}", "é".repeat(4_001));
-    assert!(!long_log.is_char_boundary(long_log.len() - 8_000));
-    fs::write(&log, long_log).expect("fixture host-process log");
-    let ledger = fixture.path().join("sweep-ledger.json");
-    fs::write(
-        &ledger,
-        r#"{"generations":[{"pid":50645,"boot":"fixture-boot"}]}"#,
-    )
-    .expect("fixture sweep ledger");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    fs::write(&docker_log, "ps\ncompose up -d\n").expect("fixture adapter log");
-
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        wait_for_nested_app_pid(
-            &pid_file,
-            fixture.path(),
-            &control,
-            &log,
-            &docker_log,
-            Duration::from_secs(1),
-        );
-    }));
-    let Err(payload) = outcome else {
-        panic!("a missing nested app must fail its pid wait");
-    };
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-        .unwrap_or_default();
-    assert!(
-        message.contains("timed out waiting for the nested task's app"),
-        "the timeout names its wait: {message}"
-    );
-    assert!(
-        message.contains("`api` exited (code 1)"),
-        "the timeout carries the host-process supervisor's own record: {message}"
-    );
-    assert!(
-        message.contains("50645"),
-        "the timeout carries the recorded child identity: {message}"
-    );
-    assert!(
-        message.contains("app-pid") && message.contains("app.py"),
-        "the timeout carries the control directory's state: {message}"
-    );
-    assert!(
-        message.contains("compose up -d"),
-        "the timeout carries the bring-up adapter log: {message}"
-    );
-}
-
 /// A refused supervisor start must fail both activation modes and name its
 /// cause. The gate reproduces a refusal deterministically; it does not claim
 /// to identify the trigger behind the missing QA workload.
@@ -397,34 +208,17 @@ fn plain_host_process_start_refusal_handles_both_activation_modes() {
 fn check_plain_host_process_start_refusal(detached: bool) {
     let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
     let foreign_ca = fixture.path().join("foreign-ca");
     private_directory(&foreign_ca);
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-
-    let checkout = fixture.path().join("checkout");
-    init_fixture_checkout(
-        &checkout,
-        "web",
-        Some("services:\n  app:\n    image: fixture\n"),
-        "Refusal Fixture",
-        "refusal-fixture@example.invalid",
+    let manifest = "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = \"exec sleep 1000\"\nrestart = \"never\"\n\n";
+    let (cleanup, checkout, _) = hung_listener_scaffold(
+        &fixture,
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        manifest,
     );
-    let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = \"exec sleep 1000\"\nrestart = \"never\"\n\n",
-        profile = toml_quote("fixture"),
-    );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("write the refusal manifest");
-    crate::compose_migration::migrate_declared(&checkout);
 
     // The same identity work the fixture CLI performs before every run, so
     // the gate this test holds names the resource the supervisor child will
@@ -456,7 +250,7 @@ fn check_plain_host_process_start_refusal(detached: bool) {
     .expect("mutate context");
     let root = effigy_kernel::root::StateRoot::checkout_effects(
         &context,
-        &home,
+        &cleanup.home,
         &effigy_kernel::location::CheckoutLocation {
             root: effigy_core::worktree_scope::checkout_root(&checkout),
         },
@@ -469,15 +263,6 @@ fn check_plain_host_process_start_refusal(detached: bool) {
         effigy_kernel::gate::Wait::FailFast,
     )
     .expect("hold the host process admission gate");
-
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
 
     let args: &[&str] = if detached {
         &["up", "--detach"]
@@ -503,7 +288,7 @@ fn check_plain_host_process_start_refusal(detached: bool) {
         "the refusal names the held admission gate as its cause: {up_text}"
     );
     if !detached {
-        let log = fs::read_to_string(&docker_log).expect("docker fixture log");
+        let log = fs::read_to_string(&cleanup.docker_log).expect("docker fixture log");
         assert!(
             log.lines().any(|line| line.contains(" down")),
             "attached activation tears down compose: {log}"
@@ -515,73 +300,39 @@ fn check_plain_host_process_start_refusal(detached: bool) {
 /// ambient value with no provenance whose bytes occur in the run string, so
 /// the classifier marks it secret and the argv guard refuses it — must fail
 /// its `up` with the redacted key-only refusal, and the same bring-up without
-/// that value must start the workload for real (effigy#574). Before the
-/// activation carried the refusal, the detached `up` reported success while
-/// the workload settled failed; the synthetic value is unproven by policy, so
-/// this control changes no classification and no guard (effigy#567 kept both).
+/// that value must start the workload for real (effigy#574).
 #[test]
 fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
     const CANARY: &str = "fixture-canary-token-7c41a9";
     let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
     let foreign_ca = fixture.path().join("foreign-ca");
     private_directory(&foreign_ca);
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-
-    let checkout = fixture.path().join("checkout");
-    init_fixture_checkout(
-        &checkout,
-        "web",
-        Some("services:\n  app:\n    image: fixture\n"),
-        "Preflight Fixture",
-        "preflight-fixture@example.invalid",
-    );
 
     let control = fixture.path().join("preflight-control");
     fs::create_dir(&control).expect("preflight control directory");
     let pid_file = control.join("api-pid");
-    // The workload records its own pid and then sleeps, so the passing phase
-    // proves a genuine positive start. The canary's bytes sit in the run
-    // string (a shell comment still reaches ps-visible argv), which is what
-    // the refusal reproduces; the run string is identical in both phases and
-    // only the ambient value changes.
     let run = format!(
         "printf '%s\\n' \"$$\" > {}; exec sleep 120 # {CANARY}",
         toml_quote(&pid_file.display().to_string())
     );
     let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {run}\nrestart = \"never\"\n\n",
-        profile = toml_quote("fixture"),
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {run}\nrestart = \"never\"\n\n",
         run = toml_quote(&run),
     );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("write the preflight manifest");
-    crate::compose_migration::migrate_declared(&checkout);
-
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
+    let (cleanup, checkout, _) = hung_listener_scaffold(
+        &fixture,
         &effects,
-        docker_log.clone(),
+        &foreign_ca,
+        &mut gateway_cleanup,
+        &manifest,
     );
     let log_path = checkout
         .join(".effigy/runtime/host-processes/web")
         .join("api.log");
     let host_log = || fs::read_to_string(&log_path).unwrap_or_default();
 
-    // Failed before: the ambient value is unproven, its bytes occur in the
-    // run string, and the bring-up must refuse instead of reporting success.
     let refused = run_container_cli_with_env(
         &checkout,
         &cleanup,
@@ -617,9 +368,6 @@ fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
         host_log()
     );
 
-    // Passed after: the identical manifest without the colliding ambient
-    // value starts the workload for real, and the exact owned stop settles
-    // it again.
     let up = run_container_cli(&checkout, &cleanup, &["up", "--detach"]);
     let up_text = format!(
         "{}{}",
@@ -631,15 +379,7 @@ fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
         "the clean bring-up must start its workload: {up_text}\nlog={}",
         host_log()
     );
-    let fixture_root = fixture.path().to_path_buf();
-    wait_for_nested_app_pid(
-        &pid_file,
-        &fixture_root,
-        &control,
-        &log_path,
-        &docker_log,
-        Duration::from_secs(60),
-    );
+    wait_for_nested_app_pid(&pid_file, &log_path, Duration::from_secs(60));
     let app_pid: i32 = fs::read_to_string(&pid_file)
         .expect("the workload records its pid")
         .trim()

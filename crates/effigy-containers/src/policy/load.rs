@@ -4,8 +4,8 @@ use effigy_manifest::{
     load_task_manifest_with_inspection, resolve_task_execution_binding_from_parts,
     ManifestContainerConfig, ManifestContainerDriver, ManifestContainerFsEventsConfig,
     ManifestContainerFsEventsMode, ManifestContainerFsEventsTable, ManifestContainerOnTaskExit,
-    ManifestContainerSecretDelivery, ManifestContainerShutdownMode, ManifestContainerStartup,
-    ManifestContainersConfig, ManifestTask, ManifestWorkspaceConfig, ResolvedTaskExecutionBinding,
+    ManifestContainerShutdownMode, ManifestContainerStartup, ManifestContainersConfig,
+    ManifestTask, ManifestWorkspaceConfig, ResolvedTaskExecutionBinding,
     ResolvedWorkspaceContainer, TASK_MANIFEST_FILE,
 };
 
@@ -593,6 +593,22 @@ fn build_effective_policy(
         None
     };
     let config = translated.as_ref().unwrap_or(config);
+    // When a checkout declares container-targeted keys, every named
+    // environment needs the runtime mount even without a [containers.*.secrets]
+    // table. Resolve this before rendering so workspace isolation sees the same
+    // mount as the secret writer.
+    let default_secret_config = (config.secrets.is_none()
+        && manifest.secrets.as_ref().is_some_and(|secrets| {
+            secrets.keys.values().any(|key| {
+                key.targets
+                    .contains(&effigy_manifest::ManifestSecretTarget::Containers)
+            })
+        }))
+    .then(|| ManifestContainerConfig {
+        secrets: Some(Default::default()),
+        ..config.clone()
+    });
+    let config = default_secret_config.as_ref().unwrap_or(config);
     let mut draft = super::render::Draft::default();
     draft.declarations(declarations)?;
     let driver = config.driver.unwrap_or(ManifestContainerDriver::Colima);
@@ -850,7 +866,7 @@ fn build_effective_policy(
     let data = config.data.as_ref().cloned().unwrap_or_default();
     let health = config.health.as_ref().cloned().unwrap_or_default();
     let lifecycle = config.lifecycle.as_ref();
-    let secrets = config.secrets.as_ref().cloned().unwrap_or_default();
+    let secrets = config.secrets.as_ref();
     let default_workspace_identity =
         default_workspace_identity_for_primary_service(config, &primary_service);
     let _ = containers;
@@ -891,14 +907,10 @@ fn build_effective_policy(
         pull_production_hook: data.pull_production,
         health_check: health.check,
         health_timeout_secs: health.timeout_secs.unwrap_or(DEFAULT_HEALTH_TIMEOUT_SECS),
-        secret_delivery: secrets
-            .delivery
-            .unwrap_or(ManifestContainerSecretDelivery::ComposeEnv),
-        secret_runtime_dir: secrets
-            .runtime_dir
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
-        source_secret_runtime_for_deferrals: secrets.source_for_deferrals.unwrap_or(false),
+        secret_runtime_dir: secrets.map(|config| config.runtime_dir().to_owned()),
+        source_secret_runtime_for_deferrals: secrets
+            .and_then(|config| config.source_for_deferrals)
+            .unwrap_or(false),
         workspace_user: workspace
             .and_then(|value| value.user.as_deref())
             .map(str::trim)

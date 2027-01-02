@@ -36,10 +36,23 @@ pub fn load_inline_workspace_container_policy(
         .join(synthetic_name);
     let mut draft = super::render::Draft::default();
     let manifest = repo_root.join("effigy.toml");
-    if manifest.is_file() {
+    let secret_runtime_dir = if manifest.is_file() {
         let loaded = effigy_manifest::load_task_manifest_with_inspection(&manifest)?;
         draft.declarations(&loaded.evaluation_order)?;
-    }
+        loaded
+            .manifest
+            .secrets
+            .as_ref()
+            .filter(|secrets| {
+                secrets.keys.values().any(|key| {
+                    key.targets
+                        .contains(&effigy_manifest::ManifestSecretTarget::Containers)
+                })
+            })
+            .map(|_| effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR)
+    } else {
+        None
+    };
     let compose_path = compose_dir.join("docker-compose.yml");
     let effective_workdir =
         resolve_inline_workspace_exec_working_dir(repo_root, synthetic_name, container, workdir)?;
@@ -48,10 +61,17 @@ pub fn load_inline_workspace_container_policy(
         .as_deref()
         .map(|mount| inline_workspace_compose_mount(repo_root, synthetic_name, mount))
         .transpose()?;
+    let secret_mount = secret_runtime_dir
+        .map(|target| {
+            let dir = crate::runtime_secret_stage_dir(repo_root, synthetic_name)?;
+            Ok::<_, ContainerPolicyError>(format!("{}:{target}:ro", dir.display()))
+        })
+        .transpose()?;
     let compose = render_inline_workspace_compose(
         image,
         effective_workdir.as_path(),
         volume_mount.as_deref(),
+        secret_mount.as_deref(),
     );
     draft.insert(compose_path.clone(), compose.into_bytes());
     let repo = repo_root
@@ -105,8 +125,7 @@ pub fn load_inline_workspace_container_policy(
         pull_production_hook: None,
         health_check: None,
         health_timeout_secs: DEFAULT_HEALTH_TIMEOUT_SECS,
-        secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
-        secret_runtime_dir: None,
+        secret_runtime_dir: secret_runtime_dir.map(str::to_owned),
         source_secret_runtime_for_deferrals: false,
         workspace_user: None,
         workspace_home: None,
@@ -266,6 +285,7 @@ fn render_inline_workspace_compose(
     image: &str,
     workdir: &Path,
     volume_mount: Option<&str>,
+    secret_mount: Option<&str>,
 ) -> String {
     let workdir = workdir.display().to_string();
     let mut out = String::new();
@@ -280,12 +300,14 @@ fn render_inline_workspace_compose(
     out.push_str("      - sh\n");
     out.push_str("      - -lc\n");
     out.push_str("      - while true; do sleep 3600; done\n");
-    if let Some(volume_mount) = volume_mount {
+    let mut mounts = volume_mount.into_iter().chain(secret_mount).peekable();
+    if mounts.peek().is_some() {
         out.push_str("    volumes:\n");
-        out.push_str(&format!(
-            "      - \"{}\"\n",
-            volume_mount.replace('"', "\\\"")
-        ));
+        for mount in mounts {
+            let mount =
+                serde_json::to_string(&mount.replace('$', "$$")).expect("serialize inline mount");
+            out.push_str(&format!("      - {mount}\n"));
+        }
     }
     out
 }

@@ -536,8 +536,7 @@ mod tests {
     use crate::runner::gateway_client::paths::set_test_gateway_home;
     use effigy_containers::EffectiveDnsRoute;
     use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerSecretDelivery, ManifestContainerShutdownMode,
-        ManifestContainerStartup,
+        ManifestContainerDriver, ManifestContainerShutdownMode, ManifestContainerStartup,
     };
     use std::fs;
     use std::net::TcpListener;
@@ -1148,7 +1147,6 @@ esac
             pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
-            secret_delivery: ManifestContainerSecretDelivery::ComposeEnv,
             secret_runtime_dir: None,
             source_secret_runtime_for_deferrals: false,
             workspace_user: None,

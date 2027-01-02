@@ -179,6 +179,13 @@ pub(super) fn ensure_shared_services_with_renders_observed(
             .count(Some((done, total)))
             .label("Starting shared service")
         });
+        effigy_containers::validate_secret_build_contexts(
+            &policy.repo_root,
+            policy,
+            std::slice::from_ref(&service.compose_file),
+            None,
+        )
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
         ContainerPhase::measure("compose_up", &service.project_name, || {
             run_shared_compose_capture(
                 workdir,

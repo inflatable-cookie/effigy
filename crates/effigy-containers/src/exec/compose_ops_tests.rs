@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -81,16 +82,14 @@ fn compose_up_refuses_expired_deadline_before_first_launch() {
         detached: true,
         ..Default::default()
     };
-    let error = run_compose_up_with_env_owner(
+    let error = run_compose_up(
         root,
         &policy,
         &request,
         "docker compose up",
-        &[],
         None,
         &mut |_| {},
         Some(Instant::now() - Duration::from_millis(5)),
-        None,
     )
     .expect_err("expired deadline must refuse before first launch");
 
@@ -145,16 +144,14 @@ esac
         detached: true,
         ..Default::default()
     };
-    let error = run_compose_up_with_env_owner(
+    let error = run_compose_up(
         root,
         &policy,
         &request,
         "docker compose up",
-        &[],
         None,
         &mut |_| {},
         Some(started + Duration::from_millis(1000)),
-        None,
     )
     .expect_err("expired deadline during conflict cleanup must refuse removal and retry");
 
@@ -230,16 +227,14 @@ esac
         detached: true,
         ..Default::default()
     };
-    let error = run_compose_up_with_env_owner(
+    let error = run_compose_up(
         root,
         &policy,
         &request,
         "docker compose up",
-        &[],
         None,
         &mut |_| {},
         Some(started + Duration::from_millis(1000)),
-        None,
     )
     .expect_err("expired deadline during conflict inspect must refuse stop, rm, and retry");
 
@@ -722,11 +717,9 @@ fn compose_down_timeout_through_barge_preserves_selected_environment_name() {
             grace_secs: None,
         },
         "docker compose down",
-        &[],
         None,
         &mut |_| {},
         Some(Instant::now() + Duration::from_millis(150)),
-        None,
     )
     .expect_err("timed-out compose down must surface deadline error");
 
@@ -784,11 +777,9 @@ fn compose_down_timeout_through_barge_for_inline_workspace_avoids_named_containe
             grace_secs: None,
         },
         "docker compose down",
-        &[],
         None,
         &mut |_| {},
         Some(Instant::now() + Duration::from_millis(150)),
-        None,
     )
     .expect_err("timed-out inline workspace compose down must surface deadline error");
 
@@ -851,7 +842,7 @@ esac
         unsafe { std::env::set_var("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy")) };
         let mut policy = crate::policy::model::test_policy(&root);
         policy.compose_files = vec![compose];
-        let result = run_compose_up_with_env_owner(
+        let result = run_compose_up(
             &root,
             &policy,
             &ComposeUpRequest {
@@ -859,10 +850,8 @@ esac
                 ..Default::default()
             },
             "docker compose up",
-            &[],
             None,
             &mut |_| {},
-            None,
             None,
         );
         unsafe {
@@ -898,18 +887,16 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
     fs::write(&original, "services:\n  app:\n    image: alpine\n").unwrap();
     fs::write(&override_file, "services:\n  app:\n    image: alpine\n").unwrap();
     let calls = root.join("calls.log");
-    let env_log = root.join("env.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' \"$EFFIGY_RECOVERY_SECRET\" >> '{}'\n",
-        calls.display(),
-        env_log.display()
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        calls.display()
     );
     let bin_dir = write_fake_docker(root, &script);
     let _guard = PathGuard::with_docker_bin(&bin_dir);
     let mut policy = crate::policy::model::test_policy(root);
     policy.compose_files = vec![original.clone()];
 
-    run_compose_up_with_env_owner(
+    run_compose_up(
         root,
         &policy,
         &ComposeUpRequest {
@@ -921,19 +908,13 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
             ..Default::default()
         },
         "docker compose recreate ephemeral port",
-        &[(
-            "EFFIGY_RECOVERY_SECRET".to_owned(),
-            OsString::from("kept-value"),
-        )],
         None,
         &mut |_| {},
-        None,
         None,
     )
     .expect("override compose up succeeds");
 
     let recorded = fs::read_to_string(&calls).unwrap();
-    let seen_env = fs::read_to_string(&env_log).unwrap();
     assert!(
         recorded.contains(&override_file.display().to_string()),
         "{recorded}"
@@ -948,7 +929,6 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
     );
     assert!(recorded.contains("--no-deps app"), "{recorded}");
     assert!(!recorded.contains("--force-recreate"), "{recorded}");
-    assert_eq!(seen_env.trim(), "kept-value", "{seen_env}");
 }
 
 #[test]
@@ -981,7 +961,7 @@ fn ordinary_compose_up_uses_persisted_ephemeral_port_recovery_and_down_clears_it
     // A later ordinary apply (e.g. Task, Rhai, Deferral, DataSeed, or
     // `container up`) passes `compose_files_override: None` and must still
     // use the recovered Compose file with the pinned host port.
-    run_compose_up_with_env_owner(
+    run_compose_up(
         root,
         &policy,
         &ComposeUpRequest {
@@ -990,10 +970,8 @@ fn ordinary_compose_up_uses_persisted_ephemeral_port_recovery_and_down_clears_it
             ..Default::default()
         },
         "docker compose up",
-        &[],
         None,
         &mut |_| {},
-        None,
         None,
     )
     .expect("ordinary compose up succeeds");

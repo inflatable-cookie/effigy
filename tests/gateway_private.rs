@@ -55,10 +55,3 @@ use time::OffsetDateTime;
 fn managed_listener_fixture_child() {
     support::run_managed_listener_fixture_child();
 }
-
-#[cfg(debug_assertions)]
-#[test]
-#[ignore = "failure actor; launched only by its fixture cleanup proof"]
-fn detached_gateway_failure_actor() {
-    lifecycle::run_detached_gateway_failure_actor();
-}

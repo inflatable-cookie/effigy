@@ -1,10 +1,9 @@
 use super::{
     activate_container_runtime_plan_for_task_using, candidate_host_mount_paths,
-    deliver_applied_runtime_secret_files_with, ensure_exec_container_running_with,
-    ensure_runtime_gateway_readiness_stage_using, ensure_runtime_running_stage,
-    prepare_host_bind_mount_dirs, run_runtime_compose_up_stage, run_runtime_prep_steps,
-    run_task_apply, runtime_activation_plan_from_request, runtime_activation_report_for_result,
-    validate_policy_runtime, ActivationRequest,
+    ensure_exec_container_running_with, ensure_runtime_gateway_readiness_stage_using,
+    ensure_runtime_running_stage, prepare_host_bind_mount_dirs, run_runtime_compose_up_stage,
+    run_runtime_prep_steps, run_task_apply, runtime_activation_plan_from_request,
+    runtime_activation_report_for_result, validate_policy_runtime, ActivationRequest,
 };
 use crate::runner::container_command::secret_env::ResolvedContainerSecretRuntime;
 use crate::runner::error::RunnerError;
@@ -50,7 +49,6 @@ pub(super) fn test_policy(compose_file: PathBuf) -> EffectiveContainerPolicy {
         pull_production_hook: None,
         health_check: None,
         health_timeout_secs: 60,
-        secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
         secret_runtime_dir: None,
         source_secret_runtime_for_deferrals: false,
         workspace_user: None,
@@ -455,9 +453,9 @@ fn runtime_compose_up_stage_runs_the_one_apply() {
     let policy = test_policy(PathBuf::from("docker-compose.yml"));
     let calls = Arc::new(Mutex::new(Vec::<(PathBuf, Vec<OsString>, String)>::new()));
 
-    run_runtime_compose_up_stage(repo_root, &policy, &[], {
+    run_runtime_compose_up_stage(repo_root, &policy, {
         let calls = Arc::clone(&calls);
-        move |repo_root, _policy, args, label, _env| {
+        move |repo_root, _policy, args, label| {
             calls.lock().expect("calls lock").push((
                 repo_root.to_path_buf(),
                 args.to_vec(),
@@ -484,9 +482,9 @@ fn runtime_compose_up_stage_propagates_a_compose_failure() {
     let policy = test_policy(PathBuf::from("docker-compose.yml"));
     let calls = Arc::new(Mutex::new(0usize));
 
-    let error = run_runtime_compose_up_stage(repo_root, &policy, &[], {
+    let error = run_runtime_compose_up_stage(repo_root, &policy, {
         let calls = Arc::clone(&calls);
-        move |_, _, _, _, _| {
+        move |_, _, _, _| {
             *calls.lock().expect("calls lock") += 1;
             Err(RunnerError::task_invocation("service `db` exited 1"))
         }
@@ -500,115 +498,154 @@ fn runtime_compose_up_stage_propagates_a_compose_failure() {
 }
 
 #[test]
-fn task_apply_stages_runtime_secrets_before_compose_and_preserves_failed_apply() {
-    use effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles;
+fn task_apply_stages_and_clears_runtime_secrets_before_compose_on_both_sources() {
     let repo = tempfile::tempdir().expect("checkout");
+    let home = tempfile::tempdir().expect("private Effigy home");
     let root = repo.path();
-    let mut policy = test_policy(root.join("compose.yml"));
-    policy.repo_root = root.to_path_buf();
-    policy.compose_source = EffectiveComposeSource::Generated;
-    policy.secret_delivery = RuntimeFiles;
-    let secret = || {
-        resolved_runtime(
-            vec![("TOKEN".to_owned(), OsString::from("startup-value"))],
-            RuntimeFiles,
-        )
-    };
-    let apply = |fail| {
-        run_task_apply(
-            root,
-            &policy,
-            false,
-            |_| Ok(Vec::new()),
-            |_, _| Ok(secret()),
-            |_, _, _, _, env| {
-                assert!(env.is_empty());
-                assert!(std::fs::read_to_string(
-                    root.join(".effigy/runtime/secrets/web/runtime.json")
+    fs::write(
+        root.join("effigy.toml"),
+        "[secrets]\nbackend = 'effigy-vault'\n[secrets.keys.token]\ntargets = ['containers']\n",
+    )
+    .unwrap();
+    effigy_containers::with_test_effigy_home(home.path(), || {
+        for (name, source) in [
+            ("web", EffectiveComposeSource::Generated),
+            ("inline", EffectiveComposeSource::Direct),
+        ] {
+            let dir = effigy_containers::runtime_secret_stage_dir(root, name).unwrap();
+            let policy = if source == EffectiveComposeSource::Direct {
+                effigy_containers::load_inline_workspace_container_policy(
+                    root,
+                    name,
+                    &effigy_manifest::ManifestInlineWorkspaceContainerConfig {
+                        image: Some("alpine:3.20".to_owned()),
+                        ..Default::default()
+                    },
+                    Some("/workspace"),
                 )
-                .unwrap()
-                .contains("startup-value"));
-                if fail {
-                    Err(RunnerError::task_invocation("compose failed"))
+                .expect("inline Compose render")
+            } else {
+                let mut policy = test_policy(root.join("compose.yml"));
+                policy.repo_root = root.to_path_buf();
+                policy.name = name.to_owned();
+                policy.compose_source = source;
+                policy.secret_runtime_dir =
+                    Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
+                policy
+            };
+            let apply = |populated, fail| {
+                let env = if populated {
+                    vec![("TOKEN".to_owned(), OsString::from("startup-value"))]
                 } else {
-                    Ok(())
-                }
-            },
-        )
-    };
-    apply(false).expect("apply");
-    assert!(root
-        .join(".effigy/runtime/secrets/web/runtime.env")
-        .exists());
-    apply(true).expect_err("failed apply");
-    assert!(root
-        .join(".effigy/runtime/secrets/web/runtime.json")
-        .exists());
+                    Vec::new()
+                };
+                run_task_apply(
+                    root,
+                    &policy,
+                    false,
+                    |_| Ok(Vec::new()),
+                    |_| Ok(resolved_runtime(env)),
+                    |_, policy, _, _| {
+                        if source == EffectiveComposeSource::Direct {
+                            let compose = policy.read_compose(&policy.compose_files[0]).unwrap();
+                            assert!(compose
+                                .contains(&format!("{}:/run/effigy/secrets:ro", dir.display())));
+                        }
+                        let env = fs::read_to_string(dir.join("runtime.env")).unwrap();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap())
+                                .unwrap();
+                        if populated {
+                            assert!(env.contains("startup-value"));
+                            assert_eq!(json["TOKEN"], "startup-value");
+                        } else {
+                            assert!(env.is_empty());
+                            assert_eq!(json, serde_json::json!({}));
+                        }
+                        if fail {
+                            Err(RunnerError::task_invocation("compose failed"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            };
+            apply(true, false).expect("startup sees the populated files");
+            apply(true, true).expect_err("failed apply still leaves a consistent pair");
+            apply(false, false).expect("startup sees the cleared files");
+            apply(true, false).expect("repopulate before removing the declaration");
+            let mut policy = policy;
+            policy.secret_runtime_dir = None;
+            crate::runner::container_command::secret_env::stage_container_secret_runtime(
+                root,
+                &policy,
+                &resolved_runtime(Vec::new()),
+            )
+            .expect("removing the last declaration clears the old bind source");
+            assert!(fs::read(dir.join("runtime.env")).unwrap().is_empty());
+            assert_eq!(fs::read_to_string(dir.join("runtime.json")).unwrap(), "{}");
+        }
+    });
 }
 
 #[test]
 fn task_apply_starts_shared_services_and_delivers_secrets_before_the_one_apply() {
-    let repo_root = temp_test_dir("task-apply-secrets");
-    let policy = test_policy(PathBuf::from("docker-compose.yml"));
-    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let home = tempfile::tempdir().expect("private Effigy home");
+    effigy_containers::with_test_effigy_home(home.path(), || {
+        let repo_root = temp_test_dir("task-apply-secrets");
+        let mut policy = test_policy(PathBuf::from("docker-compose.yml"));
+        policy.secret_runtime_dir =
+            Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let shared_order = Arc::clone(&order);
-    let secrets_order = Arc::clone(&order);
-    run_task_apply(
-        &repo_root,
-        &policy,
-        true,
-        move |_| {
-            shared_order
-                .lock()
-                .expect("order lock")
-                .push("shared".to_owned());
-            Ok(vec!["db [mariadb] -> host.docker.internal:49153".to_owned()])
-        },
-        move |_, _| {
-            secrets_order
-                .lock()
-                .expect("order lock")
-                .push("secrets".to_owned());
-            Ok(resolved_runtime(
-                vec![("DB_PASSWORD".to_owned(), OsString::from("from-the-vault"))],
-                effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
-            ))
-        },
-        {
-            let apply_order = Arc::clone(&order);
-            move |_, policy, args, label, env| {
-                apply_order
+        let shared_order = Arc::clone(&order);
+        let secrets_order = Arc::clone(&order);
+        run_task_apply(
+            &repo_root,
+            &policy,
+            true,
+            move |_| {
+                shared_order
                     .lock()
                     .expect("order lock")
-                    .push("apply".to_owned());
-                assert_eq!(label, "docker compose up");
-                let mut expected = effigy_containers::compose::compose_up_args(policy);
-                expected.push("--force-recreate".into());
-                assert_eq!(
-                    args, expected,
-                    "changed secret delivery recreates the stack"
-                );
-                assert_eq!(
-                    env,
-                    &[("DB_PASSWORD".to_owned(), OsString::from("from-the-vault"))],
-                    "the secret delivery reaches the apply"
-                );
-                Ok(())
-            }
-        },
-    )
-    .expect("the task apply succeeds");
+                    .push("shared".to_owned());
+                Ok(vec!["db [mariadb] -> host.docker.internal:49153".to_owned()])
+            },
+            move |_| {
+                secrets_order
+                    .lock()
+                    .expect("order lock")
+                    .push("secrets".to_owned());
+                Ok(resolved_runtime(vec![(
+                    "DB_PASSWORD".to_owned(),
+                    OsString::from("from-the-vault"),
+                )]))
+            },
+            {
+                let apply_order = Arc::clone(&order);
+                move |_, policy, args, label| {
+                    apply_order
+                        .lock()
+                        .expect("order lock")
+                        .push("apply".to_owned());
+                    assert_eq!(label, "docker compose up");
+                    assert_eq!(args, effigy_containers::compose::compose_up_args(policy));
+                    Ok(())
+                }
+            },
+        )
+        .expect("the task apply succeeds");
 
-    assert_eq!(
-        *order.lock().expect("order lock"),
-        vec![
-            "secrets".to_owned(),
-            "shared".to_owned(),
-            "apply".to_owned()
-        ],
-        "resolve secrets before starting any services"
-    );
+        assert_eq!(
+            *order.lock().expect("order lock"),
+            vec![
+                "secrets".to_owned(),
+                "shared".to_owned(),
+                "apply".to_owned()
+            ],
+            "resolve secrets before starting any services"
+        );
+    });
 }
 
 #[test]
@@ -1162,12 +1199,8 @@ fn activation_returns_the_published_snapshot_for_its_exec_caller() {
 // ------------------------------------------------- observed image platform
 
 /// One resolved delivery, as the real apply resolves it.
-fn resolved_runtime(
-    env: Vec<(String, OsString)>,
-    delivery: effigy_manifest::ManifestContainerSecretDelivery,
-) -> ResolvedContainerSecretRuntime {
+fn resolved_runtime(env: Vec<(String, OsString)>) -> ResolvedContainerSecretRuntime {
     ResolvedContainerSecretRuntime {
-        delivery,
         env: env
             .into_iter()
             .map(|(key, value)| {
@@ -1179,53 +1212,6 @@ fn resolved_runtime(
             .collect(),
         warnings: Vec::new(),
     }
-}
-
-/// A reused stack still receives the runtime files this session resolved: a
-/// direct `container up` outside a `dev` session cannot resolve the session's
-/// optional keys, so the apply's own values are what a borrowed stack must be
-/// given (effigy#1036).
-#[test]
-fn a_task_apply_delivers_runtime_files_it_resolved_and_never_writes_empty_ones() {
-    use effigy_manifest::ManifestContainerSecretDelivery::{
-        ComposeEnv as ComposeEnvDelivery, RuntimeFiles,
-    };
-
-    let delivered = std::cell::Cell::new(0usize);
-    let warnings = deliver_applied_runtime_secret_files_with(
-        &resolved_runtime(
-            vec![("MAILCHIMP_API_KEY".to_owned(), OsString::from("mc-value"))],
-            RuntimeFiles,
-        ),
-        |secrets| {
-            delivered.set(secrets.env.len());
-            Ok(vec!["a restart names MAILCHIMP_API_KEY".to_owned()])
-        },
-    )
-    .expect("a resolved runtime-file delivery writes");
-    assert_eq!(delivered.get(), 1, "the resolved key is delivered");
-    assert_eq!(
-        warnings,
-        vec!["a restart names MAILCHIMP_API_KEY".to_owned()],
-        "the delivery's refresh warnings reach its caller"
-    );
-
-    // An empty delivery is never written: the undelivered keys already warned,
-    // and an empty runtime file reads as "no secrets configured".
-    deliver_applied_runtime_secret_files_with(&resolved_runtime(Vec::new(), RuntimeFiles), |_| {
-        panic!("an empty runtime-file delivery must not write")
-    })
-    .expect("an empty delivery is not a failure");
-
-    // Compose-env delivery reaches the apply itself; there is nothing to write.
-    deliver_applied_runtime_secret_files_with(
-        &resolved_runtime(
-            vec![("DB_PASSWORD".to_owned(), OsString::from("value"))],
-            ComposeEnvDelivery,
-        ),
-        |_| panic!("a compose-env delivery has no runtime files"),
-    )
-    .expect("a compose-env delivery has nothing to write");
 }
 
 /// Exec preparation ensures the resolved backend, never Colima (effigy#1087).
@@ -1641,15 +1627,9 @@ exit 0
             prepared.compose_source,
             effigy_containers::EffectiveComposeSource::Generated
         );
-        assert_eq!(
-            prepared.secret_delivery,
-            effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
-        );
         let initial_secrets =
-            crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply(
-                &repo, &prepared,
-            )
-            .expect("initial secrets");
+            crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply(&repo)
+                .expect("initial secrets");
         crate::runner::container_command::secret_env::stage_container_secret_runtime(
             &repo,
             &prepared,
@@ -1715,11 +1695,15 @@ exit 0
     }
 
     fn secret_env_path(&self) -> PathBuf {
-        self.repo.join(".effigy/runtime/secrets/web/runtime.env")
+        effigy_containers::runtime_secret_stage_dir(&self.repo, "web")
+            .unwrap()
+            .join("runtime.env")
     }
 
     fn secret_json_path(&self) -> PathBuf {
-        self.repo.join(".effigy/runtime/secrets/web/runtime.json")
+        effigy_containers::runtime_secret_stage_dir(&self.repo, "web")
+            .unwrap()
+            .join("runtime.json")
     }
 }
 

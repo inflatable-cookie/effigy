@@ -516,10 +516,10 @@ pub struct ManifestContainerConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerSecretsConfig {
-    /// How secrets reach the container: compose environment or runtime files.
+    /// Container secrets use runtime files. The explicit `runtime-files` value is optional.
     #[serde(default)]
     pub delivery: Option<ManifestContainerSecretDelivery>,
-    /// Directory for runtime-file secret delivery.
+    /// Container directory for runtime secret files. Defaults to `/run/effigy/secrets`.
     #[serde(default)]
     pub runtime_dir: Option<String>,
     /// Allow declared secret values as a source for deferred requests.
@@ -527,11 +527,35 @@ pub struct ManifestContainerSecretsConfig {
     pub source_for_deferrals: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+impl ManifestContainerSecretsConfig {
+    pub fn runtime_dir(&self) -> &str {
+        self.runtime_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or(DEFAULT_CONTAINER_SECRET_RUNTIME_DIR)
+    }
+}
+
+pub const DEFAULT_CONTAINER_SECRET_RUNTIME_DIR: &str = "/run/effigy/secrets";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestContainerSecretDelivery {
-    ComposeEnv,
     RuntimeFiles,
+}
+
+impl<'de> serde::Deserialize<'de> for ManifestContainerSecretDelivery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        match value.as_str() {
+            "runtime-files" => Ok(Self::RuntimeFiles),
+            "compose-env" => Err(serde::de::Error::custom(
+                "container secret delivery `compose-env` was removed; use `delivery = \"runtime-files\"` or omit `delivery`",
+            )),
+            _ => Err(serde::de::Error::unknown_variant(&value, &["runtime-files"])),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]

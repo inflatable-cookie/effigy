@@ -138,8 +138,14 @@ fn validate_compose_backend_host_paths(
     let Some(shares) = colima_profile_shares(&policy.profile) else {
         return Ok(());
     };
+    let secret_stage = policy
+        .secret_runtime_dir
+        .as_ref()
+        .map(|_| crate::runtime_secret_stage_dir(repo_root, &policy.name))
+        .transpose()?;
     for path in std::iter::once(host_source)
         .chain(policy.compose_files.iter().map(std::path::PathBuf::as_path))
+        .chain(secret_stage.as_deref())
     {
         if shares.covers(path) {
             continue;
@@ -155,13 +161,6 @@ fn validate_compose_backend_host_paths(
         )));
     }
     Ok(())
-}
-
-/// Whether `profile` shares `path` into its VM, read from that profile's own
-/// `colima.yaml`. `None` means there is no profile text to judge, which is not
-/// the same as "not shared": nothing is guessed.
-pub(crate) fn colima_profile_covers(profile: &str, path: &Path) -> Option<bool> {
-    colima_profile_shares(profile).map(|shares| shares.covers(path))
 }
 
 /// The host paths one Colima profile shares into its VM.
@@ -1090,14 +1089,9 @@ mod tests {
         let checkout = profile.home().join("work/checkout");
         std::fs::create_dir_all(&checkout).expect("checkout");
         host_paths(&checkout).expect("the tilde mount expands to the profile home");
-        assert_eq!(
-            colima_profile_covers("effigy", &profile.home().join("projects/demo")),
-            Some(true)
-        );
-        assert_eq!(
-            colima_profile_covers("effigy", Path::new("/Volumes/Stash")),
-            Some(true)
-        );
+        let shares = colima_profile_shares("effigy").expect("profile shares");
+        assert!(shares.covers(&profile.home().join("projects/demo")));
+        assert!(shares.covers(Path::new("/Volumes/Stash")));
     }
 
     #[test]
@@ -1108,9 +1102,9 @@ mod tests {
         // realistic path outside this run's required /Volumes/Stash scratch.
         std::env::set_var("COLIMA_HOME", profile.home().join(".colima"));
         std::env::set_var("HOME", "/Users/colima-test-home");
-        assert_eq!(
-            colima_profile_covers("effigy", Path::new("/Users/colima-test-home")),
-            Some(false),
+        let shares = colima_profile_shares("effigy").expect("profile shares");
+        assert!(
+            !shares.covers(Path::new("/Users/colima-test-home")),
             "the explicit Stash mount must not imply the home share"
         );
     }

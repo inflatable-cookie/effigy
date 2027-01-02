@@ -44,6 +44,40 @@ fn contract_fixture_invalid_index_command_has_no_fixture_effects() {
 }
 
 #[test]
+fn contract_fixture_unknown_placeholder_is_refused_by_name() {
+    let repo = tempfile::tempdir().expect("repo");
+    let mut fixtures = super::ContractFixtures::new(repo.path());
+    let error = super::expand_contract_fixture_tokens(
+        "effigy tasks --repo <fixture_unknown_root>",
+        &mut fixtures,
+    )
+    .expect_err("unknown fixture placeholder must be refused");
+    assert!(
+        error.contains("unknown contract fixture placeholder `<fixture_unknown_root>`"),
+        "{error}"
+    );
+    assert!(fixtures.directories.is_empty());
+    assert!(!fixtures.execution_root.exists());
+}
+
+#[test]
+fn contract_fixture_unknown_placeholder_is_refused_before_known_fixture_setup() {
+    let repo = tempfile::tempdir().expect("repo");
+    let mut fixtures = super::ContractFixtures::new(repo.path());
+    let error = super::expand_contract_fixture_tokens(
+        "effigy tasks --repo <fixture_task_success> --other <fixture_unknown_root>",
+        &mut fixtures,
+    )
+    .expect_err("unknown fixture placeholder must be refused before setup");
+    assert!(
+        error.contains("unknown contract fixture placeholder `<fixture_unknown_root>`"),
+        "{error}"
+    );
+    assert!(fixtures.directories.is_empty());
+    assert!(!fixtures.execution_root.exists());
+}
+
+#[test]
 fn contract_fixture_all_constructor_roots_are_owned_without_relocating_inspection() {
     let repo = tempfile::tempdir().expect("repo");
     let mut fixtures = super::ContractFixtures::new(repo.path());

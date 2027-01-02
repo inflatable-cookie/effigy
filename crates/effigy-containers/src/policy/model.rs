@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use effigy_catalog::{volumes::ManagedVolume, CatalogError};
 use effigy_manifest::{
-    ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerSecretDelivery,
-    ManifestContainerShutdownMode, ManifestContainerStartup, ManifestError,
+    ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+    ManifestContainerStartup, ManifestError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,6 @@ pub struct EffectiveContainerPolicy {
     pub pull_production_hook: Option<String>,
     pub health_check: Option<String>,
     pub health_timeout_secs: u64,
-    pub secret_delivery: ManifestContainerSecretDelivery,
     pub secret_runtime_dir: Option<String>,
     pub source_secret_runtime_for_deferrals: bool,
     pub workspace_user: Option<String>,
@@ -370,8 +369,8 @@ impl std::error::Error for ContainerPolicyError {}
 #[cfg(test)]
 pub(crate) fn test_policy(repo_root: &std::path::Path) -> EffectiveContainerPolicy {
     use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerSecretDelivery,
-        ManifestContainerShutdownMode, ManifestContainerStartup,
+        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+        ManifestContainerStartup,
     };
 
     EffectiveContainerPolicy {
@@ -412,7 +411,6 @@ pub(crate) fn test_policy(repo_root: &std::path::Path) -> EffectiveContainerPoli
         pull_production_hook: None,
         health_check: None,
         health_timeout_secs: 60,
-        secret_delivery: ManifestContainerSecretDelivery::ComposeEnv,
         secret_runtime_dir: None,
         source_secret_runtime_for_deferrals: false,
         workspace_user: None,

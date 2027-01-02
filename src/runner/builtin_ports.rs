@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use effigy_builtin::{
     BuiltinContainerSuiteTarget, BuiltinError, BuiltinLockGuards, BuiltinRuntimePorts,
-    BuiltinTestChildEvidence, LockScope as BuiltinLockScope,
+    LockScope as BuiltinLockScope,
 };
 use effigy_cli::{DoctorArgs, TasksArgs};
 use effigy_manifest::LoadedCatalog;
@@ -294,24 +294,6 @@ impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
             label: label.to_owned(),
             attempt: None,
         })))
-    }
-
-    fn builtin_test_child_evidence_enabled(&self) -> bool {
-        #[cfg(test)]
-        {
-            crate::runner::owned_children::test_diagnostic_capture_active()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
-    fn record_builtin_test_child_evidence(&self, evidence: BuiltinTestChildEvidence) {
-        #[cfg(test)]
-        crate::runner::owned_children::record_builtin_test_child_evidence(evidence);
-        #[cfg(not(test))]
-        let _ = evidence;
     }
 
     fn acquire_scopes(

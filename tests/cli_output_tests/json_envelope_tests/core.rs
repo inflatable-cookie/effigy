@@ -1,86 +1,49 @@
 use super::*;
-use effigy_test_support::process::FixtureCommandExt;
+use crate::support::parse_stdout_json;
 
 #[test]
-fn cli_json_mode_tasks_wraps_tasks_payload() {
-    let root = temp_workspace("cli-json-tasks-success");
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.dev]\nrun = \"printf dev\"\n",
-    )
-    .expect("write manifest");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("tasks")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["command"]["kind"], "tasks");
-    assert_eq!(parsed["command"]["name"], "tasks");
-    assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1");
-}
-
-#[test]
-fn cli_json_mode_doctor_wraps_doctor_payload() {
-    let root = temp_workspace("cli-json-doctor-success");
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.health]\nrun = \"printf healthy\"\n",
-    )
-    .expect("write manifest");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("doctor")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["command"]["kind"], "doctor");
-    assert_eq!(parsed["command"]["name"], "doctor");
-    assert_eq!(parsed["result"]["schema"], "effigy.doctor.v1");
-}
-
-#[test]
-fn cli_json_mode_deps_wraps_read_only_status_payload() {
-    let root = temp_workspace("cli-json-deps-success");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .arg("deps")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["command"]["kind"], "deps");
-    assert_eq!(parsed["command"]["name"], "deps");
-    assert_eq!(parsed["result"]["schema"], "effigy.deps.status.v1");
-    assert_eq!(
-        parsed["result"]["repo_root"],
-        fs::canonicalize(&root).unwrap().display().to_string()
-    );
-    assert_eq!(parsed["result"]["links"], serde_json::json!([]));
+fn cli_json_mode_wraps_core_command_payloads() {
+    for (command, schema, manifest) in [
+        (
+            "tasks",
+            "effigy.tasks.v1",
+            Some("[tasks.dev]\nrun = 'printf dev'\n"),
+        ),
+        (
+            "doctor",
+            "effigy.doctor.v1",
+            Some("[tasks.health]\nrun = 'printf healthy'\n"),
+        ),
+        ("deps", "effigy.deps.status.v1", None),
+    ] {
+        let root = temp_workspace(&format!("cli-json-{command}"));
+        if let Some(manifest) = manifest {
+            fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
+        }
+        let repo = root.to_str().unwrap();
+        let args = if command == "deps" {
+            ["--repo", repo, "--json", command]
+        } else {
+            ["--json", command, "--repo", repo]
+        };
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output_owned()
+            .expect("run effigy");
+        assert!(output.status.success(), "{command}: {output:?}");
+        let json = parse_stdout_json(&output);
+        assert_eq!(json["schema"], "effigy.command.v1", "{command}");
+        assert_eq!(json["ok"], true, "{command}");
+        assert_eq!(json["command"]["kind"], command);
+        assert_eq!(json["command"]["name"], command);
+        assert_eq!(json["result"]["schema"], schema);
+        if command == "deps" {
+            assert_eq!(
+                json["result"]["repo_root"],
+                fs::canonicalize(&root).unwrap().display().to_string()
+            );
+            assert_eq!(json["result"]["links"], serde_json::json!([]));
+        }
+    }
 }

@@ -15,12 +15,12 @@ const LIVE_KEY: &str = "synthetic-live-key-value";
 #[test]
 fn mixed_stack_starts_and_ensures_without_a_missing_or_locked_vault() {
     for locked in [false, true] {
-        for (args, delivery) in [
-            (&["container", "stack", "up", "--detach"][..], "compose-env"),
-            (&["probe"][..], "runtime-files"),
+        for args in [
+            &["container", "stack", "up", "--detach"][..],
+            &["probe"][..],
         ] {
             let fixture = StackFixture::new();
-            fixture.manifest("['tasks']", delivery);
+            fixture.manifest("['tasks']", "");
             if locked {
                 fixture.vault(&[("jwt", JWT)]);
             }
@@ -38,7 +38,7 @@ fn mixed_stack_starts_and_ensures_without_a_missing_or_locked_vault() {
 #[test]
 fn managed_apps_refuse_without_the_vault_and_deliver_only_at_exec() {
     let fixture = StackFixture::new();
-    fixture.manifest("['tasks']", "compose-env");
+    fixture.manifest("['tasks']", "");
     let args = ["apps", "--headless"];
 
     let missing = fixture.refusal(&fixture.run(&args, false));
@@ -93,7 +93,7 @@ fn managed_apps_refuse_without_the_vault_and_deliver_only_at_exec() {
 #[test]
 fn managed_container_pane_logs_stream_live_and_survive_stop() {
     let fixture = StackFixture::new();
-    fixture.manifest("['tasks']", "compose-env");
+    fixture.manifest("['tasks']", "");
     let manifest = fs::read_to_string(fixture.root.join("effigy.toml"))
         .unwrap()
         .replace("secrets = 'required'", "")
@@ -230,7 +230,7 @@ fn mixed_retarget_refuses_even_with_another_deliverable_container_key() {
 }
 
 #[test]
-fn unchanged_optional_container_key_keeps_staged_files_while_locked() {
+fn unchanged_optional_container_key_clears_staged_files_while_locked() {
     let fixture = StackFixture::new();
     let up = ["container", "stack", "up", "--detach"];
     fixture.manifest_with_requirement("['containers']", "runtime-files", false);
@@ -242,8 +242,13 @@ fn unchanged_optional_container_key_keeps_staged_files_while_locked() {
         let message = fixture.success(&fixture.run(args, false));
         assert!(message.contains("container secret `jwt` was not delivered"));
         assert!(message.contains("the vault is locked"));
-        // The identity marker may be refreshed on a successful apply.
-        assert!(fixture.staged_files()[1..] == before[1..]);
+        assert!(fs::read(fixture.runtime_dir().join("runtime.env"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fs::read_to_string(fixture.runtime_dir().join("runtime.json")).unwrap(),
+            "{}"
+        );
     }
 }
 
@@ -263,9 +268,20 @@ fn retarget_refuses_when_only_the_staged_env_file_remains() {
 }
 
 #[test]
+fn explicit_compose_env_is_refused_on_manifest_load() {
+    let fixture = StackFixture::new();
+    fixture.manifest("['containers']", "compose-env");
+
+    let message = fixture.refusal(&fixture.run(&["container", "stack", "up", "--detach"], false));
+    assert!(message.contains("`compose-env` was removed"), "{message}");
+    assert!(message.contains("runtime-files"), "{message}");
+    assert_eq!(fixture.compose_ups(), 0);
+}
+
+#[test]
 fn explicit_up_rejects_the_retired_field_before_delivery() {
     let fixture = StackFixture::new();
-    fixture.manifest("['tasks', 'containers']", "compose-env");
+    fixture.manifest("['tasks', 'containers']", "");
     let path = fixture.root.join("effigy.toml");
     let manifest = fs::read_to_string(&path).unwrap().replace(
         "required = true",
@@ -526,6 +542,11 @@ impl StackFixture {
     }
 
     fn manifest_with_requirement(&self, targets: &str, delivery: &str, required: bool) {
+        let delivery = if delivery.is_empty() {
+            String::new()
+        } else {
+            format!("[containers.stack.secrets]\ndelivery = '{delivery}'")
+        };
         fs::write(
             self.root.join("effigy.toml"),
             format!(
@@ -548,9 +569,7 @@ working_dir = '/workspace'
 catalog = 'fixture-workspace'
 [containers.stack.services.db]
 catalog = 'fixture-db'
-[containers.stack.secrets]
-delivery = '{delivery}'
-runtime_dir = '/run/effigy/secrets'
+{delivery}
 
 [systems]
 default = 'fixture'
@@ -687,7 +706,9 @@ concurrent = [
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.root.join(".effigy/runtime/secrets/stack")
+        effigy_containers::with_test_effigy_home(&self.home.path().join(".effigy"), || {
+            effigy_containers::runtime_secret_stage_dir(&self.root, "stack").unwrap()
+        })
     }
 
     fn staged_files(&self) -> [Option<(u64, Vec<u8>)>; 3] {

@@ -73,7 +73,6 @@ impl Recorder {
     /// The guard refused before the wrapped command ran, and its message names
     /// each package that needs a `-p` (and never a package already scoped).
     fn assert_refused(&self, args: &[&str], needs: &[&str], not_needed: &[&str]) {
-        let _ = fs::remove_file(&self.argv);
         let output = self.run(args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
@@ -95,167 +94,91 @@ impl Recorder {
 }
 
 #[test]
-fn unscoped_single_package_filter_is_refused() {
-    Recorder::new().assert_refused(
+fn only_scoped_package_filters_reach_nextest() {
+    const CONTAINERS: &[&str] = &["effigy-containers"];
+    const ROOT: &[&str] = &["effigy"];
+    const FILTER: &str = "package(effigy-containers)";
+    const INTERSECTION: &str = "package(effigy-containers) & test(signal_terminated)";
+    const UNION: &str = "package(effigy) | package(effigy-containers)";
+    const REGEX: &str = "package(/containers/)";
+    type Refusal = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+
+    let refused: &[Refusal] = &[
+        (&["--locked", "--lib", "-E", INTERSECTION], CONTAINERS, &[]),
+        (
+            &[
+                "--lib",
+                "-E",
+                "package(effigy-containers) | test(secrets_tests::)",
+            ],
+            CONTAINERS,
+            &[],
+        ),
+        (&["-Epackage(effigy-containers)"], CONTAINERS, &[]),
+        (&["--filterset=package(effigy-containers)"], CONTAINERS, &[]),
+        (&["-p", "effigy", "--lib", "-E", UNION], CONTAINERS, ROOT),
+        (&["-E", REGEX], &[], &[]),
+        (&["-p", "effigy-containers", "-E", REGEX], &[], &[]),
+        (
+            &["-E", "package (effigy-containers) | test(secrets_tests::)"],
+            CONTAINERS,
+            &[],
+        ),
+        (
+            &["-E", "package\t(effigy-containers) | test(secrets_tests::)"],
+            CONTAINERS,
+            &[],
+        ),
+        (
+            &["-E", "package\n(effigy-containers) | test(secrets_tests::)"],
+            CONTAINERS,
+            &[],
+        ),
+        (
+            &[
+                "-p",
+                "effigy",
+                "-E",
+                "package (effigy) | package (effigy-containers)",
+            ],
+            CONTAINERS,
+            ROOT,
+        ),
+    ];
+    for &(args, needs, not_needed) in refused {
+        Recorder::new().assert_refused(args, needs, not_needed);
+    }
+
+    let allowed: &[&[&str]] = &[
+        &["-p", "effigy-containers", "--lib", "-E", INTERSECTION],
         &[
-            "--locked",
-            "--lib",
-            "-E",
-            "package(effigy-containers) & test(signal_terminated)",
+            "-peffigy-containers",
+            "--filterset=package(effigy-containers)",
         ],
-        &["effigy-containers"],
-        &[],
-    );
-}
-
-#[test]
-fn unscoped_union_with_a_root_test_is_refused() {
-    Recorder::new().assert_refused(
-        &[
-            "--lib",
-            "-E",
-            "package(effigy-containers) | test(secrets_tests::)",
-        ],
-        &["effigy-containers"],
-        &[],
-    );
-}
-
-#[test]
-fn unscoped_attached_and_long_filterset_forms_are_refused() {
-    let recorder = Recorder::new();
-    recorder.assert_refused(
-        &["-Epackage(effigy-containers)"],
-        &["effigy-containers"],
-        &[],
-    );
-    recorder.assert_refused(
-        &["--filterset=package(effigy-containers)"],
-        &["effigy-containers"],
-        &[],
-    );
-}
-
-#[test]
-fn explicit_package_scope_runs_the_filter_unchanged() {
-    Recorder::new().assert_runs(&[
-        "-p",
-        "effigy-containers",
-        "--lib",
-        "-E",
-        "package(effigy-containers) & test(signal_terminated)",
-    ]);
-}
-
-#[test]
-fn explicit_scope_in_attached_forms_runs_the_filter() {
-    let recorder = Recorder::new();
-    recorder.assert_runs(&[
-        "-peffigy-containers",
-        "--filterset=package(effigy-containers)",
-    ]);
-    recorder.assert_runs(&[
-        "--package=effigy-containers",
-        "-E",
-        "package(effigy-containers)",
-    ]);
-}
-
-#[test]
-fn mixed_union_needs_a_scope_for_each_named_package() {
-    Recorder::new().assert_refused(
+        &["--package=effigy-containers", "-E", FILTER],
         &[
             "-p",
             "effigy",
+            "-p",
+            "effigy-containers",
             "--lib",
             "-E",
-            "package(effigy) | package(effigy-containers)",
+            "package(effigy) | package(effigy-containers) | test(secrets_tests::)",
         ],
-        &["effigy-containers"],
-        &["effigy"],
-    );
-}
-
-#[test]
-fn union_with_every_named_package_scoped_runs() {
-    Recorder::new().assert_runs(&[
-        "-p",
-        "effigy",
-        "-p",
-        "effigy-containers",
-        "--lib",
-        "-E",
-        "package(effigy) | package(effigy-containers) | test(secrets_tests::)",
-    ]);
-}
-
-#[test]
-fn workspace_scope_runs_any_package_filter() {
-    Recorder::new().assert_runs(&["--workspace", "--lib", "-E", "package(effigy-containers)"]);
-}
-
-#[test]
-fn ordinary_filters_run_unchanged() {
-    let recorder = Recorder::new();
-    recorder.assert_runs(&["--lib", "-E", "test(signal_terminated)"]);
-    recorder.assert_runs(&["api"]);
-}
-
-#[test]
-fn arguments_after_the_separator_are_not_package_scope() {
-    Recorder::new().assert_runs(&["--lib", "--", "-E", "package(effigy-containers)"]);
-}
-
-#[test]
-fn regex_package_filter_needs_workspace() {
-    let recorder = Recorder::new();
-    recorder.assert_refused(&["-E", "package(/containers/)"], &[], &[]);
-    recorder.assert_refused(
-        &["-p", "effigy-containers", "-E", "package(/containers/)"],
-        &[],
-        &[],
-    );
-    recorder.assert_runs(&["--workspace", "-E", "package(/containers/)"]);
-}
-
-#[test]
-fn whitespace_between_package_and_its_parenthesis_is_refused() {
-    let recorder = Recorder::new();
-    recorder.assert_refused(
-        &["-E", "package (effigy-containers) | test(secrets_tests::)"],
-        &["effigy-containers"],
-        &[],
-    );
-    recorder.assert_refused(
-        &["-E", "package\t(effigy-containers) | test(secrets_tests::)"],
-        &["effigy-containers"],
-        &[],
-    );
-    recorder.assert_refused(
-        &["-E", "package\n(effigy-containers) | test(secrets_tests::)"],
-        &["effigy-containers"],
-        &[],
-    );
-    recorder.assert_refused(
-        &[
-            "-p",
-            "effigy",
-            "-E",
-            "package (effigy) | package (effigy-containers)",
-        ],
-        &["effigy-containers"],
-        &["effigy"],
-    );
-}
-
-#[test]
-fn equals_attached_package_scope_runs_the_filter() {
-    Recorder::new().assert_runs(&[
-        "-p=effigy-containers",
-        "--lib",
-        "-E",
-        "package(effigy-containers)",
-    ]);
+        &["--workspace", "--lib", "-E", FILTER],
+        &["--lib", "-E", "test(signal_terminated)"],
+        &["api"],
+        &["--lib", "--", "-E", FILTER],
+        &["--workspace", "-E", REGEX],
+        &["-p=effigy-containers", "--lib", "-E", FILTER],
+    ];
+    for args in allowed {
+        Recorder::new().assert_runs(args);
+    }
 }
 
 #[test]

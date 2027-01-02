@@ -890,14 +890,14 @@ impl<'r> EnvRun<'r> {
         })
     }
 
-    /// Journal one Compose apply under the environment permit, then run it
-    /// using this owner's effect context and deadline.
-    pub(super) fn apply_owned(
+    /// Journal one Compose apply under the environment permit and use the
+    /// earlier of the owner's deadline and the backend deadline.
+    pub(super) fn apply_backend(
         &mut self,
         selection: &BackendSelection,
         project: &str,
         deadline: Instant,
-        apply: impl FnOnce(&mut Run<'_>, &EffectContext, Instant) -> Result<(), BackendError>,
+        apply: impl FnOnce(Instant) -> Result<(), BackendError>,
     ) -> Result<(), EnvError> {
         let deadline = match self.cx.operation().deadline() {
             Deadline::At(original) => deadline.min(original),
@@ -950,8 +950,7 @@ impl<'r> EnvRun<'r> {
         let outcome = match fault("EnvBackendBefore") {
             Err(error) => Err(BackendError::NotStarted(error.to_string())),
             Ok(()) => {
-                let effect = self.cx.child_until(deadline);
-                let outcome = apply(&mut self.run, &effect, deadline);
+                let outcome = apply(deadline);
                 match (outcome, fault("EnvBackendAfter")) {
                     (Ok(()), Err(error)) => Err(BackendError::Uncertain(error.to_string())),
                     (outcome, _) => outcome,
@@ -1621,11 +1620,11 @@ mod tests {
             matches!(&holders, Observed::Verified(rows, _) if rows.len() == 1),
             "{holders:?}"
         );
-        let refused = run.apply_owned(
+        let refused = run.apply_backend(
             &super::super::tests::selection(),
             PROJECT,
             Instant::now() + RUN_BUDGET,
-            |_, _, _| panic!("a refused transition never reaches the backend"),
+            |_| panic!("a refused transition never reaches the backend"),
         );
         assert!(
             matches!(refused, Err(EnvError::HeldBy { .. })),

@@ -254,7 +254,20 @@ impl Running {
         if let Some(pending) = super::pending_stop(&run.target().label) {
             return Ok(stopped(pending));
         }
-        let mut env = environment(command.cwd, command.env)?;
+        let mut overrides = command.env;
+        if argv.is_none() && !shell_executable_is_set(&overrides) {
+            if let Ok(mut resolved) =
+                effigy_core::effigy_invocation::resolve_effigy_invocation_argv()
+            {
+                if let Some(executable) = resolved.drain(..).next() {
+                    overrides.push((
+                        "EFFIGY_EXECUTABLE".to_owned(),
+                        EnvOverride::Plain(executable),
+                    ));
+                }
+            }
+        }
+        let mut env = environment(command.cwd, overrides)?;
         effigy_core::run_deadline::note_phase(effigy_core::run_deadline::Phase::Workload);
         let grant = if effigy_child {
             crate::runner::secret_session::take_child_grant()
@@ -607,6 +620,15 @@ pub(in crate::runner) fn spawn_environment(
     cwd: &Path,
 ) -> Result<BTreeMap<OsString, EnvValue>, RunnerError> {
     environment(cwd, Vec::new())
+}
+
+fn shell_executable_is_set(overrides: &[(String, EnvOverride)]) -> bool {
+    overrides.iter().any(|(key, _)| key == "EFFIGY_EXECUTABLE")
+        || super::spawn_env::entries()
+            .iter()
+            .any(|(key, _)| key == "EFFIGY_EXECUTABLE")
+        || std::env::var_os("EFFIGY_EXECUTABLE")
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
 }
 
 pub(in crate::runner) fn environment(

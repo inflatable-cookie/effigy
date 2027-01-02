@@ -4,7 +4,7 @@
 //! writer of its journal; dropping it releases liveness, never claims cleanup.
 mod acknowledge;
 mod aliases;
-pub use acknowledge::{acknowledge_residue, AcknowledgeOutcome, SkippedInterpolationCleanup};
+pub use acknowledge::{acknowledge_residue, AcknowledgeOutcome};
 mod attachments;
 mod children;
 mod facts;
@@ -381,8 +381,6 @@ pub struct Run<'a> {
     checkout_custody: Option<checkout_custody::CheckoutCustody>,
     ancestor_closure: Option<crate::closure::ClosurePin>,
     closed_effects: Option<Vec<Effect>>,
-    prelaunch_interpolations:
-        Vec<std::sync::Arc<std::sync::Mutex<crate::interpolation::PrelaunchInterpolation>>>,
     processes: std::collections::BTreeMap<
         i64,
         std::sync::Arc<std::sync::Mutex<crate::custody::ProcessCore>>,
@@ -534,7 +532,6 @@ impl<'a> Run<'a> {
                 machine_startup: None,
                 checkout_custody: None,
                 ancestor_closure: None,
-                prelaunch_interpolations: Default::default(),
                 processes: Default::default(),
             };
             previous.settle_recovering(&cleanup, adapter, None)?;
@@ -590,7 +587,6 @@ impl<'a> Run<'a> {
             machine_startup: planned.map(|_| machine::Startup::default()),
             checkout_custody: None,
             ancestor_closure: None,
-            prelaunch_interpolations: Default::default(),
             processes: Default::default(),
         };
         admitted_fault?;
@@ -659,98 +655,6 @@ impl<'a> Run<'a> {
     }
     pub(crate) fn intend_process(&mut self, spec: EffectSpec) -> Result<EffectTicket, RunError> {
         self.intend_inner(spec)
-    }
-    pub(crate) fn retain_prelaunch_interpolation(
-        &mut self,
-        file: crate::interpolation::RetainedInterpolation,
-    ) -> Result<
-        std::sync::Arc<std::sync::Mutex<crate::interpolation::PrelaunchInterpolation>>,
-        RunError,
-    > {
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::interpolation::PrelaunchInterpolation {
-                file: Some(file),
-                fork_attempted: false,
-                sequence: None,
-                hold_attempted: false,
-            },
-        ));
-        // Even an ambiguous intent write must not drop the exact descriptions.
-        self.prelaunch_interpolations.push(slot.clone());
-        let spec = EffectSpec {
-            target: self.owner.clone(),
-            kind: crate::custody::KIND.into(),
-            payload: serde_json::json!({"interpolation_prelaunch_v1": true}),
-            settlement: Settlement::Release(Value::Null),
-            required: false,
-        };
-        let published = (|| {
-            self.can_effect()?;
-            crate::fault_point!(IntendBefore)?;
-            // Commit the explicit pending envelope with its intent. An old
-            // process reader must never observe a committed receipt-less row
-            // and infer that its barrier could not have opened.
-            let sequence = self.store.transaction(
-                &self.cx.child(std::time::Duration::from_secs(30)),
-                |txn| {
-                    journal::check_fence(txn.conn(), &self.owner)?;
-                    let sequence = journal::insert_effect(txn, self.id, &spec)?;
-                    journal::write_effect(
-                        txn,
-                        self.id,
-                        sequence,
-                        EffectState::Applied,
-                        Some(&serde_json::json!({"interpolation_pending_v1": true})),
-                        None,
-                    )?;
-                    Ok::<_, RunError>(sequence)
-                },
-            )?;
-            slot.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sequence = Some(sequence);
-            crate::fault_point!(IntendAfter)?;
-            Ok::<_, RunError>(())
-        })();
-        if published.is_err() {
-            self.poisoned = true;
-        }
-        published?;
-        Ok(slot)
-    }
-    pub(crate) fn complete_prelaunch_interpolation(
-        &mut self,
-        sequence: i64,
-    ) -> Result<(), RunError> {
-        self.store.transaction(&self.cx, |txn| {
-            check_workspace_fence(txn.conn(), &self.owner)?;
-            journal::write_effect(txn, self.id, sequence, EffectState::Released, None, None)
-        })
-    }
-    fn cleanup_prelaunch_interpolations(&mut self) -> Result<(), RunError> {
-        for slot in self.prelaunch_interpolations.clone() {
-            let mut slot = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.file.is_some() && slot.fork_attempted {
-                return Err(RunError::unavailable(
-                    "interpolation prelaunch fork state remains Unknown",
-                ));
-            }
-            if let Some(file) = slot.file.as_mut() {
-                file.cleanup_before_fork().map_err(|_| {
-                    RunError::unavailable("unlaunched interpolation cleanup remains Unknown")
-                })?;
-                if slot.hold_attempted {
-                    let sequence = slot
-                        .sequence
-                        .ok_or_else(|| RunError::unavailable("prelaunch sequence unavailable"))?;
-                    self.release_prelaunch_interpolation(sequence)?;
-                }
-                slot.file = None;
-            }
-        }
-        Ok(())
     }
     pub(crate) fn retain_process(
         &mut self,

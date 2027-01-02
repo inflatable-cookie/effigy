@@ -448,24 +448,64 @@ impl Drop for ForegroundRun {
         // Owner custody remains if the guard died. A guard retains the locks
         // if the owner cannot finish; neither case permits numeric replay.
         if let Ok(cleanup) = self.cx.operation().cleanup(Duration::from_secs(60)) {
+            let mut effects_complete = true;
+            let effects = self.record.effects().to_vec();
+            for effect in effects.iter().rev() {
+                if effect.state.terminal() {
+                    effects_complete &= effect.state == EffectState::Released;
+                    continue;
+                }
+                if cleanup
+                    .operation()
+                    .check("foreground drop settlement")
+                    .is_err()
+                {
+                    effects_complete = false;
+                    break;
+                }
+                let live = self.processes.remove(&effect.sequence);
+                let (state, reason) =
+                    crate::custody::settle_effect(effect, live, &cleanup, crate::signal::escalated);
+                if self
+                    .record
+                    .settle_effect(effect.sequence, state, reason)
+                    .is_err()
+                    || state != EffectState::Released
+                {
+                    effects_complete = false;
+                }
+            }
             for core in self.processes.values().rev() {
-                core.lock()
+                let report = core
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .stop(&cleanup);
-            }
-            if let Some(mut guard) = self.guard.take() {
-                let no_effects_or_children = self.record.effects().is_empty()
-                    && self.processes.is_empty()
-                    && self.children.iter().all(|child| {
-                        child
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .is_some()
-                    });
-                if !no_effects_or_children || guard.close_without_terminal_record(&cleanup).is_err()
-                {
-                    guard.abandon();
+                if !report.residue.is_empty() {
+                    effects_complete = false;
                 }
+            }
+            let descendants_closed = self.children.iter().all(|child| {
+                child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            });
+            let custody_closed = match self.guard.take() {
+                Some(mut guard) => {
+                    if effects_complete
+                        && descendants_closed
+                        && guard.close_without_terminal_record(&cleanup).is_ok()
+                    {
+                        true
+                    } else {
+                        guard.abandon();
+                        false
+                    }
+                }
+                None => true,
+            };
+            if custody_closed && effects_complete && descendants_closed {
+                self._gate.release_closed_custody();
             }
         }
     }

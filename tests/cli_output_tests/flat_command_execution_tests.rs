@@ -31,181 +31,78 @@ fn assert_json_has_no_warnings(payload: &Value) {
 }
 
 #[test]
-fn former_namespace_words_run_same_named_manifest_tasks_with_their_args() {
-    let root = temp_workspace("flat-namespace-tasks");
-    let mut manifest = String::from("[tasks]\n");
-    for word in ["local", "repo", "deliver", "extend", "admin"] {
+fn flat_selectors_keep_manifest_precedence_and_arguments() {
+    let root = temp_workspace("flat-selectors");
+    let former_groups = ["local", "repo", "deliver", "extend", "admin"];
+    let mut manifest = String::from(
+        r#"
+[catalog.members]
+admin = "sub"
+
+[tasks]
+docs = "printf REPO-DOCS-TASK"
+fmt = "printf 'repo-fmt:%s\n' {args}"
+"#,
+    );
+    for word in former_groups {
         manifest.push_str(&format!(
             "{word} = \"printf '{word}-TASK args=%s\\n' {{args}}\"\n"
         ));
     }
     fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
-
-    for word in ["local", "repo", "deliver", "extend", "admin"] {
-        let output = run_cli_command(&root, &[word, "extra", "args"]);
-        assert!(output.status.success(), "{word}: {output:?}");
-        let stdout = stdout_of(&output);
-        assert!(
-            stdout.contains(&format!("{word}-TASK")),
-            "{word} stdout: {stdout}"
-        );
-        assert!(
-            stdout.contains("extra"),
-            "{word} must receive following args: {stdout}"
-        );
-    }
-}
-
-#[test]
-fn unowned_former_grouped_spelling_does_not_reach_the_child_builtin() {
-    let root = temp_workspace("flat-unowned-grouped");
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.dev]\nrun = \"printf dev\\n\"\n",
-    )
-    .expect("write manifest");
-
-    let output = run_json_cli_command(&root, &["repo", "scan", "god-files"]);
-    assert!(!output.status.success(), "unowned repo scan: {output:?}");
-    let payload = parse_stdout_json(&output);
-    // The unowned word stays a failed task selector; it never becomes the
-    // `scan` built-in.
-    assert_eq!(payload["command"]["kind"], "task");
-    assert_eq!(payload["command"]["name"], "repo");
-    assert_json_has_no_warnings(&payload);
-}
-
-#[test]
-fn shadowed_deferred_builtin_keeps_manifest_precedence() {
-    let root = temp_workspace("flat-shadow-docs");
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.docs]\nrun = \"printf REPO-DOCS-TASK\\n\"\n",
-    )
-    .expect("write manifest");
-
-    let direct = run_cli_command(&root, &["docs"]);
-    assert!(direct.status.success(), "direct docs: {direct:?}");
-    assert!(stdout_of(&direct).contains("REPO-DOCS-TASK"));
-
-    let grouped = run_cli_command(&root, &["repo", "docs", "check", "links", "."]);
-    assert!(
-        !stdout_of(&grouped).contains("link check passed"),
-        "grouped spelling must not escape shadowing: {}",
-        stdout_of(&grouped)
-    );
-}
-
-#[test]
-fn catalog_slash_alias_stays_a_selector() {
-    let root = temp_workspace("flat-admin-alias");
-    fs::write(
-        root.join("effigy.toml"),
-        "[catalog.members]\nadmin = \"sub\"\n",
-    )
-    .expect("write manifest");
-    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::create_dir(root.join("sub")).expect("mkdir sub");
     fs::write(
         root.join("sub/effigy.toml"),
-        "[catalog]\nalias = \"admin\"\n[tasks.hello]\nrun = \"printf SLASH-HELLO\\n\"\n",
+        "[catalog]\nalias = 'admin'\n[tasks.hello]\nrun = 'printf SLASH-HELLO'\n",
     )
     .expect("write sub manifest");
 
-    let slash = run_cli_command(&root, &["admin/hello"]);
-    assert!(slash.status.success(), "slash selector: {slash:?}");
-    assert!(stdout_of(&slash).contains("SLASH-HELLO"));
-}
-
-#[test]
-fn direct_usage_and_runtime_errors_have_no_migration_metadata() {
-    let root = temp_workspace("flat-json-errors");
-
-    let usage = run_json_cli_command(&root, &["scan", "god-files", "--bogus"]);
-    // `scan` runs through the flat task surface, so its argument refusal is a
-    // runner invocation error, not a CLI parse error.
-    assert_eq!(usage.status.code(), Some(1), "usage: {usage:?}");
-    let payload = parse_stdout_json(&usage);
-    assert_eq!(payload["ok"], false);
-    assert_eq!(payload["error"]["kind"], "refused");
-    assert!(
-        payload["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("built-in `scan`")),
-        "usage error names the built-in: {payload}"
-    );
-    assert_json_has_no_warnings(&payload);
-
-    let runtime = run_json_cli_command(&root, &["release", "status"]);
-    assert_eq!(runtime.status.code(), Some(1), "runtime: {runtime:?}");
-    let payload = parse_stdout_json(&runtime);
-    assert_eq!(payload["ok"], false);
-    assert_eq!(payload["error"]["kind"], "refused");
-    assert_json_has_no_warnings(&payload);
-}
-
-#[test]
-fn retired_graph_returns_a_json_usage_error() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
-    for args in [&["graph"][..], &["graph", "explore", "x"][..]] {
-        let output = run_json_cli_command(fixture.path(), args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let payload = parse_stdout_json(&output);
-        assert_eq!(payload["ok"], false);
-        assert!(payload.to_string().contains("effigy test --plan"));
-        assert!(payload.to_string().contains("removed in v0.15"));
-    }
-}
-
-/// The #290 regression: a repository `fmt` task owns `effigy fmt`, with every
-/// argument shape, while the built-in formatter keeps an explicit spelling.
-#[test]
-fn fmt_task_shadows_the_builtin_for_every_argument_shape() {
-    let root = temp_workspace("flat-shadow-fmt");
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.fmt]\nrun = \"printf 'repo-fmt:%s\\n' {args}\"\n",
-    )
-    .expect("write manifest");
-
-    for args in [
-        vec!["fmt"],
-        vec!["fmt", "--check"],
-        vec!["fmt", "rust", "src/main.rs"],
-    ] {
-        let output = run_cli_command(&root, &args);
+    let check_task = |args: &[&str], markers: &[&str]| {
+        let output = run_cli_command(&root, args);
         assert!(output.status.success(), "{args:?}: {output:?}");
-        let stdout = stdout_of(&output);
-        assert!(
-            stdout.contains("repo-fmt:"),
-            "`effigy {}` must run the repository task: {stdout}",
-            args.join(" ")
+        let text = stdout_of(&output);
+        for marker in markers {
+            assert!(text.contains(marker), "{args:?}: missing {marker}: {text}");
+        }
+    };
+    for word in former_groups {
+        check_task(
+            &[word, "extra", "args"],
+            &[&format!("{word}-TASK"), "extra"],
         );
     }
-
-    let check = stdout_of(&run_cli_command(&root, &["fmt", "--check"]));
-    assert!(check.contains("--check"), "{check}");
-    let rust = stdout_of(&run_cli_command(&root, &["fmt", "rust", "src/main.rs"]));
-    assert!(rust.contains("rust"), "{rust}");
-    assert!(rust.contains("src/main.rs"), "{rust}");
-}
-
-/// A shadowed built-in is still reachable, and `--plan` names how.
-#[test]
-fn shadowed_fmt_plan_names_the_explicit_builtin_spelling() {
-    let root = temp_workspace("flat-shadow-fmt-plan");
+    for (args, markers) in [
+        (&["docs"][..], &["REPO-DOCS-TASK"][..]),
+        (&["admin/hello"][..], &["SLASH-HELLO"][..]),
+        (&["fmt"][..], &["repo-fmt:"][..]),
+        (&["fmt", "--check"][..], &["repo-fmt:", "--check"][..]),
+        (
+            &["fmt", "rust", "src/main.rs"][..],
+            &["repo-fmt:", "rust", "src/main.rs"][..],
+        ),
+        (
+            &["--plan", "fmt"][..],
+            &[
+                "Task: fmt",
+                "repo-fmt",
+                "Built-in shadowed: `fmt`",
+                "`effigy fmt-rust`",
+            ][..],
+        ),
+    ] {
+        check_task(args, markers);
+    }
+    // Keep this case unowned: the repo-task row above already protects its own precedence.
+    let unowned = temp_workspace("flat-shadowed-docs");
     fs::write(
-        root.join("effigy.toml"),
-        "[tasks.fmt]\nrun = \"printf 'repo-fmt\\n'\"\n",
+        unowned.join("effigy.toml"),
+        "[tasks.docs]\nrun = 'printf REPO-DOCS-TASK'\n",
     )
-    .expect("write manifest");
-
-    let text = stdout_of(&run_cli_command(&root, &["--plan", "fmt"]));
-    assert!(text.contains("Task: fmt"), "{text}");
-    assert!(text.contains("repo-fmt"), "{text}");
+    .unwrap();
+    let grouped = run_cli_command(&unowned, &["repo", "docs", "check", "links", "."]);
     assert!(
-        text.contains("Built-in shadowed: `fmt`") && text.contains("`effigy fmt-rust`"),
-        "the plan must name the built-in's explicit spelling: {text}"
+        !stdout_of(&grouped).contains("link check passed"),
+        "{grouped:?}"
     );
 
     let payload = parse_stdout_json(&run_json_cli_command(&root, &["--plan", "fmt"]));
@@ -214,6 +111,68 @@ fn shadowed_fmt_plan_names_the_explicit_builtin_spelling() {
     assert_eq!(result["task"], "fmt");
     assert_eq!(result["shadowed_builtin"]["name"], "fmt");
     assert_eq!(result["shadowed_builtin"]["escape"], "fmt-rust");
+}
+
+#[test]
+fn flat_route_refusals_keep_their_json_identity() {
+    let root = temp_workspace("flat-refusals");
+    fs::write(
+        root.join("effigy.toml"),
+        "[tasks.dev]\nrun = 'printf dev'\n",
+    )
+    .unwrap();
+    for (args, code, command, reason) in [
+        (
+            &["repo", "scan", "god-files"][..],
+            None,
+            Some(("task", "repo")),
+            None,
+        ),
+        (
+            &["scan", "god-files", "--bogus"][..],
+            Some(1),
+            None,
+            Some("built-in `scan`"),
+        ),
+        (&["release", "status"][..], Some(1), None, None),
+        (&["graph"][..], Some(2), None, Some("removed in v0.15")),
+        (
+            &["graph", "explore", "x"][..],
+            Some(2),
+            None,
+            Some("removed in v0.15"),
+        ),
+    ] {
+        let output = run_json_cli_command(&root, args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let payload = parse_stdout_json(&output);
+        assert_eq!(payload["ok"], false, "{args:?}");
+        if let Some(code) = code {
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {payload}");
+        }
+        if let Some((kind, name)) = command {
+            assert_eq!(payload["command"]["kind"], kind, "{payload}");
+            assert_eq!(payload["command"]["name"], name, "{payload}");
+        }
+        if let Some(reason) = reason {
+            assert!(
+                payload["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason),
+                "{args:?}: {payload}"
+            );
+        }
+        match code {
+            Some(1) => assert_eq!(payload["error"]["kind"], "refused", "{payload}"),
+            Some(2) => assert!(
+                payload.to_string().contains("effigy test --plan"),
+                "{payload}"
+            ),
+            _ => {}
+        }
+        assert_json_has_no_warnings(&payload);
+    }
 }
 
 /// With no `fmt` task the built-in keeps handling `fmt rust <FILE>...`.
@@ -229,19 +188,16 @@ fn fmt_builtin_still_checks_rust_files_without_a_fmt_task() {
     let source = root.join("src/main.rs");
     let source_arg = source.display().to_string();
 
-    let direct = run_cli_command(&root, &["fmt", "rust", &source_arg, "--check"]);
-    assert!(!direct.status.success(), "unformatted file: {direct:?}");
-    assert!(
-        stderr_of(&direct).contains("needs formatting"),
-        "{direct:?}"
-    );
-
-    let escaped = run_cli_command(&root, &["fmt-rust", &source_arg, "--check"]);
-    assert!(!escaped.status.success(), "escape spelling: {escaped:?}");
-    assert!(
-        stderr_of(&escaped).contains("needs formatting"),
-        "{escaped:?}"
-    );
+    for args in [
+        &["fmt", "rust", &source_arg, "--check"][..],
+        &["fmt-rust", &source_arg, "--check"][..],
+    ] {
+        let output = run_cli_command(&root, args);
+        assert!(
+            !output.status.success() && stderr_of(&output).contains("needs formatting"),
+            "{args:?}: {output:?}"
+        );
+    }
 
     fs::write(&source, "pub fn main() -> u32 {\n    1\n}\n").expect("write formatted source");
     let clean = run_cli_command(&root, &["fmt", "rust", &source_arg, "--check"]);
@@ -367,14 +323,7 @@ run = "kill -INT $$"
 
     // The machine contract: a failed suite with its own code, not a
     // cancellation, and the ordinary failed exit for the task.
-    let json = std::process::Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("--repo")
-        .arg(&root)
-        .arg("test")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
+    let json = run_json_cli_command(&root, &["test"]);
     assert_eq!(
         json.status.code(),
         Some(1),

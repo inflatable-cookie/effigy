@@ -119,19 +119,15 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     let expected_secret = config
         .secrets
         .as_ref()
-        .filter(|secrets| {
-            secrets.delivery == Some(effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles)
-        })
-        .and_then(|secrets| secrets.runtime_dir.as_deref())
-        .map(str::trim)
+        .map(effigy_manifest::ManifestContainerSecretsConfig::runtime_dir)
         .and_then(|target| super::normalize_guest_target(container_name, target).ok())
-        .filter(|target| target == super::GUEST_RUNTIME_SECRETS_TARGET)
-        .map(|target| super::ExpectedRuntimeSecretMount {
-            source: canonical_repo_root
-                .join(".effigy/runtime/secrets")
-                .join(container_name),
-            target,
-        });
+        .map(|target| {
+            Ok::<_, ContainerPolicyError>(super::ExpectedRuntimeSecretMount {
+                source: crate::runtime_secret_stage_dir(&canonical_repo_root, container_name)?,
+                target,
+            })
+        })
+        .transpose()?;
     let injected_env = build_workspace_runtime_environment(repo_root, config, primary_service)?;
 
     // Parse every file first: a named volume's bind device may be declared in
@@ -1099,7 +1095,7 @@ mod overlay_tests {
         let repo = fixture("secrets-delivery");
         let root = repo.canonicalize().expect("canonical checkout");
         let compose = root.join("compose.yml");
-        let source = root.join(".effigy/runtime/secrets/web");
+        let source = crate::runtime_secret_stage_dir(&root, "web").expect("secret stage");
         fs::write(
             &compose,
             format!("services:\n  app:\n    image: app\n    volumes:\n      - {}:/run/effigy/secrets:ro\n", source.display()),
@@ -1108,8 +1104,7 @@ mod overlay_tests {
         let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
         for (config_text, allowed) in [
             ("primary_service = 'app'", false),
-            ("primary_service = 'app'\n[secrets]\ndelivery = 'compose-env'\nruntime_dir = '/run/effigy/secrets'", false),
-            ("primary_service = 'app'\n[secrets]\ndelivery = 'runtime-files'\nruntime_dir = '/run/effigy/secrets'", true),
+            ("primary_service = 'app'\n[secrets]", true),
         ] {
             let config = toml::from_str(config_text).expect("container config");
             let mut draft = crate::policy::render::Draft::default();
@@ -1123,7 +1118,10 @@ mod overlay_tests {
                 result.expect("runtime-files delivery permits the exact read-only mount");
             } else {
                 let error = result.expect_err("other delivery cannot shadow the guest store");
-                assert!(error.to_string().contains("overlaps the guest's own store"), "{error}");
+                assert!(
+                    error.to_string().contains("overlaps the guest's own store"),
+                    "{error}"
+                );
             }
         }
     }
@@ -1133,7 +1131,7 @@ mod overlay_tests {
         let repo = fixture("secrets-target-scope");
         let root = repo.canonicalize().expect("canonical checkout");
         let compose = root.join("compose.yml");
-        let source = root.join(".effigy/runtime/secrets/web");
+        let source = crate::runtime_secret_stage_dir(&root, "web").expect("secret stage");
         let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
 
         for (runtime_dir, mount_target, allowed) in [

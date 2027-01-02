@@ -752,13 +752,7 @@ fn run_stop_settles_a_running_task_and_its_children() {
     let settled = found(root.path(), key.id()).expect("settled run");
     assert_eq!(settled.view.state, "cancelled");
     assert_eq!(settled.view.cleanup, Some("complete"));
-    assert!(
-        !matches!(
-            effigy_kernel::ident::process_identity(child),
-            Observed::Verified(..)
-        ),
-        "the task's background child was stopped with its group"
-    );
+    wait_for_pid_cleared(child, "the task's background child to stop with its group");
     assert_eq!(
         request_stop(&settled).expect("idempotent"),
         StopStarted::AlreadyClosed
@@ -1884,12 +1878,7 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
     let human_text =
         acknowledge(directory.path(), &human_id.to_string(), false).expect("human acknowledge");
     assert!(human_text.contains("residue acknowledged"), "{human_text}");
-    assert!(
-        human_text.contains("warning: skipped interpolation cleanup for"),
-        "{human_text}"
-    );
-    assert!(human_text.contains("compose-env"), "{human_text}");
-    assert!(human_text.contains("pending"), "{human_text}");
+    assert!(human_text.contains("effigy doctor"), "{human_text}");
     assert!(unbound_file.exists());
 
     let json_id = stage_pending_run("ack-pending-json");
@@ -1900,18 +1889,15 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
         .as_array()
         .expect("skipped array");
     assert_eq!(skipped.len(), 1, "{payload:?}");
-    assert!(
-        skipped[0]["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("compose-env")),
-        "{payload:?}"
+    assert_eq!(
+        payload["removed_interpolation_files"],
+        serde_json::json!([])
     );
-    assert!(
-        skipped[0]["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("pending")),
-        "{payload:?}"
-    );
+    assert!(skipped[0]["path"].is_null(), "{payload:?}");
+    assert!(skipped[0]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("effigy doctor")));
+    assert!(unbound_file.exists());
 
     // Finding 3: foreground vs terminal-marker refusal wording.
     let fg_target = target(directory.path(), "ack-fg-vs-terminal");
@@ -2525,9 +2511,34 @@ impl Drop for RetainedFixtureGuard {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only probes existence of the fixture's recorded pid.
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+/// Whether the recorded pid still names a process that can run. A finished
+/// process waiting to be cleared (a zombie) is not running.
+fn pid_running(pid: u32) -> bool {
+    matches!(
+        effigy_kernel::ident::process_state(pid),
+        Observed::Verified(
+            effigy_kernel::ident::ProcessState::Active
+                | effigy_kernel::ident::ProcessState::Stopped,
+            _
+        )
+    )
+}
+
+/// Wait, with a limit, until the pid is gone or is a finished process waiting
+/// to be cleared. A process that can still run fails the wait.
+fn wait_for_pid_cleared(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match effigy_kernel::ident::process_state(pid) {
+            Observed::Absent(_)
+            | Observed::Verified(effigy_kernel::ident::ProcessState::Zombie, _) => return,
+            state => assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what} (pid {pid}); last observation: {state:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Starts the ignored owner-child entry in `root` and returns its guard
@@ -2590,7 +2601,7 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
     let root = directory.path().to_path_buf();
     let (mut guard, id, workload_pid) = spawn_retained_owner(&root);
     let owner_pid = guard.owner.as_ref().expect("owner child").id();
-    assert!(pid_alive(workload_pid), "the workload leader is running");
+    assert!(pid_running(workload_pid), "the workload leader is running");
 
     let mut owner = guard.owner.take().expect("owner child");
     owner.kill().expect("SIGKILL the exact owner");
@@ -2620,7 +2631,7 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
     assert_eq!(custody.owner, "gone");
     assert_eq!(custody.holder_pid, owner_pid);
     assert!(
-        pid_alive(workload_pid),
+        pid_running(workload_pid),
         "the TERM-ignoring workload survived the owner"
     );
 
@@ -2689,10 +2700,7 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
             _ => break,
         }
     }
-    assert!(
-        !pid_alive(workload_pid),
-        "the recorded workload pid is gone"
-    );
+    wait_for_pid_cleared(workload_pid, "the recorded workload pid to clear");
 }
 
 /// A record retained across signalling and waiting must not lend its
@@ -2831,7 +2839,7 @@ fn owner_exiting_during_stop_reports_gone_owner_while_custody_is_held() {
     let root = directory.path().to_path_buf();
     let (mut guard, id, workload_pid) = spawn_retained_owner(&root);
     let owner_pid = guard.owner.as_ref().expect("owner child").id();
-    assert!(pid_alive(workload_pid), "the workload leader is running");
+    assert!(pid_running(workload_pid), "the workload leader is running");
 
     let stop_root = root.clone();
     let selector = id.to_string();
@@ -2895,8 +2903,5 @@ fn owner_exiting_during_stop_reports_gone_owner_while_custody_is_held() {
             _ => break,
         }
     }
-    assert!(
-        !pid_alive(workload_pid),
-        "the recorded workload pid is gone"
-    );
+    wait_for_pid_cleared(workload_pid, "the recorded workload pid to clear");
 }

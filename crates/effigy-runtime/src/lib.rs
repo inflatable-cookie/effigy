@@ -14,8 +14,8 @@ pub use error::{Capability, EffigyRuntimeError};
 pub(crate) mod test_support {
     use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
     use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerSecretDelivery,
-        ManifestContainerShutdownMode, ManifestContainerStartup,
+        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+        ManifestContainerStartup,
     };
 
     pub(crate) fn generated_policy(name: &str) -> EffectiveContainerPolicy {
@@ -50,7 +50,6 @@ pub(crate) mod test_support {
             pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
-            secret_delivery: ManifestContainerSecretDelivery::ComposeEnv,
             secret_runtime_dir: None,
             source_secret_runtime_for_deferrals: false,
             workspace_user: None,

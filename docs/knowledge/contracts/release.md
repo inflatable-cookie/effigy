@@ -72,9 +72,11 @@ boundary, refuses shallow or unrelated history, and scans the committed
 candidate tree and every post-boundary change. History rules run concurrently
 under the same time budget.
 Its [fixture receipt](../../../scripts/release/secret-audit-allowlist.tsv)
-records exact path and SHA-256 blob exemptions with their source evidence; a
-changed blob is scanned again. The cache key includes that receipt, the rules
-and both commits. Reports identify paths, rules and commits without values. The
+records exact path, rule and SHA-256 line exemptions with their source evidence.
+The hash covers line bytes without the newline; every matching line must be
+listed, in both tree and history scans. The cache key includes that receipt,
+the rules and both commits. Reports identify paths, rules, line numbers, hashes
+and history commits without values. The
 fixture dispositions are recorded in
 [Q-020](../questions.md#q-020-release-secret-audit-history-boundary).
 

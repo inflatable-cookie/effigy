@@ -31,7 +31,7 @@ pub use container::{
     ManifestInlineWorkspaceContainerConfig, ManifestManagedHostListener,
     ManifestManagedHostListenerReadiness, ManifestManagedHostListenerRoute, ManifestSystemConfig,
     ManifestSystemMount, ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
-    ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
+    ManifestWorkspaceConfig, ManifestWorkspaceContainerRef, DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
 };
 pub use contracts::ManifestContractsConfig;
 pub use docs_policy::{
@@ -180,7 +180,6 @@ primary_service = "app"
 
 [containers.web.secrets]
 delivery = "runtime-files"
-runtime_dir = "/run/effigy/secrets"
 source_for_deferrals = true
 
 [containers.web.services.app]
@@ -199,7 +198,7 @@ catalog = "php-fpm"
             secrets.delivery,
             Some(super::ManifestContainerSecretDelivery::RuntimeFiles)
         );
-        assert_eq!(secrets.runtime_dir.as_deref(), Some("/run/effigy/secrets"));
+        assert_eq!(secrets.runtime_dir(), "/run/effigy/secrets");
         assert_eq!(secrets.source_for_deferrals, Some(true));
     }
 

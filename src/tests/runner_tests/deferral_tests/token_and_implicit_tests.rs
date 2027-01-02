@@ -52,7 +52,9 @@ fn seed_guest_effigy_artifact(home: &std::path::Path) {
     .expect("write fake guest artifact identity");
 }
 
-fn setup_fake_docker_deferral_runtime(root: &std::path::Path) -> (std::path::PathBuf, EnvGuard) {
+fn setup_fake_docker_deferral_runtime(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, EnvGuard, tempfile::TempDir) {
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir fake runtime bin");
     let docker_log = root.join("fake-docker.log");
@@ -258,10 +260,11 @@ exit 0
     );
     let old_path = std::env::var("PATH").ok().unwrap_or_default();
     let lease_home = root.join("lease-home");
-    let temp_home = root.join("fake-home");
+    let home_fixture = effigy_test_support::short_tempdir("defer-home-").expect("fixture home");
+    let temp_home = home_fixture.path();
     fs::create_dir_all(&lease_home).expect("mkdir lease home");
     fs::create_dir_all(temp_home.join("guest")).expect("mkdir private guest root");
-    seed_guest_effigy_artifact(&temp_home);
+    seed_guest_effigy_artifact(temp_home);
     let env = EnvGuard::set_many(&[
         ("PATH", Some(format!("{}:{old_path}", bin_dir.display()))),
         ("HOME", Some(temp_home.display().to_string())),
@@ -286,7 +289,7 @@ exit 0
             Some(lease_home.display().to_string()),
         ),
     ]);
-    (docker_log, env)
+    (docker_log, env, home_fixture)
 }
 
 fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -450,7 +453,7 @@ fn run_manifest_task_php_app_bundle_defers_inside_container() {
 base = { type = "path", dir = "bundles/php-library" }
 "#,
     );
-    let (docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
+    let (docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
 
     run_task_expect_empty_output(
         &root,
@@ -498,6 +501,34 @@ base = { type = "path", dir = "bundles/php-library" }
     );
 }
 
+/// Installs a fake `composer` under `<root>/composer-home/vendor/bin` and
+/// returns the composer home and that bin directory.
+fn write_fake_composer(
+    root: &std::path::Path,
+    script: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let composer_home = root.join("composer-home");
+    let composer_bin = composer_home.join("vendor/bin");
+    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
+    write_executable(&composer_bin.join("composer"), script);
+    (composer_home, composer_bin)
+}
+
+/// Defers `missing-task --watch` under the handoff-local runtime context.
+fn run_handoff_local_deferral(context: &EffigyRuntimeContext) -> Result<String, RunnerError> {
+    crate::runner::command_context::with_runtime_context(context, || {
+        crate::runner::run_defer(DeferArgs {
+            task: TaskInvocation {
+                options: None,
+                name: "missing-task".to_owned(),
+                args: vec!["--watch".to_owned()],
+            },
+            repo_override: None,
+            output_json: false,
+        })
+    })
+}
+
 /// A host deferral whose command is a `composer global exec …` invocation must
 /// resolve `composer` through the composer global vendor bin, which the local
 /// deferral path prepends to the child PATH ahead of the inherited value. The
@@ -512,12 +543,9 @@ fn run_manifest_task_composer_global_exec_deferral_resolves_the_global_vendor_bi
         Some("composer global exec effigy {request} {args}"),
         None,
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf 'argv0=%s\\n' \"$0\" >> '{log}'\nprintf 'path=%s\\n' \"$PATH\" >> '{log}'\nprintf 'depth=%s\\n' \"${{EFFIGY_DEFER_DEPTH:-unset}}\" >> '{log}'\nprintf 'args=%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -574,12 +602,9 @@ fn run_manifest_task_composer_global_exec_handoff_local_deferral_resolves_the_gl
         &root,
         "composer global exec effigy {request} {args}",
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin-handoff.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf 'argv0=%s\\n' \"$0\" >> '{log}'\nprintf 'path=%s\\n' \"$PATH\" >> '{log}'\nprintf 'cwd=%s\\n' \"$PWD\" >> '{log}'\nprintf 'depth=%s\\n' \"${{EFFIGY_DEFER_DEPTH:-unset}}\" >> '{log}'\nprintf 'args=%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -595,18 +620,8 @@ fn run_manifest_task_composer_global_exec_handoff_local_deferral_resolves_the_gl
         ("PATH", Some("/usr/bin:/bin".to_owned())),
     ]);
 
-    let output = crate::runner::command_context::with_runtime_context(&context, || {
-        crate::runner::run_defer(DeferArgs {
-            task: TaskInvocation {
-                options: None,
-                name: "missing-task".to_owned(),
-                args: vec!["--watch".to_owned()],
-            },
-            repo_override: None,
-            output_json: false,
-        })
-    })
-    .expect("composer global exec handoff-local deferral should resolve the global vendor bin");
+    let output = run_handoff_local_deferral(&context)
+        .expect("composer global exec handoff-local deferral should resolve the global vendor bin");
     assert_eq!(output, "");
 
     let log = fs::read_to_string(&composer_log).expect("read fake composer log");
@@ -647,12 +662,9 @@ fn run_manifest_task_container_handoff_wrapped_composer_gets_no_vendor_bin_path(
         &root,
         "printf wrapped; composer global exec effigy {request} {args}",
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin-wrapped.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -677,18 +689,8 @@ fn run_manifest_task_container_handoff_wrapped_composer_gets_no_vendor_bin_path(
         ("PATH", Some("/usr/bin:/bin".to_owned())),
     ]);
 
-    let err = crate::runner::command_context::with_runtime_context(&context, || {
-        crate::runner::run_defer(DeferArgs {
-            task: TaskInvocation {
-                options: None,
-                name: "missing-task".to_owned(),
-                args: vec!["--watch".to_owned()],
-            },
-            repo_override: None,
-            output_json: false,
-        })
-    })
-    .expect_err("a wrapped composer command must not gain the vendor bin PATH preference");
+    let err = run_handoff_local_deferral(&context)
+        .expect_err("a wrapped composer command must not gain the vendor bin PATH preference");
     match err {
         RunnerError::TaskCommandFailure { code, .. } => assert_eq!(code, Some(127)),
         other => panic!("unexpected error: {other}"),
@@ -780,7 +782,7 @@ base = { type = "path", dir = "bundles/php-library" }
 project_name = "legacy-dev"
 "#,
     );
-    let (docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
+    let (docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
 
     run_task_expect_empty_output(
         &root,
@@ -840,7 +842,7 @@ shared_root = "{}"
             shared_root.display()
         ),
     );
-    let (_docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
+    let (_docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
 
     run_task_expect_empty_output(
         &repo_a,
@@ -895,7 +897,7 @@ shared_root = "{}"
             shared_root.display()
         ),
     );
-    let (docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
+    let (docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
     // This test exercises repair, so its inspect must positively prove the
     // rendered volume mounts rather than leave their inventory unavailable.
     let manifest = effigy_manifest::load_task_manifest(&repo.join("effigy.toml"))
@@ -1020,10 +1022,10 @@ fn run_manifest_task_php_app_bundle_refuses_container_that_reports_no_identity()
 base = { type = "path", dir = "bundles/php-library" }
 "#,
     );
-    let (_docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
+    let (_docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
     // The guest reports no boot, platform or libc, so no identity is verified
     // and the deferral must refuse before any guest state is written.
-    fs::write(root.join("fake-home/fake-guest-identity-absent"), "")
+    fs::write(_home.path().join("fake-guest-identity-absent"), "")
         .expect("mark guest identity absent");
 
     let err =
@@ -1050,12 +1052,12 @@ fn php_bundle_refusal_with_guest_copy_fault(label: &str, marker: &str) -> String
 base = { type = "path", dir = "bundles/php-library" }
 "#,
     );
-    let (_docker_log, _env) = setup_fake_docker_deferral_runtime(&root);
-    fs::write(root.join("fake-home").join(marker), "").expect("arm guest copy fault");
+    let (_docker_log, _env, _home) = setup_fake_docker_deferral_runtime(&root);
+    fs::write(_home.path().join(marker), "").expect("arm guest copy fault");
     let err =
         crate::runner::tests::prelude::run_task_in_workspace(&root, "missing-task", &["--watch"])
             .expect_err("a guest copy fault must refuse the deferral");
-    let guest_root = root.join("fake-home/guest");
+    let guest_root = _home.path().join("guest");
     for selector in [
         "run/effigy/bin/current",
         "run/effigy/context/current",
@@ -1146,7 +1148,7 @@ fn deferred_environment_lifetime(running: bool, bundle_update: bool) {
             "[bundle]\nbase = { type = \"path\", dir = \"bundles/php-library\" }\n",
         );
     }
-    let (docker_log, _env) = setup_fake_docker_deferral_runtime(root);
+    let (docker_log, _env, _home) = setup_fake_docker_deferral_runtime(root);
     crate::runner::bundle_command::prepare_missing_sources_for_manifest(&root.join("effigy.toml"))
         .expect("acquire fixture bundle");
     let before = crate::runner::test_support::load_fixture_policy(root, Some("web"))

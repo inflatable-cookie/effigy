@@ -32,16 +32,13 @@ pub fn run_command_capture_allow_failure(
     args: &[&str],
 ) -> Result<Output, ContainerExecError> {
     let resolved_program = resolve_host_cli_program(program);
-    let borrowed = args.iter().map(OsString::from).collect::<Vec<_>>();
-    let invocation = compose_invocation_args(&resolved_program, &borrowed, &[])?;
-    let args = invocation.args;
     let mut command = Command::new(&resolved_program);
     command
         .current_dir(repo_root)
-        .args(&args)
+        .args(args)
         .output()
         .map_err(|error| ContainerExecError::Launch {
-            command: format!("{program} {}", format_args(&args)),
+            command: format!("{program} {}", format_args(args)),
             error,
         })
 }
@@ -63,16 +60,14 @@ pub(super) fn run_command_capture_os_with_env(
     env: &[(String, OsString)],
 ) -> Result<Output, ContainerExecError> {
     let resolved_program = resolve_host_cli_program(program);
-    let invocation = compose_invocation_args(&resolved_program, args, env)?;
-    let args = invocation.args;
     let mut command = Command::new(&resolved_program);
-    command.current_dir(repo_root).args(&args);
+    command.current_dir(repo_root).args(args);
     for (key, value) in env {
         command.env(key, value);
     }
     let output = capture_output_after_exit(command, PIPE_EOF_GRACE).map_err(|error| {
         ContainerExecError::Launch {
-            command: format!("{program} {}", format_args(&args)),
+            command: format!("{program} {}", format_args(args)),
             error,
         }
     })?;
@@ -101,7 +96,7 @@ pub(super) fn run_command_capture_os_with_env_until(
     // An expired deadline never spawns a child: it reports the same timeout an
     // observed one does instead of buying the invocation fresh time.
     let reported_timeout = remaining_until_deadline(deadline, label)?;
-    let (child, _interpolation) =
+    let child =
         spawn_capture_child_with_env(repo_root, program, args, false, env).map_err(|error| {
             ContainerExecError::Launch {
                 command: format!("{program} {}", format_args(args)),
@@ -349,9 +344,7 @@ fn run_detached_command_controlled(
         stop_requested,
         deadline,
     } = control;
-    let invocation = compose_invocation_args(program.as_ref(), args, env)?;
-    let args = invocation.args;
-    let record = DetachedOutputRecord::for_invocation(repo_root, &args).map_err(|error| {
+    let record = DetachedOutputRecord::for_invocation(repo_root, args).map_err(|error| {
         ContainerExecError::Launch {
             command: label.to_owned(),
             error,
@@ -367,7 +360,7 @@ fn run_detached_command_controlled(
     let mut command = Command::new(resolve_host_cli_program(program));
     command
         .current_dir(repo_root)
-        .args(&args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
@@ -719,29 +712,6 @@ pub fn no_containers_diagnostic(repo_root: &Path, project_name: &str) -> Vec<Str
     lines
 }
 
-/// The one shared Compose invocation transform. A VM-hosted backend cannot
-/// inherit the host environment, so its interpolation values travel in a file;
-/// a host backend keeps the process environment.
-fn compose_invocation_args(
-    program: &OsStr,
-    args: &[impl AsRef<OsStr>],
-    env: &[(String, OsString)],
-) -> Result<crate::policy::render::ComposeInvocation, ContainerExecError> {
-    let owned = args
-        .iter()
-        .map(|argument| argument.as_ref().to_os_string())
-        .collect::<Vec<_>>();
-    crate::policy::render::compose_invocation_args(program, &owned, env)
-        .and_then(|invocation| {
-            invocation.require_retained_custody_for_interpolation()?;
-            Ok(invocation)
-        })
-        .map_err(|error| ContainerExecError::Launch {
-            command: format!("{} {}", program.to_string_lossy(), format_args(&owned)),
-            error,
-        })
-}
-
 fn capture_output_after_exit(mut command: Command, eof_grace: Duration) -> std::io::Result<Output> {
     command
         .stdin(Stdio::null())
@@ -906,9 +876,9 @@ fn capture_child(
     ))
 }
 
-pub(super) fn format_args(args: &[OsString]) -> String {
+pub(super) fn format_args(args: &[impl AsRef<OsStr>]) -> String {
     args.iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1068,7 +1038,7 @@ fn spawn_and_supervise_capture_with_env(
     reported_timeout: Duration,
     env: &[(String, OsString)],
 ) -> Result<Output, ContainerExecError> {
-    let (child, _interpolation) =
+    let child =
         spawn_capture_child_with_env(repo_root, program, args, false, env).map_err(|error| {
             ContainerExecError::Launch {
                 command: format!("{program} {}", args.join(" ")),
@@ -1265,7 +1235,7 @@ fn spawn_capture_child(
     args: &[impl AsRef<std::ffi::OsStr>],
     input: bool,
 ) -> Result<std::process::Child, std::io::Error> {
-    spawn_capture_child_with_env(repo_root, program, args, input, &[]).map(|(child, _)| child)
+    spawn_capture_child_with_env(repo_root, program, args, input, &[])
 }
 
 fn spawn_capture_child_with_env(
@@ -1274,13 +1244,7 @@ fn spawn_capture_child_with_env(
     args: &[impl AsRef<std::ffi::OsStr>],
     input: bool,
     env: &[(String, OsString)],
-) -> Result<
-    (
-        std::process::Child,
-        Option<crate::policy::render::InterpolationFile>,
-    ),
-    std::io::Error,
-> {
+) -> std::io::Result<std::process::Child> {
     // Private timing seam: simulates a slow fork/exec at the spawn boundary so
     // a test can prove the supervision deadline is not rebased after spawn.
     // Always zero in production and unset in every other test thread.
@@ -1289,20 +1253,17 @@ fn spawn_capture_child_with_env(
         thread::sleep(delay);
     }
     let resolved_program = resolve_host_cli_program(program);
-    let invocation = compose_invocation_args(&resolved_program, args, env)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let args = invocation.args;
     let mut command = Command::new(&resolved_program);
     for (key, value) in env {
         command.env(key, value);
     }
     command
         .current_dir(repo_root)
-        .args(&args)
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(if input { Stdio::piped() } else { Stdio::null() });
-    if program == "colima" && args.first().is_some_and(|arg| arg == "start") {
+    if program == "colima" && args.first().is_some_and(|arg| arg.as_ref() == "start") {
         crate::colima::configure_colima_start(&mut command);
     }
     #[cfg(unix)]
@@ -1317,8 +1278,7 @@ fn spawn_capture_child_with_env(
         command
             .pre_exec(|| setpgid(Pid::from_raw(0), Pid::from_raw(0)).map_err(std::io::Error::from));
     }
-    let child = command.spawn()?;
-    Ok((child, invocation.interpolation))
+    command.spawn()
 }
 
 #[cfg(test)]
@@ -1328,15 +1288,11 @@ fn spawn_stream_child(
     args: &[&str],
 ) -> Result<(std::process::Child, effigy_ui::steps::TerminalGuard), std::io::Error> {
     let resolved_program = resolve_host_cli_program(program);
-    let borrowed = args.iter().map(OsString::from).collect::<Vec<_>>();
-    let invocation = compose_invocation_args(&resolved_program, &borrowed, &[])
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let args = invocation.args;
     let terminal = effigy_ui::steps::suspend_terminal();
     let mut command = Command::new(&resolved_program);
     command
         .current_dir(repo_root)
-        .args(&args)
+        .args(args)
         .stdout(terminal.inherit_stdio())
         .stderr(terminal.inherit_stdio())
         .stdin(Stdio::null());

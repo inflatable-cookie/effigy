@@ -36,160 +36,270 @@ fn write_node_release_fixture(root: &std::path::Path, with_gate: bool) {
     };
     write_release_manifest(root, manifest);
 }
-#[test]
-fn cli_docs_check_links_without_paths_scans_full_docs_tree() {
-    let root = temp_workspace("docs-check-links-default-scope");
-    fs::create_dir_all(root.join("docs/notes/2026-03")).expect("mkdir logs");
-    fs::create_dir_all(root.join("docs/research")).expect("mkdir research");
-    fs::write(root.join("README.md"), "[Docs](./docs/README.md)\n").expect("write readme");
-    fs::write(
-        root.join("docs/README.md"),
-        "[Log](./notes/2026-03/example.md)\n",
-    )
-    .expect("write docs readme");
-    fs::write(
-        root.join("docs/notes/2026-03/example.md"),
-        "[Missing](../missing.md)\n",
-    )
-    .expect("write log");
-    fs::write(root.join("docs/research/example.md"), "# Research\n").expect("write research");
+const DOCS_POLICY_INDEX: &str = r###"
+[docs_policy.indexes.topic]
+file = "docs/knowledge/README.md"
+dir = "docs/knowledge"
+section = "Vision Artifacts"
+exclude = ["history/**"]
 
-    let output = run_json_cli_command(&root, &["docs", "check", "links"]);
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
+[docs_policy.next_actions.topic]
+index = "topic"
+heading = "## Next move"
+allowlist_file = "fixtures/verbs.txt"
+"###;
 
-    let checked = details["checked_files"]
-        .as_array()
-        .expect("checked files")
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect::<Vec<_>>();
-    assert!(checked
-        .iter()
-        .any(|path| path.ends_with("docs/notes/2026-03/example.md")));
-    assert!(checked
-        .iter()
-        .any(|path| path.ends_with("docs/research/example.md")));
-    assert_eq!(details["broken_links"][0]["target"], "../missing.md");
-}
+const DOCS_POLICY_INDEX_PAGE: &str = "# Vision\n\n## Vision Artifacts\n1. [Blueprint](./blueprint.md)\n2. [History](history/README.md)\n";
+const DOCS_POLICY_VERBS: (&str, &str) = ("fixtures/verbs.txt", "ship\nreview\nexecute\n");
+const COMPLETION_EXAMPLES: &str = "## 13) Completion Candidates\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n";
 
 #[test]
-fn cli_docs_check_links_skips_generated_build_trees() {
-    let root = temp_workspace("docs-check-links-skip-generated");
-    fs::create_dir_all(root.join("docs/guides")).expect("mkdir guides");
-    fs::create_dir_all(root.join("docs/packages/gpui/preview/target/debug/incremental"))
-        .expect("mkdir generated");
-    fs::create_dir_all(root.join("docs/node_modules/pkg")).expect("mkdir node_modules");
-    fs::write(
-        root.join("README.md"),
-        "[Guide](./docs/guides/example.md)\n",
-    )
-    .expect("write readme");
-    fs::write(root.join("docs/guides/example.md"), "# Guide\n").expect("write guide");
-    fs::write(
-        root.join("docs/packages/gpui/preview/target/debug/incremental/out.md"),
-        "[Broken](./missing.md)\n",
-    )
-    .expect("write generated markdown");
-    fs::write(
-        root.join("docs/node_modules/pkg/README.md"),
-        "[Broken](./missing.md)\n",
-    )
-    .expect("write package markdown");
+fn cli_docs_checks_report_results_and_findings_in_json() {
+    use serde_json::json;
 
-    let output = run_json_cli_command(&root, &["docs", "check", "links"]);
-    assert!(
-        output.status.success(),
-        "generated markdown should not fail the default docs link check: {output:?}"
-    );
-    let parsed = parse_stdout_json(&output);
-    let checked = parsed["result"]["checked_files"]
-        .as_array()
-        .expect("checked files")
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect::<Vec<_>>();
-    assert!(checked
-        .iter()
-        .any(|path| path.ends_with("docs/guides/example.md")));
-    assert!(!checked.iter().any(|path| path.contains("/target/")));
-    assert!(!checked.iter().any(|path| path.contains("/node_modules/")));
-}
-
-#[test]
-fn cli_docs_check_links_reports_missing_explicit_owned_file() {
-    let root = temp_workspace("docs-check-links-missing-owned");
-    let output = run_json_cli_command(&root, &["docs", "check", "links", "docs/gone.md"]);
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["ok"], false);
-    let file = details["broken_links"][0]["file"]
-        .as_str()
-        .expect("broken link file");
-    assert!(
-        file.ends_with("docs/gone.md"),
-        "expected explicit missing file in findings, got {file}"
-    );
-    assert!(!details["broken_links"][0]["reason"]
-        .as_str()
-        .unwrap_or_default()
-        .is_empty());
-}
-
-#[test]
-fn cli_docs_check_json_examples_json_uses_default_completion_policy() {
-    let root = temp_workspace("docs-check-json-examples");
-    fs::create_dir_all(root.join("docs/guides")).expect("mkdir docs");
-    fs::write(
-        root.join("docs/guides/026-json-payload-examples.md"),
-        "## 13) Completion Candidates\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n",
-    )
-    .expect("write examples");
-
-    let output = run_json_cli_command(&root, &["docs", "check", "json-examples"]);
-    assert!(output.status.success());
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.docs.json-examples.v1");
-    assert_eq!(parsed["result"]["ok"], true);
-    assert_eq!(parsed["result"]["block_count"], 2);
-}
-
-#[test]
-fn cli_docs_check_index_json_reports_missing_entries() {
-    let root = temp_workspace("docs-check-index");
-    fs::create_dir_all(root.join("docs/notes/2026-03")).expect("mkdir logs");
-    fs::write(
-        root.join("docs/notes/README.md"),
-        "# Logs\n\n- [One](./2026-03/one.md)\n",
-    )
-    .expect("write index");
-    fs::write(root.join("docs/notes/2026-03/one.md"), "# One\n").expect("write one");
-    fs::write(root.join("docs/notes/2026-03/two.md"), "# Two\n").expect("write two");
-
-    let output = run_json_cli_command(&root, &["docs", "check", "index"]);
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.index-check.v1");
-    assert_eq!(details["ok"], false);
-    assert_eq!(details["missing"][0], "2026-03/two.md");
+    type Files = &'static [(&'static str, &'static str)];
+    type Check = (&'static str, &'static [&'static str], Files, bool, Value);
+    let cases: &[Check] = &[
+        (
+            "links default",
+            &["links"],
+            &[
+                ("README.md", "[Docs](./docs/README.md)\n"),
+                ("docs/README.md", "[Log](./notes/2026-03/example.md)\n"),
+                (
+                    "docs/notes/2026-03/example.md",
+                    "[Missing](../missing.md)\n",
+                ),
+                ("docs/research/example.md", "# Research\n"),
+            ],
+            false,
+            json!({"/broken_links/0/target": "../missing.md"}),
+        ),
+        (
+            "links generated",
+            &["links"],
+            &[
+                ("README.md", "[Guide](./docs/guides/example.md)\n"),
+                ("docs/guides/example.md", "# Guide\n"),
+                (
+                    "docs/packages/gpui/preview/target/debug/incremental/out.md",
+                    "[Broken](./missing.md)\n",
+                ),
+                (
+                    "docs/node_modules/pkg/README.md",
+                    "[Broken](./missing.md)\n",
+                ),
+            ],
+            true,
+            json!({}),
+        ),
+        (
+            "links missing",
+            &["links", "docs/gone.md"],
+            &[],
+            false,
+            json!({"/ok": false}),
+        ),
+        (
+            "json-examples",
+            &["json-examples"],
+            &[(
+                "docs/guides/026-json-payload-examples.md",
+                COMPLETION_EXAMPLES,
+            )],
+            true,
+            json!({"/schema": "effigy.docs.json-examples.v1", "/ok": true, "/block_count": 2}),
+        ),
+        (
+            "index missing",
+            &["index"],
+            &[
+                (
+                    "docs/notes/README.md",
+                    "# Logs\n\n- [One](./2026-03/one.md)\n",
+                ),
+                ("docs/notes/2026-03/one.md", "# One\n"),
+                ("docs/notes/2026-03/two.md", "# Two\n"),
+            ],
+            false,
+            json!({"/schema": "effigy.docs.index-check.v1", "/ok": false, "/missing/0": "2026-03/two.md"}),
+        ),
+        (
+            "workflow-paths",
+            &["workflow-paths"],
+            &[
+                (
+                    "docs/guides/example.md",
+                    "See .github-bak/workflows/json-contracts.yml for details.\n",
+                ),
+                (
+                    ".github/workflows/json-contracts.yml",
+                    "name: JSON Contracts\n",
+                ),
+            ],
+            false,
+            json!({
+                "/schema": "effigy.docs.workflow-path-check.v1", "/ok": false,
+                "/findings/0/workflow_path": ".github-bak/workflows/json-contracts.yml",
+                "/findings/0/reason": "stale workflow path",
+                "/findings/0/suggestion": ".github/workflows/json-contracts.yml",
+            }),
+        ),
+        (
+            "index named",
+            &["index", "--policy-index", "topic"],
+            &[
+                ("effigy.toml", DOCS_POLICY_INDEX),
+                ("docs/knowledge/README.md", DOCS_POLICY_INDEX_PAGE),
+                ("docs/knowledge/blueprint.md", "# Blueprint\n"),
+                ("docs/knowledge/history/README.md", "# History\n"),
+                ("docs/knowledge/history/old.md", "# Old\n"),
+            ],
+            true,
+            json!({
+                "/schema": "effigy.docs.index-check.v1", "/ok": true,
+                "/policy_index": "topic", "/section": "Vision Artifacts",
+            }),
+        ),
+        (
+            "next-action named",
+            &["next-action", "--policy", "topic"],
+            &[
+                ("effigy.toml", DOCS_POLICY_INDEX),
+                DOCS_POLICY_VERBS,
+                ("docs/knowledge/README.md", DOCS_POLICY_INDEX_PAGE),
+                (
+                    "docs/knowledge/blueprint.md",
+                    "# Blueprint\n\n## Next move\n\n- Execute the follow-up batch.\n",
+                ),
+                ("docs/knowledge/history/README.md", "# History\n"),
+            ],
+            true,
+            json!({"/schema": "effigy.docs.next-action-check.v1", "/ok": true, "/policy": "topic"}),
+        ),
+        (
+            "next-action heading",
+            &["next-action", "--policy", "topic"],
+            &[
+                ("effigy.toml", DOCS_POLICY_INDEX),
+                DOCS_POLICY_VERBS,
+                ("docs/knowledge/README.md", DOCS_POLICY_INDEX_PAGE),
+                (
+                    "docs/knowledge/blueprint.md",
+                    "# Blueprint\n\n## Next Steps\n\n- Execute the follow-up batch.\n",
+                ),
+            ],
+            false,
+            json!({
+                "/schema": "effigy.docs.next-action-check.v1", "/ok": false, "/findings/0/kind": "missing-heading",
+            }),
+        ),
+        (
+            "next-action verb",
+            &["next-action", "--policy", "topic"],
+            &[
+                ("effigy.toml", DOCS_POLICY_INDEX),
+                DOCS_POLICY_VERBS,
+                ("docs/knowledge/README.md", DOCS_POLICY_INDEX_PAGE),
+                (
+                    "docs/knowledge/blueprint.md",
+                    "# Blueprint\n\n## Next move\n\nConsider the follow-up batch.\n",
+                ),
+            ],
+            false,
+            json!({
+                "/schema": "effigy.docs.next-action-check.v1", "/ok": false,
+                "/findings/0/kind": "non-actionable", "/findings/0/verb": "consider",
+            }),
+        ),
+        (
+            "headings",
+            &[
+                "headings",
+                "docs/guides/example.md",
+                "--require-heading",
+                "## Vision Alignment",
+            ],
+            &[("docs/guides/example.md", "# Example\n\n## Something Else\n")],
+            false,
+            json!({"/schema": "effigy.docs.heading-check.v1", "/findings/0/kind": "missing-heading"}),
+        ),
+        (
+            "contains",
+            &[
+                "contains",
+                "docs/example.md",
+                "--require",
+                "Vision Target Delta",
+            ],
+            &[("docs/example.md", "# Example\n")],
+            false,
+            json!({"/schema": "effigy.docs.contains-check.v1", "/findings/0/kind": "missing-text"}),
+        ),
+        (
+            "paths",
+            &["paths", "README.md", "docs/README.md"],
+            &[("README.md", "# Fixture\n")],
+            false,
+            json!({"/schema": "effigy.docs.path-check.v1", "/findings/0/kind": "missing-path"}),
+        ),
+        (
+            "forbidden",
+            &["forbidden", "AGENTS.md", "--forbid", "--repo ."],
+            &[("AGENTS.md", "Run `effigy tasks --repo .`\n")],
+            false,
+            json!({"/schema": "effigy.docs.forbidden-check.v1", "/findings/0/kind": "forbidden-text"}),
+        ),
+    ];
+    for (name, args, files, success, expected) in cases {
+        let root = temp_workspace(&format!("docs-check-{}", name.replace(' ', "-")));
+        for (path, contents) in *files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        }
+        let command = [&["docs", "check"][..], args].concat();
+        let output = run_json_cli_command(&root, &command);
+        assert_eq!(output.status.success(), *success, "{name}: {output:?}");
+        let parsed = parse_stdout_json(&output);
+        let details: Value = if *success {
+            parsed["result"].clone()
+        } else {
+            serde_json::from_str(parsed["error"]["message"].as_str().expect(name)).expect(name)
+        };
+        for (pointer, value) in expected.as_object().unwrap() {
+            assert_eq!(details.pointer(pointer), Some(value), "{name}: {pointer}");
+        }
+        if matches!(*name, "links default" | "links generated") {
+            let checked = details["checked_files"].as_array().expect(name);
+            let paths = checked.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            let expected_paths: &[&str] = if *name == "links default" {
+                &["docs/notes/2026-03/example.md", "docs/research/example.md"]
+            } else {
+                assert!(
+                    !paths
+                        .iter()
+                        .any(|p| p.contains("/target/") || p.contains("/node_modules/")),
+                    "{paths:?}"
+                );
+                &["docs/guides/example.md"]
+            };
+            for path in expected_paths {
+                assert!(
+                    paths.iter().any(|checked| checked.ends_with(path)),
+                    "{name}: {paths:?}"
+                );
+            }
+        }
+        if *name == "links missing" {
+            let broken = &details["broken_links"][0];
+            assert!(
+                broken["file"].as_str().unwrap().ends_with("docs/gone.md"),
+                "{broken}"
+            );
+            assert!(!broken["reason"].as_str().unwrap().is_empty(), "{broken}");
+        }
+    }
 }
 
 #[test]
@@ -273,304 +383,6 @@ fn cli_docs_add_log_index_json_fails_closed_without_active_logs() {
         untouched, original,
         "failed insert leaves the file byte-identical"
     );
-}
-
-#[test]
-fn cli_docs_check_workflow_paths_json_reports_stale_workflow_reference() {
-    let root = temp_workspace("docs-check-workflow-paths");
-    fs::create_dir_all(root.join("docs/guides")).expect("mkdir guides");
-    fs::create_dir_all(root.join(".github/workflows")).expect("mkdir workflows");
-    fs::write(
-        root.join("docs/guides/example.md"),
-        "See .github-bak/workflows/json-contracts.yml for details.\n",
-    )
-    .expect("write guide");
-    fs::write(
-        root.join(".github/workflows/json-contracts.yml"),
-        "name: JSON Contracts\n",
-    )
-    .expect("write workflow");
-
-    let output = run_json_cli_command(&root, &["docs", "check", "workflow-paths"]);
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.workflow-path-check.v1");
-    assert_eq!(details["ok"], false);
-    assert_eq!(
-        details["findings"][0]["workflow_path"],
-        ".github-bak/workflows/json-contracts.yml"
-    );
-    assert_eq!(details["findings"][0]["reason"], "stale workflow path");
-    assert_eq!(
-        details["findings"][0]["suggestion"],
-        ".github/workflows/json-contracts.yml"
-    );
-}
-
-#[test]
-fn cli_docs_check_index_json_uses_named_policy_index() {
-    let root = temp_workspace("docs-check-index-policy");
-    fs::create_dir_all(root.join("docs/knowledge/history")).expect("mkdir vision");
-    fs::write(
-        root.join("effigy.toml"),
-        "[docs_policy.indexes.topic]\nfile = \"docs/knowledge/README.md\"\ndir = \"docs/knowledge\"\nsection = \"Vision Artifacts\"\nexclude = [\"history/**\"]\n",
-    )
-    .expect("write manifest");
-    fs::write(
-        root.join("docs/knowledge/README.md"),
-        "# Vision\n\n## Vision Artifacts\n1. [Blueprint](./blueprint.md)\n2. [History](history/README.md)\n",
-    )
-    .expect("write index");
-    fs::write(root.join("docs/knowledge/blueprint.md"), "# Blueprint\n").expect("write blueprint");
-    fs::write(root.join("docs/knowledge/history/README.md"), "# History\n")
-        .expect("write history index");
-    fs::write(root.join("docs/knowledge/history/old.md"), "# Old\n").expect("write history");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "index", "--policy-index", "topic"],
-    );
-    assert!(output.status.success());
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.docs.index-check.v1");
-    assert_eq!(parsed["result"]["ok"], true);
-    assert_eq!(parsed["result"]["policy_index"], "topic");
-    assert_eq!(parsed["result"]["section"], "Vision Artifacts");
-}
-
-#[test]
-fn cli_docs_check_next_action_json_uses_named_policy() {
-    let root = temp_workspace("docs-check-next-action-policy");
-    fs::create_dir_all(root.join("docs/knowledge")).expect("mkdir vision");
-    fs::create_dir_all(root.join("fixtures")).expect("mkdir fixtures");
-    fs::write(
-        root.join("effigy.toml"),
-        "[docs_policy.indexes.topic]\nfile = \"docs/knowledge/README.md\"\ndir = \"docs/knowledge\"\nsection = \"Vision Artifacts\"\nexclude = [\"history/**\"]\n\n[docs_policy.next_actions.topic]\nindex = \"topic\"\nheading = \"## Next move\"\nallowlist_file = \"fixtures/verbs.txt\"\n",
-    )
-    .expect("write manifest");
-    fs::write(root.join("fixtures/verbs.txt"), "ship\nreview\nexecute\n").expect("write verbs");
-    fs::write(
-        root.join("docs/knowledge/README.md"),
-        "# Vision\n\n## Vision Artifacts\n1. [Blueprint](./blueprint.md)\n2. [History](history/README.md)\n",
-    )
-    .expect("write index");
-    fs::write(
-        root.join("docs/knowledge/blueprint.md"),
-        "# Blueprint\n\n## Next move\n\n- Execute the follow-up batch.\n",
-    )
-    .expect("write artifact");
-    fs::create_dir_all(root.join("docs/knowledge/history")).expect("mkdir history");
-    fs::write(root.join("docs/knowledge/history/README.md"), "# History\n")
-        .expect("write history index");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "next-action", "--policy", "topic"],
-    );
-    assert!(output.status.success());
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(
-        parsed["result"]["schema"],
-        "effigy.docs.next-action-check.v1"
-    );
-    assert_eq!(parsed["result"]["ok"], true);
-    assert_eq!(parsed["result"]["policy"], "topic");
-}
-
-#[test]
-fn cli_docs_check_next_action_json_rejects_missing_heading() {
-    let root = temp_workspace("docs-check-next-action-missing-heading");
-    fs::create_dir_all(root.join("docs/knowledge")).expect("mkdir vision");
-    fs::create_dir_all(root.join("fixtures")).expect("mkdir fixtures");
-    fs::write(
-        root.join("effigy.toml"),
-        "[docs_policy.indexes.topic]\nfile = \"docs/knowledge/README.md\"\ndir = \"docs/knowledge\"\nsection = \"Vision Artifacts\"\n\n[docs_policy.next_actions.topic]\nindex = \"topic\"\nheading = \"## Next move\"\nallowlist_file = \"fixtures/verbs.txt\"\n",
-    )
-    .expect("write manifest");
-    fs::write(root.join("fixtures/verbs.txt"), "ship\nreview\nexecute\n").expect("write verbs");
-    fs::write(
-        root.join("docs/knowledge/README.md"),
-        "# Vision\n\n## Vision Artifacts\n1. [Blueprint](./blueprint.md)\n",
-    )
-    .expect("write index");
-    fs::write(
-        root.join("docs/knowledge/blueprint.md"),
-        "# Blueprint\n\n## Next Steps\n\n- Execute the follow-up batch.\n",
-    )
-    .expect("write artifact");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "next-action", "--policy", "topic"],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.next-action-check.v1");
-    assert_eq!(details["ok"], false);
-    assert_eq!(details["findings"][0]["kind"], "missing-heading");
-}
-
-#[test]
-fn cli_docs_check_next_action_json_rejects_non_actionable_verb() {
-    let root = temp_workspace("docs-check-next-action-non-actionable");
-    fs::create_dir_all(root.join("docs/knowledge")).expect("mkdir vision");
-    fs::create_dir_all(root.join("fixtures")).expect("mkdir fixtures");
-    fs::write(
-        root.join("effigy.toml"),
-        "[docs_policy.indexes.topic]\nfile = \"docs/knowledge/README.md\"\ndir = \"docs/knowledge\"\nsection = \"Vision Artifacts\"\n\n[docs_policy.next_actions.topic]\nindex = \"topic\"\nheading = \"## Next move\"\nallowlist_file = \"fixtures/verbs.txt\"\n",
-    )
-    .expect("write manifest");
-    fs::write(root.join("fixtures/verbs.txt"), "ship\nreview\nexecute\n").expect("write verbs");
-    fs::write(
-        root.join("docs/knowledge/README.md"),
-        "# Vision\n\n## Vision Artifacts\n1. [Blueprint](./blueprint.md)\n",
-    )
-    .expect("write index");
-    fs::write(
-        root.join("docs/knowledge/blueprint.md"),
-        "# Blueprint\n\n## Next move\n\nConsider the follow-up batch.\n",
-    )
-    .expect("write artifact");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "next-action", "--policy", "topic"],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.next-action-check.v1");
-    assert_eq!(details["ok"], false);
-    assert_eq!(details["findings"][0]["kind"], "non-actionable");
-    assert_eq!(details["findings"][0]["verb"], "consider");
-}
-
-#[test]
-fn cli_docs_check_headings_json_reports_missing_heading() {
-    let root = temp_workspace("docs-check-headings");
-    fs::create_dir_all(root.join("docs/guides")).expect("mkdir guides");
-    fs::write(
-        root.join("docs/guides/example.md"),
-        "# Example\n\n## Something Else\n",
-    )
-    .expect("write guide");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
-            "headings",
-            "docs/guides/example.md",
-            "--require-heading",
-            "## Vision Alignment",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.heading-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-heading");
-}
-
-#[test]
-fn cli_docs_check_contains_json_reports_missing_text() {
-    let root = temp_workspace("docs-check-contains");
-    fs::create_dir_all(root.join("docs")).expect("mkdir docs");
-    fs::write(root.join("docs/example.md"), "# Example\n").expect("write doc");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
-            "contains",
-            "docs/example.md",
-            "--require",
-            "Vision Target Delta",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.contains-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-text");
-}
-
-#[test]
-fn cli_docs_check_paths_json_reports_missing_path() {
-    let root = temp_workspace("docs-check-paths");
-    fs::write(root.join("README.md"), "# Fixture\n").expect("write readme");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "paths", "README.md", "docs/README.md"],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.path-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-path");
-}
-
-#[test]
-fn cli_docs_check_forbidden_json_reports_forbidden_text() {
-    let root = temp_workspace("docs-check-forbidden");
-    fs::write(root.join("AGENTS.md"), "Run `effigy tasks --repo .`\n").expect("write agents");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
-            "forbidden",
-            "AGENTS.md",
-            "--forbid",
-            "--repo .",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.forbidden-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "forbidden-text");
 }
 
 const CONTRACT_REPO_MANIFEST: &str = "[contracts]\nschema_index = \"docs/knowledge/contracts/json-schema-index.json\"\nselection_contract = \"docs/knowledge/contracts/json-selection-contract.json\"\n";
@@ -795,159 +607,94 @@ fn cli_contracts_check_json_rejects_malformed_payload_schema_with_stable_identit
 
 #[test]
 fn cli_contracts_contract_body_refusal_keeps_its_bytes() {
-    // `human.what_failed` is `HumanError`'s 512-byte bound of `error.message`, so
-    // where that bound cuts moves with the repo root's length. Give the fixture
-    // root a fixed absolute length: the cut then lands on the same bytes on every
-    // machine, so the complete output stays pinned and only the path itself is
-    // normalized.
-    const CONTROLLED_ROOT_LEN: usize = 160;
-    let fixture = temp_workspace("contracts-body-refusal-bytes");
-    let fixture_len = fixture.display().to_string().len();
-    assert!(
-        fixture_len + 2 <= CONTROLLED_ROOT_LEN,
-        "fixture root {fixture_len} bytes leaves no room for a {CONTROLLED_ROOT_LEN}-byte repo root"
-    );
-    let root = fixture.join("r".repeat(CONTROLLED_ROOT_LEN - fixture_len - 1));
-    assert_eq!(root.display().to_string().len(), CONTROLLED_ROOT_LEN);
-    fs::create_dir_all(&root).expect("create repo root");
+    use serde_json::json;
+
+    // A long absolute path makes the nested refusal cross the human line bound.
+    let fixture = temp_workspace("contracts-body-refusal");
+    let root = fixture.join("r".repeat(159 - fixture.display().to_string().len()));
+    fs::create_dir(&root).unwrap();
     fs::write(
         root.join("effigy.toml"),
-        "[contracts]\nschema_index = \"index.json\"\n",
+        "[contracts]\nschema_index = 'index.json'\n",
     )
-    .expect("write manifest");
+    .unwrap();
     fs::write(
         root.join("index.json"),
-        "{\n  \"version\": 1,\n  \"payload_schemas\": { \"effigy.command.v1\": \"missing.json\" },\n  \"schemas\": []\n}\n",
+        r#"{"version":1,"payload_schemas":{"effigy.command.v1":"missing.json"},"schemas":[]}"#,
     )
-    .expect("write index");
+    .unwrap();
 
-    // The refusal is presented identically in both modes: the human line is the
-    // check-json refusal reason, and the JSON envelope carries the check-json
-    // identity as its `error.message` string. Both complete streams are pinned,
-    // including the bounded `human.what_failed` view of that message.
-    let run_check_json = |json: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        if json {
-            command.arg("--json");
-        }
-        command
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .args(args)
             .arg("--repo")
             .arg(&root)
             .args(["contracts", "check-json"])
             .env("NO_COLOR", "1")
             .env("EFFIGY_BROWSER_TERMINAL_COLS", "240")
+            .env("EFFIGY_ACTIVE_VERSION", "v9.8.7")
             .output_owned()
-            .expect("run effigy")
+            .expect("run effigy");
+        assert!(!output.status.success());
+        output
     };
-    let text = run_check_json(false);
-    assert!(!text.status.success());
-    let json = run_check_json(true);
-    assert!(!json.status.success());
-
-    // Only values that move with the environment are normalized: the fixture
-    // root (it appears in the refusal) and the release version (it moves on
-    // every version bump), plus the header's border run, whose width follows the
-    // root path.
-    let repo_root = root.display().to_string();
-    let version = env!("CARGO_PKG_VERSION");
-    let normalize = |bytes: &[u8]| -> String {
-        let text = String::from_utf8_lossy(bytes).replace(&repo_root, "<repo>");
-        let text = text.replace(&format!("v{version}"), "<version>");
-        let text = text.replace(version, "<version>");
-        let mut collapsed = String::with_capacity(text.len());
-        let mut previous_border = false;
-        for character in text.chars() {
-            let border = character == '─';
-            if !(border && previous_border) {
-                collapsed.push(character);
-            }
-            previous_border = border;
-        }
-        collapsed
-    };
-
+    let missing = root.join("missing.json");
+    let reason = format!(
+        "failed to read {}: No such file or directory (os error 2)",
+        missing.display()
+    );
+    let text = invoke(&[]);
     assert_eq!(
-        normalize(&text.stdout),
-        "\n╭─╮\n│ EFFIGY  <repo> │\n╰─ <version> ╯\n\n"
+        String::from_utf8(text.stderr).unwrap(),
+        format!("\n[error] {reason}\n\n")
     );
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    let lines = stdout.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 5, "{stdout}");
     assert_eq!(
-        normalize(&text.stderr),
-        "\n[error] failed to read <repo>/missing.json: No such file or directory (os error 2)\n\n"
+        (lines[0], lines[2], lines[4]),
+        ("", format!("│ EFFIGY  {} │", root.display()).as_str(), "")
     );
+    assert!(lines[1]
+        .trim_start_matches('╭')
+        .trim_end_matches('╮')
+        .chars()
+        .all(|c| c == '─'));
+    assert!(lines[3]
+        .strip_prefix('╰')
+        .and_then(|line| line.strip_suffix(" v9.8.7 ╯"))
+        .is_some_and(|border| border.chars().all(|c| c == '─')));
 
-    assert_eq!(normalize(&json.stderr), "");
-    // The bounded `what_failed` keeps both ends of the refusal: the head names
-    // the payload and the tail names the schema it was read against, so a cut
-    // never hides the reason the line ended with (effigy#1003).
-    let rendered = normalize(&json.stdout);
-    let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("json envelope");
-    let what_failed = parsed["error"]["human"]["what_failed"]
-        .as_str()
-        .expect("bounded what_failed")
-        .to_owned();
-    let message = parsed["error"]["message"]
-        .as_str()
-        .expect("complete refusal message");
+    let json = invoke(&["--json"]);
+    assert!(json.stderr.is_empty(), "{json:?}");
+    let envelope = parse_stdout_json(&json);
+    let message = json!({
+        "changed_only_base": null, "checks": 1,
+        "failures": [{"command": missing, "reason": reason, "schema": "effigy.json-contract-body.v1"}],
+        "index": root.join("index.json"), "ok": false, "schema": "effigy.contracts.check-json.v1",
+        "schema_version": 1, "selection": {"changed_only_base": null, "count": 0, "selected": []},
+        "selection_artifact": null, "selection_contract": null,
+    }).to_string();
+    let human = envelope["error"]["human"]["what_failed"].as_str().unwrap();
     assert!(
-        what_failed.starts_with(r#"{"changed_only_base":null"#),
-        "{what_failed}"
-    );
-    // The human bound wraps one long line at word boundaries rather than cutting
-    // it (effigy#1003), so the reason the line ended with is still present even
-    // when a wrap splits it: compare on collapsed whitespace, and hold the bound
-    // itself to one evidence line per wrapped line.
-    let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let tail = collapse(&message[message.len().saturating_sub(96)..]);
-    assert!(
-        collapse(&what_failed).ends_with(&tail),
-        "the bounded line keeps the reason it ended with: {what_failed}"
-    );
-    assert!(
-        what_failed
-            .lines()
-            .all(|line| line.len() <= effigy_ui::human::MAX_EVIDENCE_BYTES),
-        "{what_failed}"
+        human.contains('\n') && human.lines().all(|line| line.len() <= 512),
+        "{human}"
     );
     assert_eq!(
-        rendered,
-        r#"{
-  "binary": {
-    "active_version": "<version>",
-    "display_version": "<version>",
-    "name": "effigy",
-    "version": "<version>"
-  },
-  "command": {
-    "kind": "contracts",
-    "name": "contracts"
-  },
-  "error": {
-    "details": null,
-    "human": {
-      "evidence": [],
-      "next_action": null,
-      "what_failed": "__WHAT_FAILED__"
-    },
-    "kind": "refused",
-    "message": "{\"changed_only_base\":null,\"checks\":1,\"failures\":[{\"command\":\"<repo>/missing.json\",\"reason\":\"failed to read <repo>/missing.json: No such file or directory (os error 2)\",\"schema\":\"effigy.json-contract-body.v1\"}],\"index\":\"<repo>/index.json\",\"ok\":false,\"schema\":\"effigy.contracts.check-json.v1\",\"schema_version\":1,\"selection\":{\"changed_only_base\":null,\"count\":0,\"selected\":[]},\"selection_artifact\":null,\"selection_contract\":null}",
-    "type": "RunnerError"
-  },
-  "ok": false,
-  "output_truncated": false,
-  "result": null,
-  "schema": "effigy.command.v1",
-  "schema_version": 1,
-  "warnings": []
-}
-"#
-        .replace(
-            "__WHAT_FAILED__",
-            // The literal is a JSON document, so the field is embedded escaped.
-            &serde_json::to_string(&what_failed).expect("escaped what_failed")[1..]
-                .strip_suffix('"')
-                .map(str::to_owned)
-                .expect("quoted what_failed")
-        )
+        human.split_whitespace().collect::<Vec<_>>(),
+        message.split_whitespace().collect::<Vec<_>>()
+    );
+    let expected = json!({
+            "binary": {"active_version": "v9.8.7", "display_version": "v9.8.7", "name": "effigy", "version": env!("CARGO_PKG_VERSION")},
+            "command": {"kind": "contracts", "name": "contracts"},
+            "error": {"details": null, "human": {"evidence": [], "next_action": null, "what_failed": human},
+                      "kind": "refused", "message": message, "type": "RunnerError"},
+            "ok": false, "output_truncated": false, "result": null,
+            "schema": "effigy.command.v1", "schema_version": 1, "warnings": [],
+    });
+    assert_eq!(
+        json.stdout,
+        format!("{}\n", serde_json::to_string_pretty(&expected).unwrap()).into_bytes()
     );
 }
 
@@ -2874,6 +2621,17 @@ fn install_fake_container_runtime(
         shell_quote(&fixture_inspect),
         shell_quote(&fixture_volumes)
     );
+    let fixture_context = fixture_context
+        + r#"
+check_runtime_secret_files() {
+  if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+    test -z "${DATABASE_URL+x}"
+    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.env"
+    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.json"
+    printf 'runtime files ready\n' >> "$EFFIGY_TEST_RUNTIME_SECRET_READ"
+  fi
+}
+"#;
 
     write_executable(
         &colima,
@@ -2910,20 +2668,6 @@ if [ "${1:-}" = "ssh" ]; then
 fi
 case "$*" in
   *"nerdctl --profile "*)
-    if [ -n "${EFFIGY_TEST_COLIMA_ENV_FILE_LOG:-}" ]; then
-      env_pending=0
-      for env_arg in "$@"; do
-        if [ "$env_pending" = 1 ]; then
-          {
-            printf "env-file %s\n" "$env_arg"
-            /bin/cat "$env_arg" 2>/dev/null || true
-          } >> "$EFFIGY_TEST_COLIMA_ENV_FILE_LOG"
-          env_pending=0
-          continue
-        fi
-        if [ "$env_arg" = "--env-file" ]; then env_pending=1; fi
-      done
-    fi
     subcmd=""
     for arg in "$@"; do
       case "$arg" in
@@ -2935,6 +2679,7 @@ case "$*" in
     done
     case "$subcmd" in
       up)
+        check_runtime_secret_files
         # Acowtancy #756's race: nerdctl's restart manager settled a container
         # between Compose's create and start when the file it was handed named a
         # restart policy, and Compose reported the create as failed.
@@ -3359,9 +3104,16 @@ if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
 fi
 case "$subcmd" in
   up)
+    check_runtime_secret_files
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+      : > "$EFFIGY_TEST_SERVICE_STATE_FILE"
+    fi
     printf "compose-up\n"
     ;;
   ps)
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ] && [ ! -f "$EFFIGY_TEST_SERVICE_STATE_FILE" ]; then
+      exit 0
+    fi
     case "$*" in
       *"--format"*)
         case "$*" in
@@ -3490,6 +3242,9 @@ case "$subcmd" in
     esac
     ;;
   down)
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+      rm -f "$EFFIGY_TEST_SERVICE_STATE_FILE"
+    fi
     printf "compose-down\n"
     ;;
   update)
@@ -4488,6 +4243,7 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         std::env::var("PATH").expect("PATH")
     );
 
+    let home = effigy_test_support::short_tempdir("pull-prod-home-").expect("private home");
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("container")
         .arg("data")
@@ -4497,11 +4253,8 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         .arg(&root)
         .arg("--json")
         .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
+        .env("HOME", home.path())
+        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
         .env("PATH", path)
         .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
         .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
@@ -4706,8 +4459,6 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
     assert_eq!(parsed["result"]["colima_started"], true);
     assert_eq!(parsed["result"]["health"], "ready");
     let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
-    // v0.15 renders an isolated Compose env file, so the `--env-file` input
-    // sits between `compose` and the first `-f` generation input.
     let compose_up = colima_invocations
         .lines()
         .find(|line| line.contains("nerdctl --profile dev -- compose "))
@@ -4722,93 +4473,216 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
     );
 }
 
-/// A secret-bearing Compose launch on the Colima fallback runs in retained
-/// kernel custody: the VM reader is handed its interpolation file, the value
-/// never reaches Effigy's output, and the file is gone once the group closed
-/// (Tom's #534 ruling, effigy#1003).
 #[test]
-fn cli_container_up_detached_delivers_a_secret_bearing_compose_env_through_custody() {
-    const SENTINEL: &str = "postgres://fixture/effigy-retained-1003";
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
-    let port = listener.local_addr().expect("addr").port();
-    write_container_fixture_without_host_ports(
-        &root,
-        Some(&format!("tcp://127.0.0.1:{port}")),
-        "./app:/workspace",
-    );
-    append_required_container_secret(&root);
-    write_locked_test_vault(&root, "vault-passphrase", &[("database_url", SENTINEL)]);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let env_files = root.join("colima-env-files.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--detach")
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
+fn cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends() {
+    const VALUES: [&str; 2] = ["container-fixture-value-one", "container-fixture-value-two"];
+    for backend in ["docker", "colima"] {
+        let private = effigy_test_support::Fixture::workspace("effigy-runtime-files-")
+            .expect("exclusive fake runtime fixture");
+        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
+        let port = listener.local_addr().expect("addr").port();
+        fs::create_dir_all(root.join("app")).expect("checkout source");
+        fs::write(
+            root.join("effigy.toml"),
+            format!(
+                r#"
+[containers]
+default = "web"
+[containers.web]
+driver = "colima"
+profile = "dev"
+project_name = "fixture-web-dev"
+primary_service = "app"
+working_dir = "/workspace"
+[containers.web.health]
+check = "tcp://127.0.0.1:{port}"
+timeout_secs = 2
+[containers.web.host]
+mounts = ["./app:/workspace"]
+[containers.web.services.app]
+catalog = "checkout-copy"
+"#
+            ),
         )
-        .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_ENV_FILE_LOG", &env_files)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env(
-            "EFFIGY_TEST_SERVICE_STATE_FILE",
-            root.join("service-running"),
+        .expect("manifest");
+        let catalog = root.join("infra/dev/catalog/checkout-copy");
+        fs::create_dir_all(&catalog).expect("catalog");
+        fs::write(
+            catalog.join("service.toml"),
+            "[service]\nname = 'checkout-copy'\ndescription = 'Fixture build'\n",
         )
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "up failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.up.v1");
-    assert_eq!(parsed["result"]["health"], "ready");
-    assert!(
-        !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
-        "the value never reaches Effigy's own output: {stdout}\n{stderr}"
-    );
-    let handed = fs::read_to_string(&env_files).expect("the fake VM reader ran");
-    assert!(
-        handed.contains(&format!("DATABASE_URL={SENTINEL}")),
-        "the VM reader was handed the value through its env file: {handed}"
-    );
-    let compose_env = private_home(&root).join(".effigy/compose-env");
-    let leftover: Vec<String> = fs::read_dir(&compose_env)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("compose-") && name.ends_with(".env"))
-                .collect()
+        .unwrap();
+        fs::write(
+            catalog.join("compose.fragment.yml"),
+            format!("services:\n  '{{{{ service_name }}}}':\n    build:\n      context: '{}'\n      dockerfile: Dockerfile\n    command: [sh, -lc, 'sleep 3600']\n", root.display()),
+        ).expect("write checkout build");
+        fs::write(root.join("Dockerfile"), "FROM alpine:3.20\nCOPY . /app\n")
+            .expect("write checkout-copying Dockerfile");
+        append_required_container_secret(&root);
+        let (bin_dir, colima_state) = install_fake_container_runtime(&root);
+        let docker_args = root.join("docker-args.log");
+        let colima_args = root.join("colima-args.log");
+        let log_follow = root.join("log-follow.marker");
+        let read_marker = root.join("backend-saw-runtime-files");
+        let private_home = tempfile::tempdir().expect("private home outside the build context");
+        let home = private_home.path().canonicalize().expect("canonical home");
+        let runtime_dir = effigy_containers::with_test_effigy_home(&home.join(".effigy"), || {
+            effigy_containers::runtime_secret_stage_dir(&root, "web")
         })
-        .unwrap_or_default();
-    assert!(
-        leftover.is_empty(),
-        "verified closure removed the interpolation file: {leftover:?}"
-    );
+        .expect("runtime directory");
+        assert!(!runtime_dir.starts_with(&root));
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").expect("PATH")
+        );
+        let run = |command: &str| {
+            Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(["container", command, "--repo"])
+                .arg(&root)
+                .args(if command == "up" {
+                    &["--detach", "--json"][..]
+                } else {
+                    &["--json"]
+                })
+                .env("NO_COLOR", "1")
+                .env("HOME", &home)
+                .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
+                .env("EFFIGY_COMPOSE_BACKEND", backend)
+                .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
+                .env_remove("DATABASE_URL")
+                .env("PATH", &path)
+                .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
+                .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
+                .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
+                .env(
+                    "EFFIGY_TEST_SERVICE_STATE_FILE",
+                    root.join("service-running"),
+                )
+                .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
+                .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
+                .env("EFFIGY_TEST_RUNTIME_SECRET_DIR", &runtime_dir)
+                .env("EFFIGY_TEST_RUNTIME_SECRET_READ", &read_marker)
+                .output_owned()
+                .expect("run effigy")
+        };
+
+        for value in VALUES {
+            write_locked_test_vault(&root, "vault-passphrase", &[("database_url", value)]);
+            let output = run("up");
+            assert!(output.status.success(), "{backend} up failed: {output:?}");
+            let report = parse_stdout_json(&output);
+            assert_eq!(report["result"]["schema"], "effigy.container.up.v1");
+            assert_eq!(report["result"]["health"], "ready");
+            let env_file = runtime_dir.join("runtime.env");
+            let json_file = runtime_dir.join("runtime.json");
+            let env = fs::read_to_string(&env_file).expect("runtime.env");
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&json_file).expect("runtime.json"))
+                    .expect("runtime JSON");
+            assert!(env.contains(value), "the env file holds the current value");
+            assert!(
+                json["DATABASE_URL"] == value,
+                "the JSON file holds the current value"
+            );
+            for (path, mode) in [
+                (&runtime_dir, 0o700),
+                (&env_file, 0o600),
+                (&json_file, 0o600),
+            ] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+            }
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(
+                    VALUES.iter().all(|value| !text.contains(value)),
+                    "secret in output"
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
+        let invocations = fs::read_to_string(if backend == "docker" {
+            &docker_args
+        } else {
+            &colima_args
+        })
+        .expect("selected backend received argv");
+        assert!(!invocations.contains("--env-file"));
+        assert!(!invocations.contains("--force-recreate"));
+        let mount = format!("{}:/run/effigy/secrets:ro", runtime_dir.display());
+        assert!(compose_inputs(&invocations).iter().any(|path| {
+            let rendered = fs::read_to_string(path).expect("rendered Compose file");
+            assert!(
+                VALUES.iter().all(|value| !rendered.contains(value)),
+                "secret in Compose"
+            );
+            let compose: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap();
+            let build = &compose["services"]["app"]["build"];
+            let context = build["context"].as_str().map(std::path::PathBuf::from);
+            rendered.contains(&mount)
+                && context.as_deref() == Some(root.as_path())
+                && build["dockerfile"].as_str() == Some("Dockerfile")
+        }));
+        assert!(!home.join(".effigy/compose-env").exists());
+        assert_runtime_fixture_only_has_secrets_in_delivery_files(&root, &runtime_dir, &VALUES);
+        assert_runtime_fixture_only_has_secrets_in_delivery_files(&home, &runtime_dir, &VALUES);
+        let down = run("down");
+        assert!(down.status.success(), "{backend} down failed: {down:?}");
+        assert!(!runtime_dir.exists());
+
+        let fragment = catalog.join("compose.fragment.yml");
+        let previous = fs::read_to_string(&fragment).expect("read build fragment");
+        fs::write(
+            &fragment,
+            previous.replace(root.to_str().unwrap(), home.to_str().unwrap()),
+        )
+        .expect("point the build at an ancestor of the secret store");
+        let refused = run("up");
+        assert!(!refused.status.success(), "unsafe build reached Compose");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            output.contains("build context overlaps Effigy runtime secret storage"),
+            "{output}"
+        );
+        assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
+    }
+}
+
+/// Check the fake backend's argv and retained logs, the render, and the
+/// fixture's journals and reports without printing any matched bytes.
+fn assert_runtime_fixture_only_has_secrets_in_delivery_files(
+    directory: &std::path::Path,
+    runtime_dir: &std::path::Path,
+    values: &[&str],
+) {
+    for entry in fs::read_dir(directory).expect("fixture directory") {
+        let entry = entry.expect("fixture entry");
+        let path = entry.path();
+        let kind = entry.file_type().expect("fixture entry type");
+        if kind.is_dir() {
+            assert_runtime_fixture_only_has_secrets_in_delivery_files(&path, runtime_dir, values);
+        } else if kind.is_file()
+            && path != runtime_dir.join("runtime.env")
+            && path != runtime_dir.join("runtime.json")
+        {
+            let bytes = fs::read(&path).expect("fixture entry bytes");
+            assert!(
+                values.iter().all(|value| !bytes
+                    .windows(value.len())
+                    .any(|candidate| candidate == value.as_bytes())),
+                "a secret reached {}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -4927,9 +4801,7 @@ fn compose_inputs(log: &str) -> std::collections::BTreeSet<String> {
 
 /// Keep the fake-runtime up proofs in one libtest process so concurrent
 /// cold activations exercise their original budgets and report full JSON errors.
-/// The secret-bearing case is here on purpose: it runs the same cold activation
-/// and adds retained custody, so a custody admission that serialised the
-/// cohort would fail here rather than in a quiet isolated process.
+/// The runtime-file case covers secret staging during concurrent activations.
 #[test]
 fn shared_cli_container_up_cohort() {
     let mut command = Command::new(std::env::current_exe().expect("CLI test binary"));
@@ -4955,7 +4827,7 @@ fn shared_cli_container_up_cohort() {
     let stdout = String::from_utf8(output.stdout).expect("cohort stdout");
     for test in [
         "cli_container_up_detached_starts_colima_and_reports_ready",
-        "cli_container_up_detached_delivers_a_secret_bearing_compose_env_through_custody",
+        "cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends",
         "cli_container_up_null_dns_overlay_reaches_fake_colima_and_keeps_budget_refusal",
         "cli_container_up_applies_the_restart_policy_after_compose_started_the_stack",
     ] {
@@ -7218,6 +7090,7 @@ fn run_cli_command_in_dir(cwd: &std::path::Path, args: &[&str]) -> std::process:
         .current_dir(cwd)
         .args(args)
         .env("NO_COLOR", "1")
+        .env("EFFIGY_EXECUTABLE", env!("CARGO_BIN_EXE_effigy"))
         .output_owned()
         .expect("run effigy")
 }
@@ -7288,86 +7161,42 @@ run = [{ task = "docs check links" }]
 }
 
 #[test]
-fn cli_docs_check_explicit_paths_resolve_from_the_invoking_task_cwd() {
+fn cli_docs_checks_resolve_paths_from_nested_task_catalogs() {
     let root = write_nested_docs_catalog_fixture();
     let docs = root.join("docs");
 
-    let output = run_cli_command_in_dir(&docs, &["refdocs/cwd-relative"]);
-    assert!(
-        output.status.success(),
-        "cwd-relative docs paths should resolve under the task cwd: {output:?}"
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let resolved = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("resolved paths:"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        resolved,
-        ["resolved paths: docs/README.md, docs/knowledge/README.md"]
-    );
-}
-
-#[test]
-fn cli_docs_check_accepts_root_relative_arguments_with_a_transition_warning() {
-    let root = write_nested_docs_catalog_fixture();
-    let docs = root.join("docs");
-
-    let output = run_cli_command_in_dir(&docs, &["refdocs/root-relative"]);
-    assert!(
-        output.status.success(),
-        "root-relative arguments from a nested cwd keep passing: {output:?}"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("`{repo}/README.md`"),
-        "the transition warning should name the cwd-proof spelling: {stderr}"
-    );
-}
-
-#[test]
-fn cli_docs_check_task_reference_expands_repo_placeholder() {
-    let root = write_nested_docs_catalog_fixture();
-    let docs = root.join("docs");
-
-    let output = run_cli_command_in_dir(&docs, &["refdocs/repo-placeholder"]);
-    assert!(
-        output.status.success(),
-        "{{repo}} should expand inside a docs check task reference: {output:?}"
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let resolved = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("resolved paths:"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        resolved,
-        ["resolved paths: docs/README.md, docs/knowledge/README.md"]
-    );
-    assert!(
-        !output.stderr.windows(6).any(|window| window == b"{repo}"),
-        "the expansion must leave no literal placeholder"
-    );
-}
-
-#[test]
-fn cli_docs_check_without_paths_keeps_the_repository_root_default_scope() {
-    let root = write_nested_docs_catalog_fixture();
-    let docs = root.join("docs");
-
-    let output = run_cli_command_in_dir(&docs, &["refdocs/default-scope"]);
-    assert!(
-        !output.status.success(),
-        "the no-argument default scope stays repository-root relative: {output:?}"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("README.md") && stderr.contains("./gone.md"),
-        "the default scan should read the repository-root README: {stderr}"
-    );
-    assert_eq!(stderr.matches("./gone.md").count(), 1, "{stderr}");
+    for (selector, success, resolved_paths, diagnostic) in [
+        ("cwd-relative", true, true, None),
+        ("root-relative", true, false, Some("`{repo}/README.md`")),
+        ("repo-placeholder", true, true, None),
+        ("default-scope", false, false, Some("README.md")),
+    ] {
+        let output = run_cli_command_in_dir(&docs, &[&format!("refdocs/{selector}")]);
+        assert_eq!(output.status.success(), success, "{selector}: {output:?}");
+        if resolved_paths {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let resolved = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("resolved paths:"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                resolved,
+                ["resolved paths: docs/README.md, docs/knowledge/README.md"],
+                "{selector}"
+            );
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(diagnostic) = diagnostic {
+            assert!(stderr.contains(diagnostic), "{selector}: {stderr}");
+        }
+        if selector == "repo-placeholder" {
+            assert!(!stderr.contains("{repo}"), "{stderr}");
+        }
+        if selector == "default-scope" {
+            assert_eq!(stderr.matches("./gone.md").count(), 1, "{stderr}");
+        }
+    }
 }
 
 /// A disposable private gateway for one fixture, with a fixture-owned state

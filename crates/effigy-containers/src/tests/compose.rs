@@ -993,10 +993,7 @@ variant = "default"
             services,
             ["app".to_owned(), "web".to_owned()].into_iter().collect()
         );
-        assert_eq!(
-            policy.secret_delivery,
-            effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv
-        );
+        assert!(policy.secret_runtime_dir.is_none());
         assert!(!policy.ports_declared_explicitly);
         assert_eq!(policy.declared_ports, vec!["127.0.0.1::80".to_owned()]);
         assert_eq!(
@@ -1043,10 +1040,6 @@ version = "8.3"
 
         let policy = crate::tests::fixture_policy(&root, None).expect("policy");
 
-        assert_eq!(
-            policy.secret_delivery,
-            effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
-        );
         assert_eq!(
             policy.secret_runtime_dir.as_deref(),
             Some("/run/effigy/secrets")
@@ -1523,17 +1516,29 @@ working_dir = "/var/www/html"
 "#,
         )
         .expect("write manifest");
-        let policy = crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
+        let mut policy =
+            crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("compose");
+        let secret_stage = crate::runtime_secret_stage_dir(&root, "web").expect("secret stage");
         assert!(
             compose.contains(&format!(
                 "{}:/run/effigy/secrets:ro",
-                root.join(".effigy/runtime/secrets/web").display()
+                secret_stage.display()
             )),
             "{compose}"
         );
+        crate::validate_runtime_secret_mount(&policy, &secret_stage).expect("primary bind");
+        let overlay = root.join("overlay.yml");
+        policy.compose_files.push(overlay.clone());
+        for contents in [
+            "services:\n  sibling:\n    volumes_from: [app]\n",
+            "services:\n  app:\n    volumes: !reset []\n",
+        ] {
+            fs::write(&overlay, contents).expect("write overlay");
+            assert!(crate::validate_runtime_secret_mount(&policy, &secret_stage).is_err());
+        }
     });
 }
 

@@ -1,10 +1,11 @@
 use effigy_test_support::process::FixtureCommandExt;
-use serde_json::Value;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::support::{
-    run_cli_command, run_json_cli_command, temp_execution_workspace, temp_workspace,
+    parse_stdout_json, run_cli_command, run_json_cli_command, temp_execution_workspace,
+    temp_workspace,
 };
 
 #[test]
@@ -17,11 +18,10 @@ fn cli_path_task_stdout_excludes_presentation_banner() {
     .expect("write manifest");
 
     let output = run_cli_command(&root, &["which"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "expected path task to succeed, stdout={stdout}\nstderr={stderr}"
+        "expected path task to succeed: {output:?}"
     );
     assert_eq!(stdout, "/opt/tool\n");
     assert!(
@@ -30,26 +30,30 @@ fn cli_path_task_stdout_excludes_presentation_banner() {
     );
 }
 
-/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::selector_plan_does_not_start_the_task_process`).
-#[test]
-fn cli_selector_plan_does_not_start_the_task_process() {
-    let root = temp_workspace("cli-selector-plan");
-    let marker = root.join("must-not-run.out");
+fn marker_fixture(root: &Path, section: &str, file: &str) -> PathBuf {
+    let marker = root.join(file);
     fs::write(
         root.join("effigy.toml"),
         format!(
-            "[tasks.slow]\nrun = \"printf ran > '{}'\"\n",
+            "[{section}]\nrun = \"printf ran > '{}'\"\n",
             marker.display()
         ),
     )
     .expect("write manifest");
+    marker
+}
+
+/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::selector_plan_does_not_start_the_task_process`).
+#[test]
+fn cli_selector_plan_does_not_start_the_task_process() {
+    let root = temp_workspace("cli-selector-plan");
+    let marker = marker_fixture(&root, "tasks.slow", "must-not-run.out");
 
     let output = run_cli_command(&root, &["slow", "--plan"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "expected selector plan to succeed, stdout={stdout}\nstderr={stderr}"
+        "expected selector plan to succeed: {output:?}"
     );
     assert!(
         !marker.exists(),
@@ -73,29 +77,19 @@ fn cli_selector_plan_does_not_start_the_task_process() {
 #[test]
 fn cli_json_selector_plan_keeps_json_as_output_format() {
     let root = temp_workspace("cli-json-selector-plan");
-    let marker = root.join("json-plan-must-not-run.out");
-    fs::write(
-        root.join("effigy.toml"),
-        format!(
-            "[tasks.probe]\nrun = \"printf ran > '{}'\"\n",
-            marker.display()
-        ),
-    )
-    .expect("write manifest");
+    let marker = marker_fixture(&root, "tasks.probe", "json-plan-must-not-run.out");
 
     let output = run_json_cli_command(&root, &["probe", "--plan"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
     assert!(
         output.status.success(),
-        "expected json selector plan to succeed, stdout={stdout}\nstderr={stderr}"
+        "expected json selector plan to succeed: {output:?}"
     );
     assert!(
         !marker.exists(),
         "json plan must not start the task process: {}",
         marker.display()
     );
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
+    let parsed = parse_stdout_json(&output);
     assert_eq!(parsed["schema"], "effigy.command.v1");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["command"]["kind"], "task");
@@ -120,28 +114,18 @@ fn cli_json_selector_plan_keeps_json_as_output_format() {
 #[test]
 fn cli_json_selector_without_plan_still_executes() {
     let root = temp_workspace("cli-json-selector-executes");
-    let marker = root.join("json-should-run.out");
-    fs::write(
-        root.join("effigy.toml"),
-        format!(
-            "[tasks.probe]\nrun = \"printf ran > '{}'\"\n",
-            marker.display()
-        ),
-    )
-    .expect("write manifest");
+    let marker = marker_fixture(&root, "tasks.probe", "json-should-run.out");
 
     let output = run_json_cli_command(&root, &["probe"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
     assert!(
         output.status.success(),
-        "expected json selector execution, stdout={stdout}\nstderr={stderr}"
+        "expected json selector execution: {output:?}"
     );
     assert_eq!(
         fs::read_to_string(&marker).expect("read marker").trim(),
         "ran"
     );
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
+    let parsed = parse_stdout_json(&output);
     assert_eq!(parsed["result"]["schema"], "effigy.task.run.v1");
     assert_eq!(parsed["result"]["ok"], true);
     assert_eq!(parsed["result"]["task"], "probe");
@@ -150,15 +134,7 @@ fn cli_json_selector_without_plan_still_executes() {
 #[test]
 fn cli_plan_after_passthrough_delimiter_still_executes() {
     let root = temp_execution_workspace("cli-plan-after-delimiter");
-    let marker = root.join("delimiter-should-run.out");
-    fs::write(
-        root.join("effigy.toml"),
-        format!(
-            "[tasks.probe]\nrun = \"printf ran > '{}'\"\n",
-            marker.display()
-        ),
-    )
-    .expect("write manifest");
+    let marker = marker_fixture(&root, "tasks.probe", "delimiter-should-run.out");
 
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .current_dir(&root)
@@ -166,11 +142,9 @@ fn cli_plan_after_passthrough_delimiter_still_executes() {
         .env("NO_COLOR", "1")
         .output_owned()
         .expect("run effigy");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "expected passthrough --plan to execute, stdout={stdout}\nstderr={stderr}"
+        "expected passthrough --plan to execute: {output:?}"
     );
     assert_eq!(
         fs::read_to_string(&marker).expect("read marker").trim(),
@@ -182,29 +156,23 @@ fn cli_plan_after_passthrough_delimiter_still_executes() {
 #[test]
 fn cli_selector_plan_does_not_run_deferral_fallback() {
     let root = temp_workspace("cli-selector-plan-no-defer");
-    let marker = root.join("defer-must-not-run.out");
-    fs::write(
-        root.join("effigy.toml"),
-        format!("[defer]\nrun = \"printf ran > '{}'\"\n", marker.display()),
-    )
-    .expect("write manifest");
+    let marker = marker_fixture(&root, "defer", "defer-must-not-run.out");
 
     let output = run_cli_command(&root, &["missing-task", "--plan"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         !output.status.success(),
-        "expected missing selector plan to fail, stdout={stdout}\nstderr={stderr}"
+        "expected missing selector plan to fail: {output:?}"
     );
     assert!(
         !marker.exists(),
         "plan must not start the deferral process: {}",
         marker.display()
     );
-    let combined = format!("{stdout}\n{stderr}");
+    let combined = format!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         combined.contains("Task `missing-task` is not defined") && combined.contains("catalogs:"),
-        "expected catalog miss, got stdout={stdout}\nstderr={stderr}"
+        "expected catalog miss: {combined}"
     );
 }
 
@@ -244,13 +212,11 @@ workspace = "app"
     crate::compose_migration::migrate_declared(&root);
 
     let output = run_json_cli_command(&root, &["dev", "--plan"]);
-    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
-    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8 stderr");
     assert!(
         output.status.success(),
-        "a run-less workspace task plans its shell, stdout={stdout}\nstderr={stderr}"
+        "a run-less workspace task plans its shell: {output:?}"
     );
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
+    let parsed = parse_stdout_json(&output);
     assert_eq!(parsed["result"]["executed"], false);
     assert_eq!(parsed["result"]["command"], "workspace shell");
 }

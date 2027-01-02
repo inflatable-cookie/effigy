@@ -2,139 +2,100 @@ use serde_json::Value;
 use std::fs;
 use std::process::Command;
 
-use super::support::temp_workspace;
+use super::support::{parse_stdout_json, run_json_cli_command, temp_workspace};
 use effigy_test_support::process::FixtureCommandExt;
 
 #[test]
 fn cli_parse_error_includes_usage_in_stderr() {
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("tasks")
-        .arg("--repo")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    assert!(stderr.contains("EFFIGY"));
-    assert!(stderr.contains("╭"));
-    assert!(stderr.contains("Invalid command arguments"));
-    // After (effigy#318): the nearest command's own usage lines and a pointer
-    // to its help, instead of the whole `Commands` panel. Before: the error
-    // block followed by ~95 lines of general help.
-    assert!(stderr.contains("hint: Run `effigy tasks --help` for every form"));
-    assert!(stderr.contains("Usage"));
-    assert!(stderr.contains("effigy tasks [--all] [--repo <PATH>]"));
-    assert!(
-        !stderr.contains("Work Commands"),
-        "an argument error never prints the whole help panel: {stderr}"
-    );
-    let usage_lines = stderr
-        .lines()
-        .filter(|line| line.starts_with("effigy "))
-        .count();
-    assert!(
-        (1..=2).contains(&usage_lines),
-        "one or two usage lines, saw {usage_lines}: {stderr}"
-    );
-    assert!(!stderr.contains('\u{1b}'));
+    for (forced, no_color) in [(false, true), (true, false), (true, true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        command
+            .args(["tasks", "--repo"])
+            .env_remove("NO_COLOR")
+            .env_remove("EFFIGY_COLOR");
+        if forced {
+            command.env("EFFIGY_COLOR", "always");
+        }
+        if no_color {
+            command.env("NO_COLOR", "1");
+        }
+        let output = command.output_owned().expect("run effigy");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        assert!(stderr.contains("Invalid command arguments"), "{stderr}");
+        assert_eq!(stderr.contains('\u{1b}'), !no_color, "{stderr:?}");
+        if forced {
+            assert!(
+                stderr.starts_with('\n') && stderr.ends_with("\n\n"),
+                "{stderr:?}"
+            );
+        } else {
+            for marker in [
+                "EFFIGY",
+                "╭",
+                "hint: Run `effigy tasks --help` for every form",
+                "Usage",
+                "effigy tasks [--all] [--repo <PATH>]",
+            ] {
+                assert!(stderr.contains(marker), "missing {marker}: {stderr}");
+            }
+            assert!(!stderr.contains("Work Commands"), "{stderr}");
+            let usage_lines = stderr
+                .lines()
+                .filter(|line| line.starts_with("effigy "))
+                .count();
+            assert!(
+                (1..=2).contains(&usage_lines),
+                "{usage_lines} usage lines: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]
-fn cli_parse_error_has_spacing_and_honors_color_environment() {
-    let colored = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("tasks")
-        .arg("--repo")
-        .env("EFFIGY_COLOR", "always")
-        .env_remove("NO_COLOR")
-        .output_owned()
-        .expect("run colored effigy");
-    let colored_stderr = String::from_utf8(colored.stderr).expect("utf8 stderr");
-    assert!(!colored.status.success());
-    assert!(colored_stderr.starts_with('\n'), "{colored_stderr:?}");
-    assert!(colored_stderr.ends_with("\n\n"), "{colored_stderr:?}");
-    assert!(colored_stderr.contains('\u{1b}'), "{colored_stderr:?}");
-    assert!(colored_stderr.contains("Invalid command arguments"));
-
-    let plain = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("tasks")
-        .arg("--repo")
-        .env("EFFIGY_COLOR", "always")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run no-color effigy");
-    let plain_stderr = String::from_utf8(plain.stderr).expect("utf8 stderr");
-    assert!(!plain.status.success());
-    assert!(plain_stderr.starts_with('\n'), "{plain_stderr:?}");
-    assert!(plain_stderr.ends_with("\n\n"), "{plain_stderr:?}");
-    assert!(plain_stderr.contains("Invalid command arguments"));
-    assert!(!plain_stderr.contains('\u{1b}'), "{plain_stderr:?}");
-}
-
-#[test]
-fn cli_parse_error_json_mode_emits_machine_readable_payload() {
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("tasks")
-        .arg("--repo")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["schema_version"], 1);
-    assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["command"]["kind"], "cli");
-    assert_eq!(parsed["command"]["name"], "parse");
-    assert_eq!(parsed["error"]["kind"], "refused");
-    assert_eq!(parsed["error"]["type"], "CliParseError");
-    assert!(parsed["error"]["message"]
-        .as_str()
-        .is_some_and(|msg| msg.contains("--repo requires a value")));
-    // The envelope carries the same targeted answer as the text.
-    assert_eq!(
-        parsed["error"]["details"]["hint"],
-        "Run `effigy tasks --help` for every form"
-    );
-    assert!(parsed["error"]["details"]["usage"]
-        .as_array()
-        .is_some_and(|lines| !lines.is_empty()));
-    assert_eq!(parsed["error"]["details"]["did_you_mean"], Value::Null);
-}
-
-#[test]
-fn cli_runner_error_json_mode_emits_machine_readable_payload() {
+fn cli_parse_error_and_runner_refusals_use_json_envelopes() {
     let root = temp_workspace("cli-json-runner-error");
     fs::write(
         root.join("effigy.toml"),
-        "[tasks.build]\nrun = \"printf build\"\n",
+        "[tasks.build]\nrun = 'printf build'\n",
     )
-    .expect("write manifest");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .arg("missing-task")
+    .unwrap();
+    let parse = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "tasks", "--repo"])
         .env("NO_COLOR", "1")
         .output_owned()
         .expect("run effigy");
+    let runner = run_json_cli_command(&root, &["missing-task"]);
 
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["schema_version"], 1);
-    assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["command"]["kind"], "task");
-    assert_eq!(parsed["command"]["name"], "missing-task");
-    assert_eq!(parsed["error"]["kind"], "refused");
-    assert!(parsed["error"]["message"]
-        .as_str()
-        .is_some_and(|msg| msg.contains("missing-task")));
+    for (output, kind, name, message) in [
+        (parse, "cli", "parse", "--repo requires a value"),
+        (runner, "task", "missing-task", "missing-task"),
+    ] {
+        assert!(!output.status.success(), "{name}: {output:?}");
+        let parsed = parse_stdout_json(&output);
+        assert_eq!(parsed["schema"], "effigy.command.v1");
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["command"]["kind"], kind);
+        assert_eq!(parsed["command"]["name"], name);
+        assert_eq!(parsed["error"]["kind"], "refused");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{parsed}"
+        );
+        if kind == "cli" {
+            assert_eq!(parsed["error"]["type"], "CliParseError");
+            let details = &parsed["error"]["details"];
+            assert_eq!(details["hint"], "Run `effigy tasks --help` for every form");
+            assert!(details["usage"]
+                .as_array()
+                .is_some_and(|lines| !lines.is_empty()));
+            assert_eq!(details["did_you_mean"], Value::Null);
+        }
+    }
 }
 
 #[test]

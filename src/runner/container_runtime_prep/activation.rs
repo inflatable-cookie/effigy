@@ -458,9 +458,6 @@ mod tests {
     use super::super::tests::test_policy;
     use super::activate_routed_container_runtime_with;
 
-    /// A task's environment ensure starts the shared services and delivers the
-    /// compose-env secrets before the same apply `container up` runs, so
-    /// alternating the two paths recreates nothing (effigy#371).
     /// A data seed's routed activation judges the policy it actually activates: an
     /// environment with shared services is left alone, one without them keeps its
     /// ordinary activation, and an ordinary session still reconciles both

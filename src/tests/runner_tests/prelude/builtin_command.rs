@@ -1,8 +1,8 @@
 use super::harness::{
-    run_builtin_ok, write_executable, write_manifest, write_package_json_with_test_script,
-    write_root_manifest, EnvGuard,
+    write_executable, write_manifest, write_package_json_with_test_script, write_root_manifest,
+    EnvGuard,
 };
-use super::output::{assert_output_contains_all, read_file_text};
+use super::output::assert_output_contains_all;
 use super::runtime::{fs, Path, PathBuf, RunnerError};
 
 /// Force the plain-Cargo route for a detected Rust suite.
@@ -85,38 +85,4 @@ pub(in crate::runner::tests) fn setup_path_with_probes(
         env_entries.push(("CARGO_TARGET_DIR", None));
     }
     EnvGuard::set_many(&env_entries)
-}
-
-pub(in crate::runner::tests) fn assert_cargo_env_matches(
-    marker: &Path,
-    expected_home: &str,
-    expected_target: &str,
-) {
-    let rendered = read_file_text(marker);
-    let parts = rendered.split('|').collect::<Vec<&str>>();
-    assert_eq!(
-        parts.len(),
-        2,
-        "expected cargo env marker format `home|target`"
-    );
-    assert!(parts[0].ends_with(expected_home));
-    assert!(parts[1].ends_with(expected_target));
-}
-
-pub(in crate::runner::tests) fn assert_cargo_env_absent(marker: &Path) {
-    let rendered = read_file_text(marker);
-    assert_eq!(rendered, "|");
-}
-
-pub(in crate::runner::tests) const CARGO_ENV_PROBE_SCRIPT: &str =
-    "#!/bin/sh\nprintf \"%s|%s\" \"$CARGO_HOME\" \"$CARGO_TARGET_DIR\" > \"$EFFIGY_TEST_CARGO_ENV_FILE\"\n";
-
-pub(in crate::runner::tests) fn assert_cargo_env_applied(
-    root: &Path,
-    expected_home: &str,
-    expected_target: &str,
-) {
-    let out = run_builtin_ok(root.to_path_buf(), "test", &[]);
-    assert_output_contains_all(&out, &["Test Results", "root"]);
-    assert_cargo_env_matches(&root.join("cargo-env.log"), expected_home, expected_target);
 }

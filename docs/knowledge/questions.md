@@ -817,8 +817,11 @@ as the explicit audit boundary. The original release gate pinned that tag and ex
 tag-to-candidate history and the candidate tracked tree, and refused a shallow
 checkout, missing tag or unreachable boundary. The approved #1297 brief replaces
 that fixed boundary with the nearest reachable release tag; the same tree,
-history and refusal checks apply to that tag. Only exact known fixture path/content-hash matches may
-be allowed; other findings and their values remain protected. This ruling
+history and refusal checks apply to that tag. Only exact known fixture lines may be allowed, identified by path, rule and
+SHA-256 of the line bytes without its newline. Every matching line must be
+approved; edits elsewhere in a file do not revoke an approval. The same
+restriction applies to both tree and history scans, and findings disclose only
+locations and hashes, not values. This ruling
 does not authorize a release run, tag or publication.
 
 The #453 baseline scan found six distinct managed-run stop identities in

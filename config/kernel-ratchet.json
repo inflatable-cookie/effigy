@@ -452,14 +452,6 @@
       "std::fs::remove_file": 1,
       "std::fs::write": 14
     },
-    "crates/effigy-containers/src/exec/retained_tests.rs": {
-      "std::env::remove_var": 1,
-      "std::env::set_var": 2,
-      "std::fs::write": 5
-    },
-    "crates/effigy-containers/src/exec/tests/interpolation.rs": {
-      "std::fs::write": 1
-    },
     "crates/effigy-containers/src/fs_relay/relay.rs": {
       "nix::sys::signal::kill": 1,
       "std::fs::remove_file": 1,
@@ -502,13 +494,6 @@
     "crates/effigy-containers/src/policy/render/tests.rs": {
       "std::env::set_var": 1,
       "std::fs::write": 24
-    },
-    "crates/effigy-containers/src/policy/render/vm.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.spawn": 1,
-      "std::fs::remove_file": 1,
-      "std::fs::rename": 2,
-      "std::fs::write": 13
     },
     "crates/effigy-containers/src/policy/restart.rs": {
       "std::fs::write": 1

@@ -994,6 +994,7 @@ fn expand_contract_fixture_tokens(
     if args.first().map(String::as_str) != Some("effigy") {
         return Err("index command must start with `effigy`".to_owned());
     }
+    refuse_unknown_contract_fixture_placeholders(&args)?;
     if args.iter().any(|arg| arg.contains("<fixture_qa_groups>"))
         || args
             .iter()
@@ -1182,6 +1183,49 @@ fn expand_contract_fixture_tokens(
         );
     }
     Ok(args)
+}
+
+fn refuse_unknown_contract_fixture_placeholders(args: &[String]) -> Result<(), String> {
+    const KNOWN: &[&str] = &[
+        "<fixture_qa_groups>",
+        "<fixture_qa_groups_run_id>",
+        "<fixture_skill_source>",
+        "<fixture_skill_consumer>",
+        "<fixture_deps_consumer>",
+        "<fixture_deps_library>",
+        "<fixture_container_render>",
+        "<fixture_release_platform>",
+        "<fixture_container_up>",
+        "<fixture_container_status>",
+        "<fixture_container_status_stopped>",
+        "<fixture_container_status_unavailable>",
+        "<fixture_container_migrate>",
+        "<fixture_task_success>",
+        "<fixture_task_failure>",
+    ];
+    for arg in args {
+        let mut rest = arg.as_str();
+        while let Some(start) = rest.find('<') {
+            let candidate = &rest[start..];
+            if !candidate.starts_with("<fixture_") {
+                rest = &candidate[1..];
+                continue;
+            }
+            let Some(end) = candidate.find('>') else {
+                return Err(format!(
+                    "unknown contract fixture placeholder `{candidate}`"
+                ));
+            };
+            let placeholder = &candidate[..=end];
+            if !KNOWN.contains(&placeholder) {
+                return Err(format!(
+                    "unknown contract fixture placeholder `{placeholder}`"
+                ));
+            }
+            rest = &candidate[end + 1..];
+        }
+    }
+    Ok(())
 }
 
 fn replace_contract_token(args: &mut [String], token: &str, value: &str) {
