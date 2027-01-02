@@ -1,38 +1,9 @@
-use std::path::{Path, PathBuf};
-
-use crate::DoctorError;
-use crate::{DoctorSeverity, DoctorState};
-use effigy_manifest::LoadedCatalog;
+use crate::DoctorSeverity;
 use effigy_scan::{
-    catalog_scan_roots, DuplicateBlockFinding, DuplicateBlockScanOptions, DuplicateBlockScanResult,
-    DuplicateBlockSeverity, GodFileFinding, GodFileScanOptions, GodFileScanResult, GodFileSeverity,
+    DuplicateBlockFinding, DuplicateBlockScanResult, DuplicateBlockSeverity, GodFileFinding,
+    GodFileScanResult, GodFileSeverity,
 };
 
 pub(crate) mod core;
 mod findings;
 mod integration;
-
-pub(super) use core::ScanDoctorCheck;
-
-pub(super) fn run_scan_check<TOptions, TResult, FLoad, FRun>(
-    resolved_root: &Path,
-    catalogs: &[LoadedCatalog],
-    state: &mut DoctorState,
-    check: ScanDoctorCheck,
-    load_options: FLoad,
-    run_scan: FRun,
-) where
-    TOptions: core::DoctorIntegratedScanOptions,
-    TResult: core::DoctorIntegratedScanResult,
-    FLoad: FnOnce(&Path, &[LoadedCatalog]) -> Result<TOptions, DoctorError>,
-    FRun: FnOnce(&Path, &[PathBuf], &TOptions) -> Result<TResult, DoctorError>,
-{
-    core::run_scan_check(
-        resolved_root,
-        catalogs,
-        state,
-        check,
-        load_options,
-        run_scan,
-    )
-}

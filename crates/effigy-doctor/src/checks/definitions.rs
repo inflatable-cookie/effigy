@@ -1,19 +1,16 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::catalog_checks::{
-    run_environment_tools_check, run_health_task_check, run_manifest_conflicts_check,
-    run_task_references_check,
+    run_environment_tools_check, run_manifest_conflicts_check, run_task_references_check,
 };
-use super::scan_checks::{run_duplicate_blocks_check, run_god_files_check};
 use super::source_checks::{run_bundle_compatibility_check, run_pinned_source_drift_check};
 use crate::progress::{ScanLabel, DUPLICATE_BLOCKS, GOD_FILES, HEALTH_TASK};
-use crate::{manifest_snapshot::ManifestSnapshot, DoctorRuntimePorts, DoctorState};
+use crate::{manifest_snapshot::ManifestSnapshot, DoctorState};
 
 pub(super) struct DoctorCheckContext<'a> {
     pub(super) resolved_root: &'a Path,
     pub(super) manifest: &'a ManifestSnapshot,
-    pub(super) ports: &'a dyn DoctorRuntimePorts,
     pub(super) deadline: Option<Instant>,
 }
 
@@ -21,20 +18,13 @@ impl<'a> DoctorCheckContext<'a> {
     pub(super) fn new(
         resolved_root: &'a Path,
         manifest: &'a ManifestSnapshot,
-        ports: &'a dyn DoctorRuntimePorts,
         deadline: Option<Instant>,
     ) -> Self {
         Self {
             resolved_root,
             manifest,
-            ports,
             deadline,
         }
-    }
-
-    pub(super) fn remaining_budget(&self) -> Option<Duration> {
-        self.deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -75,21 +65,26 @@ const STRUCTURAL_CHECKS: [DoctorCheckDefinition; 5] = [
     },
 ];
 
-const DEEP_CHECKS: [DoctorCheckDefinition; 3] = [
-    DoctorCheckDefinition {
+/// A deep check's name and progress step. The deep scan and the health task
+/// run from `deep_inventory` and `HealthStep`, not from a function here.
+#[derive(Clone, Copy)]
+pub(super) struct DeepCheckDefinition {
+    pub(super) name: &'static str,
+    pub(super) progress_label: ScanLabel,
+}
+
+const DEEP_CHECKS: [DeepCheckDefinition; 3] = [
+    DeepCheckDefinition {
         name: "god_files",
-        progress_label: Some(GOD_FILES),
-        run: run_god_files_check,
+        progress_label: GOD_FILES,
     },
-    DoctorCheckDefinition {
+    DeepCheckDefinition {
         name: "duplicate_blocks",
-        progress_label: Some(DUPLICATE_BLOCKS),
-        run: run_duplicate_blocks_check,
+        progress_label: DUPLICATE_BLOCKS,
     },
-    DoctorCheckDefinition {
+    DeepCheckDefinition {
         name: "health_task",
-        progress_label: Some(HEALTH_TASK),
-        run: run_health_task_check,
+        progress_label: HEALTH_TASK,
     },
 ];
 
@@ -97,15 +92,19 @@ pub(super) fn structural_check_definitions() -> &'static [DoctorCheckDefinition]
     &STRUCTURAL_CHECKS
 }
 
-pub(super) fn deep_check_definitions() -> &'static [DoctorCheckDefinition] {
+pub(super) fn deep_check_definitions() -> &'static [DeepCheckDefinition] {
     &DEEP_CHECKS
 }
 
 #[cfg(test)]
-pub(super) fn doctor_check_definitions() -> Vec<DoctorCheckDefinition> {
+pub(super) fn doctor_check_definitions() -> Vec<(&'static str, Option<ScanLabel>)> {
     STRUCTURAL_CHECKS
         .iter()
-        .chain(DEEP_CHECKS.iter())
-        .copied()
+        .map(|check| (check.name, check.progress_label))
+        .chain(
+            DEEP_CHECKS
+                .iter()
+                .map(|check| (check.name, Some(check.progress_label))),
+        )
         .collect()
 }
