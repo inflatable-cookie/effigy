@@ -64,7 +64,14 @@ fn init_removed_arguments_write_nothing() {
     ] {
         let root = temp_workspace("builtin-init-removed");
         let err = run_builtin_err(root.clone(), "init", &[arg]);
-        assert_task_invocation_error_contains(err, &["unexpected argument"]);
+        assert_task_invocation_error_contains(
+            err,
+            &[if arg.starts_with('-') {
+                "unknown flag(s)"
+            } else {
+                "unexpected argument"
+            }],
+        );
         assert!(!root.join("effigy.toml").exists());
     }
 }

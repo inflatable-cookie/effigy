@@ -9,7 +9,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use effigy_cli::{Command, DoctorArgs, TaskInvocation, TasksArgs};
+use effigy_cli::{DoctorArgs, TasksArgs};
 use effigy_manifest::LoadedCatalog;
 use serde::Serialize;
 
@@ -276,16 +276,10 @@ pub trait BuiltinRuntimePorts {
     fn current_working_dir(&self) -> Result<PathBuf, BuiltinError>;
 
     // Execute / nested command entry points.
-    fn run_manifest_task_with_cwd(
-        &self,
-        task: &TaskInvocation,
-        cwd: PathBuf,
-    ) -> Result<String, BuiltinError>;
 
     fn run_doctor(&self, args: DoctorArgs) -> Result<String, BuiltinError>;
 
     fn run_tasks(&self, args: TasksArgs) -> Result<String, BuiltinError>;
-    fn run_command(&self, command: Command) -> Result<String, BuiltinError>;
 
     // Deferred builtin introspection.
     fn deferred_builtins_from_catalogs(
@@ -331,7 +325,7 @@ pub trait BuiltinRuntimePorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use effigy_cli::{Command, DoctorArgs, TaskInvocation, TasksArgs};
+    use effigy_cli::{DoctorArgs, TasksArgs};
     use effigy_manifest::LoadedCatalog;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -353,23 +347,11 @@ mod tests {
             unreachable!("the contract test never runs a task")
         }
 
-        fn run_manifest_task_with_cwd(
-            &self,
-            _task: &TaskInvocation,
-            _cwd: PathBuf,
-        ) -> Result<String, BuiltinError> {
-            unreachable!("the contract test never runs a task")
-        }
-
         fn run_doctor(&self, _args: DoctorArgs) -> Result<String, BuiltinError> {
             unreachable!("the contract test never runs a task")
         }
 
         fn run_tasks(&self, _args: TasksArgs) -> Result<String, BuiltinError> {
-            unreachable!("the contract test never runs a task")
-        }
-
-        fn run_command(&self, _command: Command) -> Result<String, BuiltinError> {
             unreachable!("the contract test never runs a task")
         }
 

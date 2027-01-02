@@ -49,7 +49,12 @@ pub(super) fn run_builtin_init(
                     "--dry-run" => dry_run = true,
                     _ => {
                         return Err(BuiltinError::task_invocation(format!(
-                            "`init` received unexpected argument: {arg}"
+                            "`init` received {}: {arg}",
+                            if arg.starts_with('-') {
+                                "unknown flag(s)"
+                            } else {
+                                "unexpected argument"
+                            }
                         )))
                     }
                 }
