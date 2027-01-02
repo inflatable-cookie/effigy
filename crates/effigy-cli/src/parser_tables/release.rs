@@ -174,28 +174,40 @@ fn parse_release_argv_parses() {
 
 #[test]
 fn parse_release_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("release run --after-failed", &["--after-failed"]),
+    const AFTER_FAILED_NEEDS_BOTH: &str =
+        "`release run --after-failed` requires `--version <patch>` and `--to <stage>` (at most certify)";
+    super::assert_cmd_err_eq(&[
+        ("release run --after-failed", "--after-failed requires a value"),
         (
             "release run --after-failed run-id --to certify",
-            &["--after-failed"],
+            AFTER_FAILED_NEEDS_BOTH,
         ),
         (
             "release run --after-failed run-id --version 0.18.3",
-            &["--after-failed"],
+            AFTER_FAILED_NEEDS_BOTH,
         ),
         (
             "release run --after-failed run-id --after-failed other",
-            &["--after-failed"],
+            "`release run` takes one `--after-failed <run>`",
         ),
-        ("release resume", &["release Run id"]),
-        ("release resume --allow-stale", &["--allow-stale"]),
-        ("release decide run-abc", &["--published"]),
-        ("release abort one two", &["at most one"]),
-        ("release abort --force", &["--force"]),
-        ("release settle", &["settle"]),
-        ("release settle one two", &["settle"]),
+        (
+            "release resume",
+            "`effigy release resume` needs the release Run id to continue, for example `effigy release resume <run>`; `effigy release status` shows the active Run. The pre-v0.15 prepared-state resume is retired with `release prepare` (contract 054 §5)",
+        ),
+        (
+            "release resume --allow-stale",
+            "unknown argument: --allow-stale",
+        ),
+        (
+            "release decide run-abc",
+            "`effigy release decide` needs `--published` or `--not-published`: the operator records whether the candidate reached the destination before the Run continues",
+        ),
+        (
+            "release abort one two",
+            "`effigy release abort` takes at most one release Run id",
+        ),
+        ("release abort --force", "unknown argument: --force"),
+        ("release settle", "`release settle` needs a Run id"),
+        ("release settle one two", "`release settle` takes one Run id"),
     ]);
-    let preflight = super::parse_err(&["release", "preflight"]);
-    assert!(!preflight.contains("`certify` gate"), "{preflight}");
 }

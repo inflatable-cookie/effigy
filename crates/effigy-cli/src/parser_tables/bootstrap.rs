@@ -50,9 +50,9 @@ fn bootstrap_argv_parses() {
 
 #[test]
 fn bootstrap_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("bootstrap ./repo --path", &["requires a value"]),
-        ("bootstrap ./repo --branch", &["requires a value"]),
-        ("bootstrap --bogus", &["--bogus"]),
+    super::assert_cmd_err_eq(&[
+        ("bootstrap ./repo --path", "--path requires a value"),
+        ("bootstrap ./repo --branch", "--branch requires a value"),
+        ("bootstrap --bogus", "unknown argument: --bogus"),
     ]);
 }

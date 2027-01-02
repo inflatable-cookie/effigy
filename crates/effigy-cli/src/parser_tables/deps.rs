@@ -102,11 +102,14 @@ fn deps_argv_parses() {
 
 #[test]
 fn deps_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("deps link npm ../library", &["expected `cargo` or `bun`"]),
+    super::assert_cmd_err_eq(&[
+        (
+            "deps link npm ../library",
+            "invalid dependency package manager `npm` (expected `cargo` or `bun`)",
+        ),
         (
             "deps status --dry-run",
-            &["accepted only by dependency mutation commands"],
+            "`--dry-run` is accepted only by dependency mutation commands (`link`, `unlink`, `pin`, and `unpin`)",
         ),
     ]);
 }

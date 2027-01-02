@@ -152,28 +152,25 @@ fn help_and_flag_dynamic_groups_and_builtins() {
 
 #[test]
 fn help_and_flag_argv_refuses() {
+    const HELP_TOPICS_GUIDANCE: &str = "use `effigy help` for the grouped command list, `effigy help <group>` with one of work, local, repo, deliver, extend, admin, or `effigy help <command>` with one of bootstrap, bundle, changelog, config, container, contracts, defer, deps, docs, doctor, exec, fmt, fmt-rust, gateway, help, init, release, rhai, runs, scan, secrets, service, skill, state, tasks, test, uninstall, version, workspace";
     super::assert_cmd_err_eq(&[
         ("--json-envelope", "unknown argument: --json-envelope"),
         ("--verbose-root doctor", "unknown argument: --verbose-root"),
-    ]);
-    super::assert_cmd_err_contains(&[
-        ("--run-id ci-1234 doctor", &["--run-id"]),
-        ("run status", &["run"]),
-        ("help repo docs", &["accepts one topic"]),
+        (
+            "--run-id ci-1234 doctor",
+            "`--run-id` names one repository task run: `effigy --run-id <key> <task>`",
+        ),
+        (
+            "run status",
+            "`effigy run status` requires a run id or `--run-id` key",
+        ),
+        (
+            "help repo docs",
+            &format!("`effigy help` accepts one topic; drop `docs` and {HELP_TOPICS_GUIDANCE}"),
+        ),
         (
             "help not-a-topic",
-            &[
-                "unknown help topic `not-a-topic`",
-                "effigy help <group>",
-                "effigy help <command>",
-                "docs",
-                "config",
-                "scan",
-            ],
+            &format!("unknown help topic `not-a-topic`; {HELP_TOPICS_GUIDANCE}"),
         ),
     ]);
-    let unknown_help = super::parse_err(&["help", "not-a-topic"]);
-    for group in HelpGroup::ALL {
-        assert!(unknown_help.contains(group.slug()), "{unknown_help}");
-    }
 }

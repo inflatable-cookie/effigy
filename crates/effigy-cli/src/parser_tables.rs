@@ -16,7 +16,7 @@ mod selector_restoration;
 mod skill;
 mod state;
 
-use crate::{parse_command, Command, DoctorArgs, GlobalCliOptions, TaskInvocation};
+use crate::{parse_command, CliParseError, Command, DoctorArgs, GlobalCliOptions, TaskInvocation};
 
 pub(super) fn parse(argv: &[&str]) -> Command {
     parse_command(argv.iter().map(|arg| (*arg).to_owned())).unwrap_or_else(|err| {
@@ -43,35 +43,31 @@ pub(super) fn assert_cmd_rows(rows: &[(&str, Command)]) {
     }
 }
 
-pub(super) fn assert_err_contains(rows: &[(&[&str], &[&str])]) {
-    for (argv, needles) in rows {
-        let message = parse_err(argv);
-        for needle in *needles {
-            assert!(
-                message.contains(needle),
-                "{argv:?}: expected `{needle}` in `{message}`"
-            );
-        }
-    }
-}
-
-pub(super) fn assert_cmd_err_contains(rows: &[(&str, &[&str])]) {
-    for (line, needles) in rows {
-        let argv: Vec<&str> = line.split_whitespace().collect();
-        let message = parse_err(&argv);
-        for needle in *needles {
-            assert!(
-                message.contains(needle),
-                "`{line}`: expected `{needle}` in `{message}`"
-            );
-        }
-    }
-}
-
 pub(super) fn assert_cmd_err_eq(rows: &[(&str, &str)]) {
     for (line, expected) in rows {
         let argv: Vec<&str> = line.split_whitespace().collect();
         assert_eq!(parse_err(&argv), *expected, "`{line}`");
+    }
+}
+
+pub(super) fn assert_invalid_args_eq(rows: &[(&[&str], &str)]) {
+    for (argv, expected) in rows {
+        assert_eq!(
+            parse_command(argv.iter().map(|arg| (*arg).to_owned())),
+            Err(CliParseError::InvalidArguments((*expected).to_owned())),
+            "{argv:?}"
+        );
+    }
+}
+
+pub(super) fn assert_cmd_invalid_args_eq(rows: &[(&str, &str)]) {
+    for (line, expected) in rows {
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(
+            parse_command(argv.iter().map(|arg| (*arg).to_owned())),
+            Err(CliParseError::InvalidArguments((*expected).to_owned())),
+            "`{line}`"
+        );
     }
 }
 

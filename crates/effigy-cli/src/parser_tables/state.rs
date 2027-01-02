@@ -60,8 +60,8 @@ fn state_argv_parses() {
 
 #[test]
 fn state_argv_refuses() {
-    super::assert_cmd_err_contains(&[(
+    super::assert_cmd_err_eq(&[(
         "state nonsense",
-        &["only `effigy state artifact` remains"],
+        "unknown state subcommand `nonsense`; only `effigy state artifact` remains",
     )]);
 }

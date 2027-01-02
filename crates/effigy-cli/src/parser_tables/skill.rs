@@ -61,31 +61,43 @@ fn skill_argv_parses() {
 
 #[test]
 fn skill_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("skill run identity", &["qualified"]),
-        ("skill tasks", &["requires --path"]),
+    const JSON_PASSTHROUGH_CONFLICT: &str = "`--json` and `--stdio passthrough` are incompatible: JSON mode lets Effigy own a versioned envelope while passthrough lets the task own raw stdio; choose one";
+    super::assert_cmd_err_eq(&[
+        (
+            "skill run identity",
+            "`effigy skill run identity` needs `--path <SKILL_DIR|EFFIGY_TOML>` or a qualified `<skill>/<task>` selector naming an installed agent skill",
+        ),
+        (
+            "skill tasks",
+            "`effigy skill tasks` requires --path <SKILL_DIR|EFFIGY_TOML>",
+        ),
         (
             "skill run --path /opt/skills/example",
-            &["requires a task selector"],
+            "`effigy skill run` requires a task selector",
         ),
         (
             "skill run northstar/check-links --stdio raw",
-            &["passthrough"],
+            "--stdio value `raw` is invalid (expected `passthrough`)",
         ),
         (
             "skill run northstar/check-links --stdio passthrough --json",
-            &["incompatible"],
+            JSON_PASSTHROUGH_CONFLICT,
         ),
         (
             "--json skill run northstar/check-links --stdio passthrough",
-            &["incompatible"],
+            JSON_PASSTHROUGH_CONFLICT,
+        ),
+        (
+            "skill run northstar/",
+            "`effigy skill run northstar/` is not a qualified `<skill>/<task>` selector; name one installed agent skill and its task",
+        ),
+        (
+            "skill run /hook",
+            "`effigy skill run /hook` is not a qualified `<skill>/<task>` selector; name one installed agent skill and its task",
+        ),
+        (
+            "skill run ../escape/hook",
+            "`effigy skill run ../escape/hook` names an invalid skill segment `..`; use one plain installed agent skill directory name",
         ),
     ]);
-    for selector in ["northstar/", "/hook", "../escape/hook"] {
-        let message = super::parse_err(&["skill", "run", selector]);
-        assert!(
-            message.contains("qualified") || message.contains("invalid skill"),
-            "{selector}: {message}"
-        );
-    }
 }

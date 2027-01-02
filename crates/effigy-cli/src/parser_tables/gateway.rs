@@ -70,16 +70,22 @@ fn parse_gateway_argv_parses() {
 
 #[test]
 fn parse_gateway_argv_refuses() {
-    super::assert_cmd_err_contains(&[
+    super::assert_cmd_err_eq(&[
         (
             "gateway up --dns-addr 127.0.0.1:0",
-            &["require `--private-state-root`"],
+            "gateway bind overrides require `--private-state-root`",
         ),
         (
             "gateway setup --remove --private-state-root /unused",
-            &["--private-state-root"],
+            "unknown argument: --private-state-root",
         ),
-        ("__gateway-run --idle-grace-secs 30", &["--idle-grace-secs"]),
-        ("__gateway-run --listener-handoff", &["--listener-handoff"]),
+        (
+            "__gateway-run --idle-grace-secs 30",
+            "unknown argument: --idle-grace-secs",
+        ),
+        (
+            "__gateway-run --listener-handoff",
+            "unknown argument: --listener-handoff",
+        ),
     ]);
 }

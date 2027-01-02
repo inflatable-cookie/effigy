@@ -325,36 +325,39 @@ fn container_argv_parses() {
 
 #[test]
 fn container_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("container render web other", &["other"]),
+    super::assert_cmd_err_eq(&[
+        ("container render web other", "unknown argument: other"),
         (
             "container web data seed --db-seed ./latest.sql",
-            &["`effigy container web data seed` is not supported"],
+            "`effigy container web data seed` is not supported; `data seed` currently targets the repo default container only",
         ),
         (
             "container web retire --scope abcdef0123456789abcdef0123456789 --yes --json",
-            &["is unsupported; use `effigy container retire`"],
+            "`effigy container <NAME> retire` is unsupported; use `effigy container retire` for the checkout or `effigy container retire --scope <TOKEN>` for one recorded scope",
         ),
         (
             "container retire --dead --scope abcdef0123456789abcdef0123456789",
-            &["cannot be combined with `--scope`"],
+            "`effigy container retire --dead` discovers scopes of deleted checkouts on the selected backend; it cannot be combined with `--scope`",
         ),
         (
             "container web up --system dev",
-            &["does not accept `--system`"],
+            "`effigy container web ...` does not accept `--system`; the container is already named",
         ),
-        ("container volume list --orphans", &["requires `--global`"]),
+        (
+            "container volume list --orphans",
+            "`effigy container volume list --orphans` requires `--global`; use `--dormant` for repo-scoped stale volumes",
+        ),
         (
             "container volume list --global --dormant",
-            &["does not accept `--global`"],
+            "`effigy container volume list --dormant` does not accept `--global`; use `--orphans` for global ownerless volumes",
         ),
         (
             "container volume prune --yes",
-            &["requires either `--dormant` or `--global --orphans`"],
+            "`effigy container volume prune` requires either `--dormant` or `--global --orphans`",
         ),
         (
             "container profile prune-health-pid-files --repo demo",
-            &["--repo"],
+            "unknown argument: --repo",
         ),
     ]);
 }

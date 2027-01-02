@@ -74,13 +74,19 @@ fn doctor_and_tasks_argv_parses() {
 
 #[test]
 fn doctor_and_tasks_argv_refuses() {
-    super::assert_cmd_err_eq(&[("tasks status --json", "`tasks status` requires a selector")]);
-    super::assert_cmd_err_contains(&[
-        ("doctor --all-catalogs", &["require `--deep`"]),
+    super::assert_cmd_err_eq(&[
+        ("tasks status --json", "`tasks status` requires a selector"),
+        (
+            "doctor --all-catalogs",
+            "`--catalog` and `--all-catalogs` require `--deep`",
+        ),
         (
             "doctor --deep --catalog api --all-catalogs",
-            &["mutually exclusive"],
+            "`--catalog` and `--all-catalogs` are mutually exclusive",
         ),
-        ("doctor build --deep", &["explanation mode cannot combine"]),
+        (
+            "doctor build --deep",
+            "doctor explanation mode cannot combine with `--deep`, `--catalog`, or `--all-catalogs`",
+        ),
     ]);
 }

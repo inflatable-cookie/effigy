@@ -54,9 +54,18 @@ fn qa_group_argv_parses() {
 
 #[test]
 fn qa_group_argv_refuses() {
-    super::assert_cmd_err_contains(&[
-        ("tasks qa-groups", &["supports only `list`"]),
-        ("tasks qa-group run --plan", &["requires a group selector"]),
-        ("tasks qa-group prune", &["run, status, logs, and stop"]),
+    super::assert_cmd_err_eq(&[
+        (
+            "tasks qa-groups",
+            "`tasks qa-groups` supports only `list` (contract 051)",
+        ),
+        (
+            "tasks qa-group run --plan",
+            "`tasks qa-group run` requires a group selector",
+        ),
+        (
+            "tasks qa-group prune",
+            "`tasks qa-group` supports run, status, logs, and stop; `prune` is not a qa-group action",
+        ),
     ]);
 }
