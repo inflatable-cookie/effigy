@@ -1,4 +1,5 @@
 mod catalog_and_container;
+mod deps;
 mod docs_and_contracts;
 mod doctor_and_tasks;
 mod gateway;

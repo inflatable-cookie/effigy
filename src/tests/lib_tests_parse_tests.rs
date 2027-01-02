@@ -1,7 +1,5 @@
 #[path = "lib_tests_parse_tests/bootstrap_option_tests.rs"]
 mod bootstrap_option_tests;
-#[path = "lib_tests_parse_tests/deps_option_tests.rs"]
-mod deps_option_tests;
 #[path = "lib_tests_parse_tests/refusal_command_tests.rs"]
 mod refusal_command_tests;
 #[path = "lib_tests_parse_tests/selector_restoration_tests.rs"]
