@@ -23,21 +23,7 @@ effigy tasks
 panel as `effigy docs --help`). Grouping is discovery only — every command still
 runs exactly as it does today, and there is no `effigy <group> <command>` route.
 
-The default **`minimal`** `init` also drops a root **`README.md`** when that path
-is empty; if you already have a project README there, Effigy **skips** it unless
-you pass **`--force`**.
-
-Use `effigy init --check --json` when you want the baseline managed setup
-report. Use `effigy init --checklist --json` when you want the wider setup-job
-inventory for agents or scripts. Plain `effigy init` prompts only on a real
-TTY; otherwise it applies the missing deterministic baseline setup
-idempotently.
-
-When a caller wants explicit non-interactive setup execution:
-
-```sh
-effigy init --apply-actions manifest.effigy_toml,secrets_surface.inspect --json
-```
+Init writes a starter `effigy.toml` and refuses to replace an existing one without `--force`. Use `--dry-run` to preview it. An agent with the Effigy skill can finish setup after `npx skills add inflatable-cookie/effigy -g`.
 
 `--version` shows the installed version (for example `v0.4.0`). Use it to confirm
 you have a recent binary or when reporting issues.

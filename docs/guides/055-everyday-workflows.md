@@ -228,20 +228,14 @@ move that detail into `effigy.toml`.
 
 ```sh
 effigy init
-effigy init --check --json
-effigy init --checklist --json
-effigy init --apply-actions manifest.effigy_toml,secrets_surface.inspect --json
+effigy init --dry-run
+npx skills add inflatable-cookie/effigy -g
 effigy config --schema --minimal
 ```
 
 This is usually where Effigy starts to feel easier: env handling, test
 selection, chains, caches, and task naming become explicit instead of implied.
-Plain `effigy init` now fills in the missing deterministic repo setup surface:
-baseline manifest and README, managed `AGENTS.md`, project-local skill files,
-and local `.effigy/` ignore rules. Use `--check --json` for the baseline
-managed setup report, `--checklist --json` for the wider setup inventory, and
-`--apply-actions` when a script or agent needs explicit selected-action
-execution instead of prompt-driven TTY flow.
+Plain `effigy init` writes a starter manifest. An agent with the Effigy skill can inspect the project and finish setup.
 
 Deep dive:
 - [`022-manifest-cookbook.md`](022-manifest-cookbook.md)

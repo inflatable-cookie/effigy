@@ -149,36 +149,7 @@ guidance, install the bundled agent skill:
 npx skills add inflatable-cookie/effigy -g
 ```
 
-For project-local adoption managed by Effigy itself, use:
-
-```bash
-effigy init --checklist --json
-effigy init --apply-actions manifest.effigy_toml,agents_md.effigy_contract,gitignore.effigy_local_state --json
-effigy init
-```
-
-The generated `AGENTS.md` block links its reference docs as upstream Effigy
-repository URLs, not consumer-relative paths. Rerunning init rewrites only the
-managed block and keeps surrounding consumer text.
-
-The checklist mode reports the wider setup inventory with applicability, safety
-class, and recommended commands. Plain `effigy init` writes only deterministic
-managed surfaces and preserves existing project manifests and READMEs, while
-prompting only when the call is on a real TTY without conflicting flags. It
-does not create, refresh, download, or install an Effigy skill. Its
-`skill.codex_project` checklist row reports current local and installed skill
-state, and the action remains available only as an explicit snapshot opt-in:
-
-```bash
-effigy init --apply-actions skill.codex_project --json
-```
-
-That action writes the maintained skill files into
-`.agents/skills/effigy`; files at matching maintained paths may be replaced,
-while additional local files remain. Plain init preserves an existing local
-copy and does not restore one after it is removed. This keeps intentional
-project-local skill task sources available without treating a frozen copy as
-the current guidance baseline.
+For a new project, `effigy init` creates a starter `effigy.toml`; ask an agent with the skill to inspect the project and finish setup. Init refuses to replace an existing manifest without `--force`. Existing managed `AGENTS.md` blocks stay in place but are no longer refreshed.
 
 The skill follows the open
 [Agent Skills](https://agentskills.io/specification) standard and works in
@@ -204,13 +175,11 @@ Effigy named task lookup supports installed roots under `~/.agents/skills`,
 `~/.codex/skills`, `~/.claude/skills`, and `~/.cursor/skills`. Resolve each
 candidate through symlinks before comparing paths: aliases to the same
 canonical directory count once. Distinct matching roots are ambiguous; the
-named task resolver fails closed and names the candidates. Init reports the
-filesystem state but does not resolve conflicts by copying or deleting files.
+named task resolver fails closed and names the candidates. Init does not inspect or alter installed skills.
 
 Filesystem presence does not prove that an agent loaded the latest skill.
 Existing sessions may retain earlier instructions. After a refresh, start a
-fresh agent context and ask it to identify the installed Effigy skill path; do
-not treat `effigy init --check` as evidence of observed agent discovery.
+fresh agent context and ask it to identify the installed Effigy skill path; verify discovery separately.
 Before relying on removed consumer-local paths, explicitly read `SKILL.md`
 from the chosen canonical install root and verify discovery in a fresh context.
 

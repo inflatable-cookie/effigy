@@ -1271,146 +1271,9 @@ Read these fields first:
 }
 ```
 
-### 14) Init (`effigy.init.v1`, `effigy.init.checklist.v1`, `effigy.init.actions.v1`, `effigy.init.list.v1`)
+### 14) Init (`effigy.init.v1`)
 
-Baseline managed init (`effigy init --check --json` / `--apply --json` / `--repair --json`):
-
-```json
-{
-  "schema": "effigy.init.v1",
-  "schema_version": 1,
-  "ok": true,
-  "mode": "check",
-  "status": "needs_changes",
-  "changed": false,
-  "needs_changes": true,
-  "checks": [
-    {
-      "id": "manifest.effigy_toml",
-      "path": "/workspace/app/effigy.toml",
-      "status": "missing",
-      "action": "create_file",
-      "description": "Create a baseline effigy.toml scaffold at the repo root."
-    },
-    {
-      "id": "agents_md.effigy_contract",
-      "path": "/workspace/app/AGENTS.md",
-      "status": "would_update",
-      "action": "upsert_block",
-      "detail": null
-    },
-    {
-      "id": "skill.codex_project",
-      "path": ".agents/skills/effigy",
-      "status": "present",
-      "action": "inspect_skill_guidance",
-      "detail": "no project-local skill is required; installed Effigy guidance found at canonical root /Users/example/.agents/skills/effigy"
-    }
-  ],
-  "text": "Effigy init check: needs_changes\n..."
-}
-```
-
-Checklist inventory (`effigy init --checklist --json`):
-
-```json
-{
-  "schema": "effigy.init.checklist.v1",
-  "schema_version": 1,
-  "ok": true,
-  "mode": "checklist",
-  "repo_root": "/workspace/app",
-  "has_changes": true,
-  "summary": {
-    "total_jobs": 8,
-    "applicable": 5,
-    "already_satisfied": 2,
-    "not_applicable": 1
-  },
-  "jobs": [
-    {
-      "id": "manifest.effigy_toml",
-      "category": "baseline",
-      "execution_kind": "apply",
-      "safety_class": "safe_apply",
-      "applicability": "applicable",
-      "can_run_noninteractive": true,
-      "summary": "Create the root effigy.toml scaffold.",
-      "reason": "effigy.toml is missing",
-      "recommended_command": "effigy init --apply"
-    },
-    {
-      "id": "skill.codex_project",
-      "category": "baseline",
-      "execution_kind": "apply",
-      "safety_class": "safe_apply",
-      "applicability": "already_satisfied",
-      "can_run_noninteractive": true,
-      "summary": "Create or refresh a repo-local Effigy skill snapshot (explicit opt-in).",
-      "reason": "no project-local skill is required; installed Effigy guidance found at canonical root /Users/example/.agents/skills/effigy; matching maintained files may be replaced",
-      "recommended_command": "effigy init --apply-actions skill.codex_project"
-    },
-    {
-      "id": "secrets_surface.inspect",
-      "category": "secrets",
-      "execution_kind": "inspect",
-      "safety_class": "safe_check",
-      "applicability": "applicable",
-      "can_run_noninteractive": true,
-      "summary": "Inspect declared secret keys without reading values.",
-      "reason": "repo declares `[secrets]`",
-      "recommended_command": "effigy secrets doctor"
-    }
-  ]
-}
-```
-
-Selected action execution (`effigy init --apply-actions <ID>[,<ID>...] --json`):
-
-```json
-{
-  "schema": "effigy.init.actions.v1",
-  "schema_version": 1,
-  "ok": true,
-  "mode": "apply_actions",
-  "selected_action_ids": [
-    "manifest.effigy_toml",
-    "secrets_surface.inspect"
-  ],
-  "changed": true,
-  "outcomes": [
-    {
-      "id": "manifest.effigy_toml",
-      "status": "applied",
-      "summary": "Create a baseline effigy.toml scaffold at the repo root.",
-      "reason": "file created",
-      "command": "effigy init --apply",
-      "output": null
-    },
-    {
-      "id": "secrets_surface.inspect",
-      "status": "inspected",
-      "summary": "Inspect declared secret keys without reading values.",
-      "reason": "command executed",
-      "command": "effigy secrets doctor",
-      "output": "Secrets: declared keys are readable; values are not shown."
-    }
-  ]
-}
-```
-
-Notes:
-- `effigy.init.v1` now covers the baseline managed setup flow and still also
-  covers explicit starter emission
-- checklist mode is a wider setup inventory than baseline `--check`
-- `skill.codex_project` is already satisfied by default; select it explicitly
-  to create or refresh the optional project-local snapshot
-- action execution reports per-action `applied`, `inspected`, `guided`,
-  `blocked`, `skipped`, or `failed` outcomes
-
-Starter list / starter emission still use the starter-oriented init contracts.
-
-`effigy init <name>` / `effigy init --dry-run` / `effigy init --force`:
+`effigy init --json` returns the starter file and its write state. With `--dry-run`, `written` is false and no file is created.
 
 ```json
 {
@@ -1421,28 +1284,8 @@ Starter list / starter emission still use the starter-oriented init contracts.
   "dry_run": false,
   "written": true,
   "overwritten": false,
-  "files": [
-    {
-      "target": "effigy.toml",
-      "path": "/workspace/app/effigy.toml",
-      "contents": "# Baseline effigy.toml scaffold (phase 1)\n\n[tasks]\nping = \"printf ok\"\n",
-      "existed": false,
-      "written": true
-    }
-  ],
-  "guidance": null
-}
-```
-
-`effigy init --list`:
-
-```json
-{
-  "schema": "effigy.init.list.v1",
-  "schema_version": 1,
-  "starters": [
-    { "name": "minimal", "description": "Minimal Effigy scaffold" }
-  ]
+  "files": [{"target": "effigy.toml", "path": "/workspace/effigy.toml", "contents": "[tasks]\nping = \"printf ok\"\n...", "existed": false, "written": true}],
+  "guidance": ["An agent with the Effigy skill can finish the setup. Install it with: npx skills add inflatable-cookie/effigy -g"]
 }
 ```
 

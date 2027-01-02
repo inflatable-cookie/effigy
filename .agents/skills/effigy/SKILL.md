@@ -8,8 +8,6 @@ description: >
   release/CI footguns. Use when the user mentions effigy, effigy.toml, needs
   to set up a project with Effigy, or needs tests, dev, QA, repo navigation,
   deployment, or validation in an Effigy-adopting repo.
-metadata:
-  internal: true
 ---
 
 # Effigy Skill
@@ -139,8 +137,8 @@ Full built-in lookup: `references/built-in-surfaces.md`.
 | Local dependency link health | `effigy --json deps status` |
 | Run an installed skill task | `effigy skill run [--path <SKILL>] <SKILL>/<TASK>` |
 | Set up a project | Follow `references/project-setup.md` (write `effigy.toml` from the project's real commands) |
-| Check baseline scaffolding | `effigy init --check --json` or `effigy init --checklist --json` |
-| Apply baseline scaffolding | `effigy init` or `effigy init --apply --json` |
+| Preview a starter manifest | `effigy init --dry-run` |
+| Create a starter manifest | `effigy init` |
 | Read-only release check | `effigy release gates` |
 
 Details: `references/workflow-shortcuts.md`.

@@ -60,11 +60,6 @@ pub(in crate::runner::tests) fn assert_file_text_contains_all(path: &Path, expec
     assert_output_contains_all(&body, expected);
 }
 
-pub(in crate::runner::tests) fn assert_file_text_excludes_all(path: &Path, excluded: &[&str]) {
-    let body = read_file_text(path);
-    assert_output_excludes_all(&body, excluded);
-}
-
 pub(in crate::runner::tests) fn assert_string_items_contains_all(
     items: &[String],
     expected: &[String],

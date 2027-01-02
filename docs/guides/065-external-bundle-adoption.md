@@ -120,7 +120,7 @@ and accept their own `update = "manual"`; see
 
 ## Starter Boundary
 
-`effigy init` only lists starters embedded in the core catalog. Product-specific
+`effigy init` creates a generic starter manifest. Product-specific
 starter manifests should live with their external bundle repo and be copied or
 bootstrapped by that repo's own onboarding path.
 

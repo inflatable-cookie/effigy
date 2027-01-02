@@ -58,9 +58,8 @@ effigy dev                # Start the local stack
 Adopting Effigy for the first time?
 
 ```bash
-effigy init               # TTY wizard on a terminal; idempotent baseline setup otherwise
-effigy init --check --json
-effigy init --checklist --json
+effigy init               # create a starter effigy.toml
+npx skills add inflatable-cookie/effigy -g  # let an agent finish setup
 ```
 
 Then add a few tasks:

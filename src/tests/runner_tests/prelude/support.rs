@@ -1,6 +1,6 @@
 pub(in crate::runner::tests) mod runtime {
     pub(in crate::runner::tests) use crate::runner::error::RunnerError;
-    pub(in crate::runner::tests) use effigy_cli::{DoctorArgs, TaskInvocation, TasksArgs};
+    pub(in crate::runner::tests) use effigy_cli::{DoctorArgs, TaskInvocation};
     pub(in crate::runner::tests) use effigy_tasks::TaskRuntimeArgs;
     pub(in crate::runner::tests) use std::fs;
     #[cfg(unix)]
@@ -12,10 +12,6 @@ pub(in crate::runner::tests) mod runtime {
     pub(in crate::runner::tests) fn run_doctor(args: DoctorArgs) -> Result<String, RunnerError> {
         let ports = crate::runner::doctor_ports::RunnerDoctorPorts::new();
         effigy_doctor::run_doctor(args, &ports).map_err(RunnerError::from)
-    }
-
-    pub(in crate::runner::tests) fn run_tasks(args: TasksArgs) -> Result<String, RunnerError> {
-        crate::runner::tasks_command::run_tasks(args)
     }
 }
 

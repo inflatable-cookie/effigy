@@ -1,651 +1,70 @@
 use crate::runner::tests::prelude::{
-    assert_file_text_contains_all, assert_file_text_excludes_all, assert_output_contains_all,
-    assert_output_excludes_all, assert_path_exists, assert_path_missing,
-    assert_task_invocation_error_contains, run_builtin_err, run_builtin_ok, run_tasks,
-    temp_workspace, write_root_manifest, TasksArgs,
+    assert_output_contains_all, assert_task_invocation_error_contains, run_builtin_err,
+    run_builtin_ok, temp_workspace,
 };
 
 #[test]
-fn run_manifest_task_builtin_init_creates_scaffold_when_missing() {
+fn init_creates_only_starter_and_refuses_overwrite() {
     let root = temp_workspace("builtin-init-create");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &[]);
+    std::fs::write(root.join("README.md"), "readme").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "agents").unwrap();
+    let out = run_builtin_ok(root.clone(), "init", &[]);
     assert_output_contains_all(
         &out,
         &[
-            "Effigy init apply: applied",
-            "manifest.effigy_toml [created]",
-            "readme.project_intro [created]",
-            "agents_md.effigy_contract [created]",
-            "skill.codex_project [present]",
+            "Created effigy.toml",
+            "npx skills add inflatable-cookie/effigy -g",
         ],
     );
-    assert_file_text_contains_all(
-        &root.join("effigy.toml"),
-        &[
-            "[tasks]",
-            "ping = \"printf ok\"",
-            "# [tasks.dev]",
-            "# [tasks.validate]",
-        ],
-    );
-    assert_file_text_contains_all(
-        &root.join("README.md"),
-        &["inflatable-cookie/effigy", "Built-ins"],
-    );
-    assert_file_text_contains_all(
-        &root.join("AGENTS.md"),
-        &[
-            "BEGIN EFFIGY AGENT CONTRACT",
-            "Route by job",
-            "installed shared Agent Skill",
-            "fresh agent context",
-        ],
-    );
-    assert_path_missing(
-        &root.join(".agents/skills/effigy/SKILL.md"),
-        "fresh init does not vendor the shared skill",
-    );
-
-    let listed = run_tasks(TasksArgs {
-        all: false,
-        repo_override: Some(root),
-        task_name: Some("ping".to_owned()),
-        resolve_selector: None,
-        status_selector: None,
-        status_all: false,
-        output_json: false,
-        pretty_json: true,
-        qa: None,
-    })
-    .expect("generated scaffold should parse and list tasks");
-    assert_output_contains_all(&listed, &["ping"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_refuses_overwrite_without_force() {
-    let root = temp_workspace("builtin-init-refuse-overwrite");
-    write_root_manifest(&root, "[tasks]\nold = \"printf old\"\n");
-
-    let err = run_builtin_err(root.to_path_buf(), "init", &["minimal"]);
-    assert_task_invocation_error_contains(err, &["already exists", "`effigy init --force`"]);
-    assert_file_text_contains_all(&root.join("effigy.toml"), &["old = \"printf old\""]);
-    assert_path_missing(
-        &root.join("README.md"),
-        "refuse-overwrite must not add README",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_force_overwrites_existing_manifest() {
-    let root = temp_workspace("builtin-init-force-overwrite");
-    write_root_manifest(&root, "[tasks]\nold = \"printf old\"\n");
-    std::fs::write(root.join("README.md"), "# old readme\n").expect("readme");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--force"]);
-    assert_output_contains_all(&out, &["Overwrote effigy.toml", "Overwrote README.md"]);
-    assert_file_text_contains_all(&root.join("effigy.toml"), &["ping = \"printf ok\""]);
-    assert_file_text_excludes_all(&root.join("effigy.toml"), &["old = \"printf old\""]);
-    assert_file_text_contains_all(&root.join("README.md"), &["inflatable-cookie/effigy"]);
-    assert_file_text_excludes_all(&root.join("README.md"), &["# old readme"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_dry_run_prints_scaffold_without_writing() {
-    let root = temp_workspace("builtin-init-dry-run");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--dry-run"]);
-    assert_output_contains_all(&out, &["=== effigy.toml ===", "[tasks]", "# [tasks.dev]"]);
-    assert_output_contains_all(&out, &["=== README.md ===", "inflatable-cookie/effigy"]);
-    assert_path_missing(&root.join("effigy.toml"), "dry-run manifest");
-    assert_path_missing(&root.join("README.md"), "dry-run readme");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_dry_run_notes_skip_for_existing_readme() {
-    let root = temp_workspace("builtin-init-dry-run-readme-skip");
-    std::fs::write(root.join("README.md"), "# exists\n").expect("readme");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--dry-run"]);
-    assert_output_contains_all(&out, &["=== README.md ===", "would skip"]);
-    assert_path_missing(&root.join("effigy.toml"), "dry-run manifest");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_skips_existing_readme_without_force() {
-    let root = temp_workspace("builtin-init-skip-readme");
-    std::fs::write(root.join("README.md"), "# My project\n\nkeep this body\n")
-        .expect("write pre-existing readme");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &[]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "manifest.effigy_toml [created]",
-            "readme.project_intro [present]",
-            "existing file left untouched",
-        ],
-    );
-    assert_file_text_contains_all(
-        &root.join("effigy.toml"),
-        &["[tasks]", "ping = \"printf ok\""],
-    );
-    assert_file_text_contains_all(&root.join("README.md"), &["# My project", "keep this body"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_json_reports_write_status() {
-    let root = temp_workspace("builtin-init-json");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"mode\": \"apply\"",
-            "\"status\": \"applied\"",
-            "\"changed\": true",
-            "\"checks\":",
-            "\"id\": \"manifest.effigy_toml\"",
-            "\"id\": \"readme.project_intro\"",
-            "\"id\": \"agents_md.effigy_contract\"",
-        ],
-    );
-    assert_path_exists(&root.join("effigy.toml"), "init json manifest");
-    assert_path_exists(&root.join("README.md"), "init json readme");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_agent_check_reports_missing_without_writing() {
-    let root = temp_workspace("builtin-init-agent-check");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--check", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"mode\": \"check\"",
-            "\"status\": \"needs_changes\"",
-            "\"id\": \"manifest.effigy_toml\"",
-            "\"id\": \"readme.project_intro\"",
-            "\"id\": \"agents_md.effigy_contract\"",
-            "\"id\": \"skill.codex_project\"",
-            "\"id\": \"gitignore.effigy_local_state\"",
-        ],
-    );
-    assert_path_missing(&root.join("effigy.toml"), "agent check manifest");
-    assert_path_missing(&root.join("AGENTS.md"), "agent check instructions");
-    assert_path_missing(
-        &root.join(".agents/skills/effigy/SKILL.md"),
-        "agent check skill",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_agent_apply_is_idempotent_and_preserves_manifest() {
-    let root = temp_workspace("builtin-init-agent-apply");
-    write_root_manifest(&root, "[tasks]\ncustom = \"printf custom\"\n");
-
-    let applied = run_builtin_ok(root.to_path_buf(), "init", &["--apply", "--json"]);
-    assert_output_contains_all(
-        &applied,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"mode\": \"apply\"",
-            "\"status\": \"applied\"",
-            "\"changed\": true",
-        ],
-    );
-    assert_file_text_contains_all(&root.join("effigy.toml"), &["custom = \"printf custom\""]);
-    assert_file_text_contains_all(
-        &root.join("AGENTS.md"),
-        &["BEGIN EFFIGY AGENT CONTRACT", "Route by job"],
-    );
-    assert_path_missing(
-        &root.join(".agents/skills/effigy/SKILL.md"),
-        "default init does not create the project skill snapshot",
-    );
-    assert_file_text_contains_all(
-        &root.join(".gitignore"),
-        &["BEGIN EFFIGY LOCAL STATE", ".effigy/"],
-    );
-
-    let checked = run_builtin_ok(root.to_path_buf(), "init", &["--check", "--json"]);
-    assert_output_contains_all(
-        &checked,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"mode\": \"check\"",
-            "\"status\": \"ok\"",
-            "\"needs_changes\": false",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_keeps_local_skill_opt_in_and_preserves_custom_files() {
-    let root = temp_workspace("builtin-init-skill-opt-in");
-
-    let opted_in = run_builtin_ok(
-        root.to_path_buf(),
-        "init",
-        &["--apply-actions", "skill.codex_project", "--json"],
-    );
-    assert_output_contains_all(
-        &opted_in,
-        &[
-            "skill.codex_project",
-            "explicit opt-in snapshot",
-            "\"status\": \"applied\"",
-        ],
-    );
-    let local_skill = root.join(".agents/skills/effigy");
-    std::fs::write(
-        local_skill.join("SKILL.md"),
-        "# Local Effigy customization\n",
-    )
-    .expect("customize local skill");
-    std::fs::write(local_skill.join("local-notes.md"), "keep this file\n")
-        .expect("add local skill file");
-
-    run_builtin_ok(root.to_path_buf(), "init", &["--apply"]);
-    assert_file_text_contains_all(
-        &local_skill.join("SKILL.md"),
-        &["# Local Effigy customization"],
-    );
-    assert_file_text_contains_all(&local_skill.join("local-notes.md"), &["keep this file"]);
-
-    std::fs::remove_dir_all(&local_skill).expect("simulate consumer skill removal");
-    let reinitialized = run_builtin_ok(root.to_path_buf(), "init", &["--apply"]);
-    assert_output_contains_all(
-        &reinitialized,
-        &[
-            "skill.codex_project [present]",
-            "no project-local skill is required",
-        ],
-    );
-    assert_path_missing(
-        &local_skill.join("SKILL.md"),
-        "plain init does not restore a removed local skill",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_checklist_json_reports_setup_inventory() {
-    let root = temp_workspace("builtin-init-checklist-json");
-    std::fs::write(
-        root.join("package.json"),
-        "{ \"scripts\": { \"build\": \"vite build\" } }\n",
-    )
-    .expect("write package");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--checklist", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.checklist.v1\"",
-            "\"mode\": \"checklist\"",
-            "\"jobs\":",
-            "\"id\": \"task_surface.scan\"",
-            "\"id\": \"secrets_surface.inspect\"",
-            "\"id\": \"skill.codex_project\"",
-            "Create or refresh a repo-local Effigy skill snapshot (explicit opt-in).",
-            "\"can_run_noninteractive\": true",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_apply_actions_json_reports_applied_and_guided_outcomes() {
-    let root = temp_workspace("builtin-init-apply-actions-json");
-
-    let out = run_builtin_ok(
-        root.to_path_buf(),
-        "init",
-        &[
-            "--apply-actions",
-            "manifest.effigy_toml,validation_command.recommend",
-            "--json",
-        ],
-    );
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.actions.v1\"",
-            "\"mode\": \"apply_actions\"",
-            "\"id\": \"manifest.effigy_toml\"",
-            "\"status\": \"applied\"",
-            "\"id\": \"validation_command.recommend\"",
-            "\"status\": \"guided\"",
-        ],
-    );
-    assert_path_exists(&root.join("effigy.toml"), "apply-actions manifest");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_checklist_reports_contextual_bundle_and_secrets_jobs() {
-    let root = temp_workspace("builtin-init-checklist-contextual-jobs");
-    std::fs::create_dir_all(root.join("bundle")).expect("bundle dir");
-    std::fs::write(
-        root.join("bundle/bundle.toml"),
-        "[bundle]\nname = \"local-test\"\ndescription = \"Local test bundle.\"\n",
-    )
-    .expect("write bundle descriptor");
-    std::fs::write(root.join("bundle/effigy.toml"), "[tasks]\n").expect("write bundle defaults");
-    write_root_manifest(
-        &root,
-        r#"
-[bundle]
-base = { type = "path", dir = "bundle" }
-
-[secrets]
-backend = "effigy-vault"
-"#,
-    );
-    std::fs::write(
-        root.join("package.json"),
-        "{ \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" } }\n",
-    )
-    .expect("write package");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--checklist", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"id\": \"task_surface.scan\"",
-            "\"id\": \"bundle_surface.inspect\"",
-            "\"id\": \"secrets_surface.inspect\"",
-            "\"applicability\": \"applicable\"",
-            "\"recommended_command\": \"effigy bundle inspect\"",
-            "\"recommended_command\": \"effigy secrets doctor\"",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_apply_actions_can_run_contextual_setup_jobs() {
-    let root = temp_workspace("builtin-init-apply-actions-contextual-jobs");
-    std::fs::create_dir_all(root.join("bundle")).expect("bundle dir");
-    std::fs::write(
-        root.join("bundle/bundle.toml"),
-        "[bundle]\nname = \"local-test\"\ndescription = \"Local test bundle.\"\n",
-    )
-    .expect("write bundle descriptor");
-    std::fs::write(root.join("bundle/effigy.toml"), "[tasks]\n").expect("write bundle defaults");
-    write_root_manifest(
-        &root,
-        r#"
-[bundle]
-base = { type = "path", dir = "bundle" }
-
-[secrets]
-backend = "effigy-vault"
-"#,
-    );
-    std::fs::write(
-        root.join("package.json"),
-        "{ \"scripts\": { \"dev\": \"vite\", \"build\": \"vite build\" } }\n",
-    )
-    .expect("write package");
-
-    let before = std::fs::read(root.join("effigy.toml")).expect("manifest before");
-    let out = run_builtin_ok(
-        root.to_path_buf(),
-        "init",
-        &[
-            "--apply-actions",
-            "task_surface.scan,secrets_surface.inspect,bundle_surface.inspect",
-            "--json",
-        ],
-    );
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.actions.v1\"",
-            "\"id\": \"task_surface.scan\"",
-            "\"id\": \"secrets_surface.inspect\"",
-            "\"status\": \"inspected\"",
-            "\"id\": \"secrets_surface.inspect\"",
-            "\"id\": \"bundle_surface.inspect\"",
-        ],
-    );
-    assert_eq!(std::fs::read(root.join("effigy.toml")).unwrap(), before);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_rehomes_existing_effigy_gitignore_entry_without_duplication() {
-    let root = temp_workspace("builtin-init-agent-gitignore-dedupe");
-    std::fs::write(root.join(".gitignore"), ".DS_Store\n.effigy/\n").expect("write gitignore");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--apply", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"id\": \"gitignore.effigy_local_state\"",
-            "\"status\": \"applied\"",
-        ],
-    );
-
-    let gitignore =
-        std::fs::read_to_string(root.join(".gitignore")).expect("read normalized gitignore");
-    assert!(gitignore.contains("BEGIN EFFIGY LOCAL STATE"));
-    assert_eq!(gitignore.matches(".effigy/").count(), 1);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_repair_removes_loose_effigy_gitignore_duplicates() {
-    let root = temp_workspace("builtin-init-agent-gitignore-repair");
-    std::fs::write(
-        root.join(".gitignore"),
-        ".DS_Store\n.effigy/\n\n# BEGIN EFFIGY LOCAL STATE\n.effigy/\n# END EFFIGY LOCAL STATE\n",
-    )
-    .expect("write duplicated gitignore");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--repair", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"mode\": \"repair\"",
-            "\"status\": \"repaired\"",
-            "\"id\": \"gitignore.effigy_local_state\"",
-        ],
-    );
-
-    let gitignore =
-        std::fs::read_to_string(root.join(".gitignore")).expect("read repaired gitignore");
-    assert_eq!(gitignore.matches(".effigy/").count(), 1);
-}
-
-#[test]
-fn run_manifest_task_builtin_init_positional_minimal_and_extra_args() {
-    let root = temp_workspace("builtin-init-positional-minimal");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["minimal"]);
-    assert_output_contains_all(&out, &["Created effigy.toml", "Created README.md"]);
-    assert_file_text_contains_all(
-        &root.join("effigy.toml"),
-        &["[tasks]", "ping = \"printf ok\""],
-    );
-    assert_path_exists(&root.join("README.md"), "positional minimal readme");
-
-    let err = run_builtin_err(root.to_path_buf(), "init", &["minimal", "extra"]);
-    assert_task_invocation_error_contains(
-        err,
-        &["accepts at most one starter name", "minimal", "extra"],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_unknown_starter_errors_without_writing() {
-    let root = temp_workspace("builtin-init-unknown-starter");
-
-    let err = run_builtin_err(root.to_path_buf(), "init", &["does-not-exist"]);
-    assert_task_invocation_error_contains(
-        err,
-        &[
-            "failed to load starter",
-            "does-not-exist",
-            "starter not found",
-        ],
-    );
-    assert_path_missing(
-        &root.join("effigy.toml"),
-        "unknown-starter run must not write a manifest",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_list_text_reports_registered_starters() {
-    let root = temp_workspace("builtin-init-list-text");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--list"]);
-    assert_output_contains_all(&out, &["Available starters:", "- minimal"]);
-    assert_output_excludes_all(&out, &["- platform", "- php-app"]);
-    assert_path_missing(
-        &root.join("effigy.toml"),
-        "`--list` must not emit a manifest",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_list_json_reports_schema_and_entries() {
-    let root = temp_workspace("builtin-init-list-json");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["--list", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.list.v1\"",
-            "\"starters\":",
-            "\"name\": \"minimal\"",
-        ],
-    );
-    assert_path_missing(
-        &root.join("effigy.toml"),
-        "`--list --json` must not emit a manifest",
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_init_list_rejects_named_starter_and_write_flags() {
-    let root = temp_workspace("builtin-init-list-invalid-combinations");
-    let cases = [
-        (
-            "starter name",
-            &(["--list", "minimal"] as [&str; 2])[..],
-            "cannot be combined with a starter name",
-        ),
-        (
-            "force",
-            &(["--list", "--force"] as [&str; 2])[..],
-            "cannot be combined with `--force` or `--dry-run`",
-        ),
-    ];
-
-    for (case, args, expected) in cases {
-        let err = run_builtin_err(root.to_path_buf(), "init", args);
-        assert_task_invocation_error_contains(err, &["--list", expected]);
-        assert_path_missing(
-            &root.join("effigy.toml"),
-            &format!("--list {case} refusal must not write a manifest"),
-        );
-    }
-}
-
-#[test]
-fn run_manifest_task_builtin_init_named_starter_force_overwrites_all_targets() {
-    let root = temp_workspace("builtin-init-named-force");
-    write_root_manifest(&root, "[tasks]\nold = \"printf old\"\n");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["minimal", "--force"]);
-    assert_output_contains_all(&out, &["Overwrote effigy.toml", "Created README.md"]);
-    assert_file_text_excludes_all(&root.join("effigy.toml"), &["old = \"printf old\""]);
-    assert_path_exists(&root.join("README.md"), "forced peer file");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_named_starter_dry_run_prints_fenced_sections_without_writing() {
-    let root = temp_workspace("builtin-init-named-dry-run");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["minimal", "--dry-run"]);
-    assert_output_contains_all(&out, &["=== effigy.toml ===", "=== README.md ==="]);
-    assert_path_missing(
-        &root.join("effigy.toml"),
-        "dry-run must not write the root manifest",
-    );
-    assert_path_missing(&root.join("README.md"), "dry-run must not write peer files");
-}
-
-#[test]
-fn run_manifest_task_builtin_init_named_starter_json_reports_files_array() {
-    let root = temp_workspace("builtin-init-named-json");
-
-    let out = run_builtin_ok(root.to_path_buf(), "init", &["minimal", "--json"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "\"schema\": \"effigy.init.v1\"",
-            "\"starter\": \"minimal\"",
-            "\"written\": true",
-            "\"overwritten\": false",
-            "\"files\":",
-            "\"target\": \"effigy.toml\"",
-            "\"target\": \"README.md\"",
-        ],
-    );
-    assert_path_exists(&root.join("README.md"), "json peer file");
-}
-
-#[test]
-fn init_upstream_guidance_links_resolve_upstream_and_preserve_consumer_text() {
-    let root = temp_workspace("builtin-init-upstream-guidance");
-    write_root_manifest(&root, "[tasks]\ncustom = \"printf custom\"\n");
-    let agents = root.join("AGENTS.md");
-    std::fs::write(
-        &agents,
-        "# Consumer\n\nOwn text.\n\n<!-- BEGIN EFFIGY AGENT CONTRACT -->\nstale\nReference docs:\n- `docs/guides/047-agent-and-cross-repo-adoption.md`\n<!-- END EFFIGY AGENT CONTRACT -->\n\nTrailing consumer text.\n",
-    )
-    .expect("seed consumer AGENTS.md");
-
-    run_builtin_ok(root.to_path_buf(), "init", &["--apply"]);
-    let first = std::fs::read_to_string(&agents).expect("read AGENTS.md");
-    assert!(first.starts_with("# Consumer\n\nOwn text.\n\n"));
-    assert!(first.ends_with("\n\nTrailing consumer text.\n"));
-    assert!(!first.contains("stale"));
-    assert!(!first.contains("Reference docs:"));
-    assert!(first.contains("Upstream Effigy reference docs"));
-
-    let prefix = "https://github.com/inflatable-cookie/effigy/blob/main/";
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut links: Vec<&str> = Vec::new();
-    for part in first.split("](").skip(1) {
-        let url = part.split(')').next().expect("link end");
-        let rel = url
-            .strip_prefix(prefix)
-            .unwrap_or_else(|| panic!("link must point upstream: {url}"));
-        assert!(repo.join(rel).is_file(), "upstream doc missing: {rel}");
-        links.push(rel);
-    }
-    // v0.15 retired the code graph with guide 076, so the contract keeps four
-    // upstream links: adoption, installed skill sources, heavy admission and
-    // JSON contracts.
+    let starter = std::fs::read_to_string(root.join("effigy.toml")).unwrap();
+    assert!(starter.contains("ping ="));
+    let err = run_builtin_err(root.clone(), "init", &[]);
+    assert_task_invocation_error_contains(err, &["already exists", "--force"]);
     assert_eq!(
-        links,
-        [
-            "docs/guides/047-agent-and-cross-repo-adoption.md",
-            "docs/knowledge/contracts/042-external-skill-task-runner-contract.md",
-            "docs/guides/080-host-wide-validation-admission.md",
-            "docs/guides/017-json-output-contracts.md",
-        ],
-        "the agent contract names exactly the live upstream references"
+        std::fs::read_to_string(root.join("effigy.toml")).unwrap(),
+        starter
     );
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        "readme"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+        "agents"
+    );
+    assert!(!root.join(".gitignore").exists());
+}
 
-    run_builtin_ok(root.to_path_buf(), "init", &["--apply"]);
-    assert_eq!(std::fs::read_to_string(&agents).unwrap(), first);
-    assert_path_missing(
-        &root.join(".agents/skills/effigy/SKILL.md"),
-        "plain init does not vendor a skill",
+#[test]
+fn init_force_and_dry_run() {
+    let root = temp_workspace("builtin-init-force");
+    std::fs::write(root.join("effigy.toml"), "[tasks]\nold = \"printf old\"\n").unwrap();
+    let out = run_builtin_ok(root.clone(), "init", &["--dry-run"]);
+    assert_output_contains_all(&out, &["=== effigy.toml ===", "ping"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("effigy.toml")).unwrap(),
+        "[tasks]\nold = \"printf old\"\n"
     );
+    run_builtin_ok(root.clone(), "init", &["--force"]);
+    assert!(std::fs::read_to_string(root.join("effigy.toml"))
+        .unwrap()
+        .contains("ping"));
+}
+
+#[test]
+fn init_removed_arguments_write_nothing() {
+    for arg in [
+        "--check",
+        "--apply",
+        "--repair",
+        "--checklist",
+        "--apply-actions",
+        "--list",
+        "minimal",
+    ] {
+        let root = temp_workspace("builtin-init-removed");
+        let err = run_builtin_err(root.clone(), "init", &[arg]);
+        assert_task_invocation_error_contains(err, &["unexpected argument"]);
+        assert!(!root.join("effigy.toml").exists());
+    }
 }

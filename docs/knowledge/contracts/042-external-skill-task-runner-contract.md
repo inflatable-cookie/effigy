@@ -14,9 +14,7 @@ Effigy's maintained agent guidance lives in `skills/effigy/` and is distributed
 as an installed Agent Skill. Plain `effigy init` does not create, update, or
 install a project-local skill copy. Existing `.agents/skills/effigy` content is
 preserved as project data; it is not the maintained guidance baseline.
-The stable `skill.codex_project` init action remains an explicit snapshot
-opt-in: it writes the maintained files under that path, may replace matching
-local files, and leaves additional local files in place.
+The former `skill.codex_project` init action is removed. Existing managed `AGENTS.md` blocks remain but init no longer refreshes them.
 
 Agent Skill discovery and Effigy's executable are separate. A skill file on
 disk does not prove that a current agent session loaded it, and it does not

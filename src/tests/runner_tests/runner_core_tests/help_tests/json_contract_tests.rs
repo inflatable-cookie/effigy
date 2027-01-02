@@ -24,7 +24,7 @@ fn run_manifest_task_builtin_help_json_contract_table_has_stable_schema_topic_an
             "init",
             &["--help", "--json", "--wat"],
             "init",
-            "effigy init [--check|--apply|--repair] [--json]",
+            "effigy init [--dry-run] [--force] [--json]",
         ),
         builtin_help_json_case(
             "builtin-doctor-help-json-contract",
