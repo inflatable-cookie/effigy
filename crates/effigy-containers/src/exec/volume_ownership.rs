@@ -3181,58 +3181,7 @@ volumes:
         std::fs::create_dir(&store).unwrap();
         let inspect = root.join("inspect.json");
         let calls = root.join("calls");
-        let script = format!(
-            r#"  *' volume ls --quiet '*) for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            store = store.display(),
-        );
+        let script = volume_store_script(&store, false, "", "");
         let _ = inspect;
         let bin = fake_runtime(&root, &calls, &script);
         let _guard = PathGuard::with_docker_bin(&bin);
@@ -3312,299 +3261,6 @@ volumes:
     }
 
     #[test]
-    fn up_volume_disposition_reports_unknown_for_non_creatable_absent_volume() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  db:
-    image: postgres:16
-    volumes:
-      - 'custom-data:/var/lib/postgresql/data'
-volumes:
-  custom-data:
-    driver: custom
-"#,
-        )
-        .expect("write compose");
-
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "db".to_owned();
-        policy.compose_files = vec![compose];
-        let custom_name = format!("{}_custom-data", policy.project_name);
-
-        let calls = root.join("calls");
-        let script = "  *' volume ls --quiet '*) ;;\n";
-        let bin = fake_runtime(&root, &calls, script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
-
-        let admission = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
-                .expect("admission succeeds")
-        });
-        assert_eq!(
-            admission.volumes,
-            vec![UpVolumeEntry {
-                name: custom_name,
-                service: "db".to_owned(),
-                ownership: UpVolumeOwnership::Checkout,
-                disposition: UpVolumeDisposition::Unknown,
-            }]
-        );
-        let calls = std::fs::read_to_string(&calls).expect("read calls");
-        assert!(!calls.contains("volume create"), "{calls}");
-    }
-
-    #[test]
-    fn up_volume_disposition_never_reports_created_on_failed_inspection() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  db:
-    image: postgres:16
-    volumes:
-      - 'db-data:/var/lib/postgresql/data'
-volumes:
-  db-data: {}
-"#,
-        )
-        .expect("write compose");
-
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "db".to_owned();
-        policy.compose_files = vec![compose];
-        let db_name = format!("{}_db-data", policy.project_name);
-
-        let calls = root.join("calls");
-        let script = format!(
-            "  *' volume ls --quiet '*) printf '%s\\n' '{db_name}' ;;\n  *' volume inspect '*) echo 'inspect failed' >&2; exit 1 ;;\n"
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
-
-        let err = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
-        })
-        .err()
-        .expect("failed inspection must refuse");
-        assert!(err.to_string().contains("inspect failed"), "{err}");
-        let calls = std::fs::read_to_string(&calls).expect("read calls");
-        assert!(!calls.contains("volume create"), "{calls}");
-    }
-
-    #[test]
-    fn require_fresh_volumes_allows_absent_with_existing_cache_and_refuses_disallowed_cases() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let home = tempfile::tempdir().unwrap();
-
-        // 1. Absent persistent volume + existing non-persistent cache volume succeeds.
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  app:
-    image: alpine
-    volumes:
-      - 'cache-vol:/workspace/node_modules'
-  db:
-    image: postgres:16
-    volumes:
-      - 'db-data:/var/lib/postgresql/data'
-volumes:
-  cache-vol:
-    name: cache-vol
-  db-data: {}
-"#,
-        )
-        .unwrap();
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "app".to_owned();
-        policy.compose_files = vec![compose.clone()];
-        let db_name = format!("{}_db-data", policy.project_name);
-
-        let store = root.join("store");
-        std::fs::create_dir(&store).unwrap();
-        std::fs::write(
-            store.join("cache-vol"),
-            format!("com.docker.compose.project={}\n", policy.project_name),
-        )
-        .unwrap();
-        let calls = root.join("calls");
-        let script = format!(
-            r#"  *' volume ls --quiet '*) [ ! -f '{root}/fail-ls' ] || {{ echo 'daemon down' >&2; exit 1; }}; for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            root = root.display(),
-            store = store.display(),
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-
-        let fresh = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-                .expect("absent persistent volume with existing cache succeeds")
-        });
-        assert_eq!(
-            fresh.volumes,
-            vec![UpVolumeEntry {
-                name: db_name.clone(),
-                service: "db".to_owned(),
-                ownership: UpVolumeOwnership::Checkout,
-                disposition: UpVolumeDisposition::Created,
-            }]
-        );
-        drop(fresh);
-
-        // 2. Existing persistent volume refuses by name without creating anything.
-        std::fs::write(&calls, "").unwrap();
-        let existing_err = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-        })
-        .err()
-        .expect("existing persistent volume refuses");
-        assert!(
-            existing_err.to_string().contains(&db_name),
-            "{existing_err}"
-        );
-        let recorded = std::fs::read_to_string(&calls).unwrap();
-        assert!(!recorded.contains("volume create"), "{recorded}");
-
-        // 3. Unreadable listing refuses naming the persistent volume without creating anything.
-        std::fs::remove_file(store.join(&db_name)).unwrap();
-        std::fs::write(root.join("fail-ls"), "").unwrap();
-        std::fs::write(&calls, "").unwrap();
-        let ls_err = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-        })
-        .err()
-        .expect("unreadable listing refuses");
-        let ls_msg = ls_err.to_string();
-        assert!(ls_msg.contains(&db_name), "{ls_msg}");
-        let recorded = std::fs::read_to_string(&calls).unwrap();
-        assert!(!recorded.contains("volume create"), "{recorded}");
-        std::fs::remove_file(root.join("fail-ls")).unwrap();
-
-        // 4. Borrowed, external, and host_shared persistent volumes each refuse by name.
-        for (label, vol_yaml, expected_owner, extra_setup) in [
-            (
-                "borrowed",
-                "owner-db:\n    name: owner-db\n    external: true",
-                "borrowed",
-                "borrowed",
-            ),
-            (
-                "external",
-                "ext-db:\n    name: ext-db\n    external: true",
-                "external",
-                "none",
-            ),
-            (
-                "host_shared",
-                "shared-db:\n    name: shared-db\n    external: true",
-                "host_shared",
-                "shared",
-            ),
-        ] {
-            let vol_name = match label {
-                "borrowed" => "owner-db",
-                "external" => "ext-db",
-                _ => "shared-db",
-            };
-            std::fs::write(
-                &compose,
-                format!(
-                    "services:\n  db:\n    image: postgres:16\n    volumes:\n      - '{vol_name}:/var/lib/postgresql/data'\nvolumes:\n  {vol_yaml}\n"
-                ),
-            )
-            .unwrap();
-            let mut p = crate::policy::model::test_policy(&root);
-            p.primary_service = "db".to_owned();
-            p.compose_files = vec![compose.clone()];
-            if extra_setup == "borrowed" {
-                p.borrowed_volumes = vec![ManagedVolume {
-                    name: vol_name.to_owned(),
-                    service: "db".to_owned(),
-                    persist: true,
-                    size_bytes: None,
-                    mount_point: None,
-                    mount_target: Some("/var/lib/postgresql/data".to_owned()),
-                }];
-            } else if extra_setup == "shared" {
-                p.render = Some(crate::policy::render::test_render(
-                    [vol_name.to_owned()].into_iter().collect(),
-                ));
-            }
-            std::fs::write(&calls, "").unwrap();
-            let err = crate::policy_support::with_test_effigy_home(home.path(), || {
-                admit_compose_volume_up(&root, &p, VolumeReusePolicy::RequireFresh, None)
-            })
-            .err()
-            .unwrap_or_else(|| panic!("{label} persistent volume must refuse"));
-            let msg = err.to_string();
-            assert!(
-                msg.contains(vol_name) && msg.contains(expected_owner),
-                "{label}: {msg}"
-            );
-            let recorded = std::fs::read_to_string(&calls).unwrap();
-            assert!(!recorded.contains("volume create"), "{label}: {recorded}");
-        }
-    }
-
-    #[test]
     fn declared_persistent_volumes_returns_reused_without_runtime_calls() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -3644,122 +3300,6 @@ volumes:
     }
 
     #[test]
-    fn race_between_listing_and_create_reports_unknown_and_refuses_fresh_mode() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  db:
-    image: postgres:16
-    volumes:
-      - 'db-data:/var/lib/postgresql/data'
-volumes:
-  db-data: {}
-"#,
-        )
-        .unwrap();
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "db".to_owned();
-        policy.compose_files = vec![compose];
-        let db_name = format!("{}_db-data", policy.project_name);
-
-        let store = root.join("store");
-        std::fs::create_dir(&store).unwrap();
-        let calls = root.join("calls");
-        // Simulate an outside client creating `db-data` right after `volume ls --quiet`
-        // returns empty and before `volume create` executes. Because `volume create` is
-        // idempotent, the pre-existing volume keeps the racing client's labels (no nonce).
-        let script = format!(
-            r#"  *' volume ls --quiet '*)
-    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
-    printf 'com.docker.compose.project={project}\n' > '{store}/{db_name}'
-    ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            store = store.display(),
-            project = policy.project_name,
-            db_name = db_name,
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
-
-        // In AllowExisting mode, the raced volume must be reported as `unknown`, never `created`.
-        let raced = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
-                .expect("allow existing succeeds with unknown disposition")
-        });
-        assert_eq!(
-            raced.volumes,
-            vec![UpVolumeEntry {
-                name: db_name.clone(),
-                service: "db".to_owned(),
-                ownership: UpVolumeOwnership::Checkout,
-                disposition: UpVolumeDisposition::Unknown,
-            }]
-        );
-        drop(raced);
-
-        // In RequireFresh mode, the same race must fail closed naming the volume.
-        std::fs::remove_file(store.join(&db_name)).unwrap();
-        let err = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-        })
-        .err()
-        .expect("fresh mode must refuse when another client created the volume");
-        let msg = err.to_string();
-        assert!(msg.contains(&db_name), "{msg}");
-    }
-
-    #[test]
     fn ensure_borrowed_data_volumes_reports_created_reused_and_unknown_on_race() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -3783,64 +3323,13 @@ volumes:
         std::fs::create_dir(&store).unwrap();
         let calls = root.join("calls");
         let race_flag = root.join("race");
-        let script = format!(
-            r#"  *' volume ls --quiet '*)
-    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
-    if [ -f '{race}' ]; then
-      printf 'com.docker.compose.project=owner-proj\n' > '{store}/owner-db-data'
-    fi
-    ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            store = store.display(),
-            race = race_flag.display(),
+        // Another client creates the volume right after a listing once `race` exists.
+        let ls_hook = format!(
+            "    if [ -f '{}' ]; then\n      printf 'com.docker.compose.project=owner-proj\\n' > '{}/owner-db-data'\n    fi\n",
+            race_flag.display(),
+            store.display()
         );
+        let script = volume_store_script(&store, false, &ls_hook, "");
         let bin = fake_runtime(&root, &calls, &script);
         let _guard = PathGuard::with_docker_bin(&bin);
         let home = tempfile::tempdir().unwrap();
@@ -3872,231 +3361,6 @@ volumes:
         assert_eq!(
             raced.get("owner-db-data"),
             Some(&UpVolumeDisposition::Unknown)
-        );
-    }
-
-    #[test]
-    fn require_fresh_volumes_ignores_raced_or_unreadable_non_persistent_cache() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  app:
-    image: alpine
-    volumes:
-      - 'cache-vol:/workspace/node_modules'
-  db:
-    image: postgres:16
-    volumes:
-      - 'db-data:/var/lib/postgresql/data'
-volumes:
-  cache-vol:
-    name: cache-vol
-  db-data: {}
-"#,
-        )
-        .unwrap();
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "app".to_owned();
-        policy.compose_files = vec![compose];
-        let db_name = format!("{}_db-data", policy.project_name);
-
-        let store = root.join("store");
-        std::fs::create_dir(&store).unwrap();
-        let calls = root.join("calls");
-        // Simulate an outside client creating `cache-vol` between listing and
-        // create, AND make inspecting `cache-vol` fail. Only `db-data` is
-        // persistent, so `--require-fresh-volumes` must still succeed and report
-        // only `db-data` as `created`.
-        let script = format!(
-            r#"  *' volume ls --quiet '*)
-    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
-    printf 'com.docker.compose.project={project}\n' > '{store}/cache-vol'
-    ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    case "$*" in
-      *cache-vol*) echo 'cache inspect unavailable' >&2; exit 1 ;;
-    esac
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            store = store.display(),
-            project = policy.project_name,
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
-
-        let admission = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-                .expect("raced/unreadable non-persistent cache must not refuse fresh mode")
-        });
-        assert_eq!(
-            admission.volumes,
-            vec![UpVolumeEntry {
-                name: db_name,
-                service: "db".to_owned(),
-                ownership: UpVolumeOwnership::Checkout,
-                disposition: UpVolumeDisposition::Created,
-            }]
-        );
-    }
-
-    #[test]
-    fn require_fresh_volumes_ignores_listed_cache_whose_inspection_fails() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
-  app:
-    image: alpine
-    volumes:
-      - 'cache-vol:/workspace/node_modules'
-  db:
-    image: postgres:16
-    volumes:
-      - 'db-data:/var/lib/postgresql/data'
-volumes:
-  cache-vol:
-    name: cache-vol
-  db-data: {}
-"#,
-        )
-        .unwrap();
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "app".to_owned();
-        policy.compose_files = vec![compose];
-        let db_name = format!("{}_db-data", policy.project_name);
-
-        let store = root.join("store");
-        std::fs::create_dir(&store).unwrap();
-        std::fs::write(
-            store.join("cache-vol"),
-            format!("com.docker.compose.project={}\n", policy.project_name),
-        )
-        .unwrap();
-        let calls = root.join("calls");
-        let script = format!(
-            r#"  *' volume ls --quiet '*)
-    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
-    ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume inspect '*)
-    case "$*" in
-      *cache-vol*) echo 'cache inspect unavailable' >&2; exit 1 ;;
-    esac
-    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-            store = store.display(),
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
-
-        let admission = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-                .expect("listed cache with failing inspection must not refuse fresh mode")
-        });
-        assert_eq!(
-            admission.volumes,
-            vec![UpVolumeEntry {
-                name: db_name,
-                service: "db".to_owned(),
-                ownership: UpVolumeOwnership::Checkout,
-                disposition: UpVolumeDisposition::Created,
-            }]
         );
     }
 
@@ -4148,67 +3412,7 @@ volumes:
             } else {
                 String::new()
             };
-            let script = format!(
-                r#"  *' volume ls --quiet '*)
-    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
-{race_redis}    ;;
-  *' volume create '*)
-    name=''
-    for arg do name="$arg"; done
-    if [ ! -f '{store}'/"$name" ]; then
-      : > '{store}'/"$name".tmp
-      expect_label=0
-      for arg do
-        if [ "$expect_label" -eq 1 ]; then
-          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
-          expect_label=0
-        elif [ "$arg" = "--label" ]; then
-          expect_label=1
-        fi
-      done
-      mv '{store}'/"$name".tmp '{store}'/"$name"
-    fi
-    ;;
-  *' volume rm '*)
-    name=''
-    for arg do name="$arg"; done
-    rm -f '{store}'/"$name"
-    ;;
-  *' volume inspect '*)
-{fail_inspect}    printf '['
-    sep=''
-    ready=0
-    for arg do
-      if [ "$ready" -eq 0 ]; then
-        [ "$arg" = inspect ] && ready=1
-        continue
-      fi
-      case "$arg" in
-        --format) ;;
-        *)
-          labels=''
-          lsep=''
-          if [ -f '{store}'/"$arg" ]; then
-            while IFS= read -r line; do
-              [ -z "$line" ] && continue
-              k="${{line%%=*}}"
-              v="${{line#*=}}"
-              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
-              lsep=','
-            done < '{store}'/"$arg"
-          fi
-          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
-          sep=','
-          ;;
-      esac
-    done
-    printf ']\n'
-    ;;
-"#,
-                store = store.display(),
-                fail_inspect = fail_inspect,
-                race_redis = race_redis,
-            );
+            let script = volume_store_script(&store, false, &race_redis, &fail_inspect);
             let bin = fake_runtime(&root, &calls, &script);
             let _guard = PathGuard::with_docker_bin(&bin);
             let home = tempfile::tempdir().unwrap();
@@ -4246,14 +3450,112 @@ volumes:
         }
     }
 
-    #[test]
-    fn require_fresh_volumes_refuses_custom_driver_persistent_volume() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let compose = root.join("compose.yml");
-        std::fs::write(
-            &compose,
-            r#"services:
+    /// The scripted runtime's volume store: one file per volume holding its
+    /// labels. `volume ls` lists the files, `create` records the labels it is
+    /// given and leaves an existing volume as it is (as a runtime does), `rm`
+    /// deletes and `inspect` prints the labels as JSON. `ls_hook` runs after the
+    /// listing, so it can model another client creating a volume right after it;
+    /// `inspect_hook` runs before an inspection prints. Hooks are whole shell
+    /// lines.
+    fn volume_store_script(
+        store: &Path,
+        fail_ls: bool,
+        ls_hook: &str,
+        inspect_hook: &str,
+    ) -> String {
+        let listing = if fail_ls {
+            "echo 'daemon down' >&2; exit 1\n".to_owned()
+        } else {
+            format!(
+                "for p in '{store}'/*; do [ ! -f \"$p\" ] || printf '%s\\n' \"${{p##*/}}\"; done\n",
+                store = store.display()
+            )
+        };
+        format!(
+            r#"  *' volume ls --quiet '*)
+    {listing}{ls_hook}    ;;
+  *' volume create '*)
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
+    ;;
+  *' volume rm '*)
+    name=''
+    for arg do name="$arg"; done
+    rm -f '{store}'/"$name"
+    ;;
+  *' volume inspect '*)
+{inspect_hook}    printf '['
+    sep=''
+    ready=0
+    for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
+      case "$arg" in
+        --format) ;;
+        *)
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            store = store.display(),
+        )
+    }
+
+    const DB_ONLY: &str = r#"services:
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  db-data: {}
+"#;
+
+    const CACHE_AND_DB: &str = r#"services:
+  app:
+    image: alpine
+    volumes:
+      - 'cache-vol:/workspace/node_modules'
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  cache-vol:
+    name: cache-vol
+  db-data: {}
+"#;
+
+    const CUSTOM_DRIVER_DB: &str = r#"services:
   db:
     image: postgres:16
     volumes:
@@ -4261,31 +3563,310 @@ volumes:
 volumes:
   custom-data:
     driver: custom
-"#,
-        )
-        .unwrap();
-        let mut policy = crate::policy::model::test_policy(&root);
-        policy.primary_service = "db".to_owned();
-        policy.compose_files = vec![compose];
-        let custom_name = format!("{}_custom-data", policy.project_name);
+"#;
 
-        let calls = root.join("calls");
-        let script = "  *' volume ls --quiet '*) ;;\n";
-        let bin = fake_runtime(&root, &calls, script);
-        let _guard = PathGuard::with_docker_bin(&bin);
+    /// Another client creates `db-data` right after the listing returned.
+    const DB_CREATED_AFTER_LISTING: &str =
+        "    printf 'com.docker.compose.project={p}\\n' > '{store}/{p}_db-data'\n";
+    /// Another client creates `cache-vol` right after the listing returned.
+    const CACHE_CREATED_AFTER_LISTING: &str =
+        "    printf 'com.docker.compose.project={p}\\n' > '{store}/cache-vol'\n";
+    const CACHE_INSPECTION_FAILS: &str = "    case \"$*\" in\n      *cache-vol*) echo 'cache inspect unavailable' >&2; exit 1 ;;\n    esac\n";
+    const EVERY_INSPECTION_FAILS: &str = "    echo 'inspect failed' >&2; exit 1\n";
+
+    /// What one admission case is expected to do.
+    enum Expected {
+        /// Admission succeeds and reports exactly these volumes (name, service,
+        /// disposition), every one checkout-owned.
+        Admits(&'static [(&'static str, &'static str, UpVolumeDisposition)]),
+        /// Admission refuses with every one of these fragments in its message.
+        Refuses(&'static [&'static str]),
+    }
+
+    /// One row of the admission decision table. `{p}` is the policy's project
+    /// name and `{store}` the runtime's volume store.
+    struct AdmitCase {
+        why: &'static str,
+        compose: &'static str,
+        primary: &'static str,
+        /// Volumes (name, label lines) the runtime holds before admission.
+        store: &'static [(&'static str, &'static str)],
+        ls_hook: &'static str,
+        inspect_hook: &'static str,
+        fail_ls: bool,
+        mode: VolumeReusePolicy,
+        expected: Expected,
+        /// Whether the runtime must see no `volume create` at all.
+        no_create: bool,
+    }
+
+    /// The decision table for what admission does with a declared volume:
+    /// which disposition it reports, and when it refuses instead. Every row is
+    /// a distinct input; each runs in its own fixture.
+    #[test]
+    fn admission_decisions_for_absent_existing_raced_and_unreadable_volumes() {
+        use UpVolumeDisposition::{Created, Unknown};
+        let cases = [
+            AdmitCase {
+                why: "a volume created by another client after the listing is unknown, never created",
+                compose: DB_ONLY,
+                primary: "db",
+                store: &[],
+                ls_hook: DB_CREATED_AFTER_LISTING,
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::AllowExisting,
+                expected: Expected::Admits(&[("{p}_db-data", "db", Unknown)]),
+                no_create: false,
+            },
+            AdmitCase {
+                why: "the same race fails closed when the volume must be fresh",
+                compose: DB_ONLY,
+                primary: "db",
+                store: &[],
+                ls_hook: DB_CREATED_AFTER_LISTING,
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Refuses(&["{p}_db-data"]),
+                no_create: false,
+            },
+            AdmitCase {
+                why: "an absent volume with a custom driver is unknown and never created",
+                compose: CUSTOM_DRIVER_DB,
+                primary: "db",
+                store: &[],
+                ls_hook: "",
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::AllowExisting,
+                expected: Expected::Admits(&[("{p}_custom-data", "db", Unknown)]),
+                no_create: true,
+            },
+            AdmitCase {
+                why: "a custom-driver persistent volume refuses when it must be fresh",
+                compose: CUSTOM_DRIVER_DB,
+                primary: "db",
+                store: &[],
+                ls_hook: "",
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Refuses(&["{p}_custom-data", "non-ordinary"]),
+                no_create: true,
+            },
+            AdmitCase {
+                why: "a listed volume whose inspection fails is never reported created",
+                compose: DB_ONLY,
+                primary: "db",
+                store: &[("{p}_db-data", "")],
+                ls_hook: "",
+                inspect_hook: EVERY_INSPECTION_FAILS,
+                fail_ls: false,
+                mode: VolumeReusePolicy::AllowExisting,
+                expected: Expected::Refuses(&["inspect failed"]),
+                no_create: true,
+            },
+            AdmitCase {
+                why: "an absent persistent volume beside an existing cache is created when fresh",
+                compose: CACHE_AND_DB,
+                primary: "app",
+                store: &[("cache-vol", "com.docker.compose.project={p}")],
+                ls_hook: "",
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Admits(&[("{p}_db-data", "db", Created)]),
+                no_create: false,
+            },
+            AdmitCase {
+                why: "a cache created after the listing whose inspection fails does not refuse fresh mode",
+                compose: CACHE_AND_DB,
+                primary: "app",
+                store: &[],
+                ls_hook: CACHE_CREATED_AFTER_LISTING,
+                inspect_hook: CACHE_INSPECTION_FAILS,
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Admits(&[("{p}_db-data", "db", Created)]),
+                no_create: false,
+            },
+            AdmitCase {
+                why: "a listed cache whose inspection fails does not refuse fresh mode",
+                compose: CACHE_AND_DB,
+                primary: "app",
+                store: &[("cache-vol", "com.docker.compose.project={p}")],
+                ls_hook: "",
+                inspect_hook: CACHE_INSPECTION_FAILS,
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Admits(&[("{p}_db-data", "db", Created)]),
+                no_create: false,
+            },
+            AdmitCase {
+                why: "an existing persistent volume refuses by name when it must be fresh",
+                compose: CACHE_AND_DB,
+                primary: "app",
+                store: &[
+                    ("cache-vol", "com.docker.compose.project={p}"),
+                    ("{p}_db-data", "com.docker.compose.project={p}"),
+                ],
+                ls_hook: "",
+                inspect_hook: "",
+                fail_ls: false,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Refuses(&["{p}_db-data"]),
+                no_create: true,
+            },
+            AdmitCase {
+                why: "an unreadable listing refuses naming the persistent volume",
+                compose: CACHE_AND_DB,
+                primary: "app",
+                store: &[("cache-vol", "com.docker.compose.project={p}")],
+                ls_hook: "",
+                inspect_hook: "",
+                fail_ls: true,
+                mode: VolumeReusePolicy::RequireFresh,
+                expected: Expected::Refuses(&["{p}_db-data"]),
+                no_create: true,
+            },
+        ];
+        for case in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let compose = root.join("compose.yml");
+            std::fs::write(&compose, case.compose).unwrap();
+            let mut policy = crate::policy::model::test_policy(&root);
+            policy.primary_service = case.primary.to_owned();
+            policy.compose_files = vec![compose];
+            let project = policy.project_name.clone();
+            let store = root.join("store");
+            std::fs::create_dir(&store).unwrap();
+            let fill = |text: &str| {
+                text.replace("{p}", &project)
+                    .replace("{store}", &store.display().to_string())
+            };
+            for (name, labels) in case.store {
+                std::fs::write(store.join(fill(name)), format!("{}\n", fill(labels))).unwrap();
+            }
+            let calls = root.join("calls");
+            let script = volume_store_script(
+                &store,
+                case.fail_ls,
+                &fill(case.ls_hook),
+                &fill(case.inspect_hook),
+            );
+            let bin = fake_runtime(&root, &calls, &script);
+            let _guard = PathGuard::with_docker_bin(&bin);
+            let home = tempfile::tempdir().unwrap();
+
+            let result = crate::policy_support::with_test_effigy_home(home.path(), || {
+                admit_compose_volume_up(&root, &policy, case.mode, None)
+                    .map(|admission| admission.volumes.clone())
+            });
+            match (&case.expected, result) {
+                (Expected::Admits(volumes), Ok(reported)) => assert_eq!(
+                    reported,
+                    volumes
+                        .iter()
+                        .map(|(name, service, disposition)| UpVolumeEntry {
+                            name: fill(name),
+                            service: (*service).to_owned(),
+                            ownership: UpVolumeOwnership::Checkout,
+                            disposition: *disposition,
+                        })
+                        .collect::<Vec<_>>(),
+                    "{}",
+                    case.why
+                ),
+                (Expected::Refuses(fragments), Err(error)) => {
+                    let message = error.to_string();
+                    for fragment in *fragments {
+                        assert!(
+                            message.contains(&fill(fragment)),
+                            "{}: `{fragment}` missing from: {message}",
+                            case.why
+                        );
+                    }
+                }
+                (Expected::Admits(_), Err(error)) => {
+                    panic!("{}: must admit, refused: {error}", case.why)
+                }
+                (Expected::Refuses(_), Ok(reported)) => {
+                    panic!("{}: must refuse, admitted: {reported:?}", case.why)
+                }
+            }
+            if case.no_create {
+                let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
+                assert!(
+                    !recorded.contains("volume create"),
+                    "{}: {recorded}",
+                    case.why
+                );
+            }
+        }
+    }
+
+    /// A borrowed, an external and a host-shared persistent volume each refuse
+    /// a fresh admission by name and owner, without creating anything.
+    #[test]
+    fn require_fresh_refuses_borrowed_external_and_host_shared_persistent_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
         let home = tempfile::tempdir().unwrap();
+        let compose = root.join("compose.yml");
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let calls = root.join("calls");
+        let bin = fake_runtime(&root, &calls, &volume_store_script(&store, false, "", ""));
+        let _guard = PathGuard::with_docker_bin(&bin);
 
-        let err = crate::policy_support::with_test_effigy_home(home.path(), || {
-            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
-        })
-        .err()
-        .expect("custom-driver persistent volume must refuse in fresh mode");
-        let msg = err.to_string();
-        assert!(
-            msg.contains(&custom_name) && msg.contains("non-ordinary"),
-            "{msg}"
-        );
-        let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
-        assert!(!recorded.contains("volume create"), "{recorded}");
+        for (label, vol_name, expected_owner) in [
+            ("borrowed", "owner-db", "borrowed"),
+            ("external", "ext-db", "external"),
+            ("host_shared", "shared-db", "host_shared"),
+        ] {
+            std::fs::write(
+                &compose,
+                format!(
+                    "services:\n  db:\n    image: postgres:16\n    volumes:\n      - '{vol_name}:/var/lib/postgresql/data'\nvolumes:\n  {vol_name}:\n    name: {vol_name}\n    external: true\n"
+                ),
+            )
+            .unwrap();
+            let mut policy = crate::policy::model::test_policy(&root);
+            policy.primary_service = "db".to_owned();
+            policy.compose_files = vec![compose.clone()];
+            match label {
+                "borrowed" => {
+                    policy.borrowed_volumes = vec![ManagedVolume {
+                        name: vol_name.to_owned(),
+                        service: "db".to_owned(),
+                        persist: true,
+                        size_bytes: None,
+                        mount_point: None,
+                        mount_target: Some("/var/lib/postgresql/data".to_owned()),
+                    }];
+                }
+                "host_shared" => {
+                    policy.render = Some(crate::policy::render::test_render(
+                        [vol_name.to_owned()].into_iter().collect(),
+                    ));
+                }
+                _ => {}
+            }
+            std::fs::write(&calls, "").unwrap();
+            let err = crate::policy_support::with_test_effigy_home(home.path(), || {
+                admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{label} persistent volume must refuse"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(vol_name) && msg.contains(expected_owner),
+                "{label}: {msg}"
+            );
+            let recorded = std::fs::read_to_string(&calls).unwrap();
+            assert!(!recorded.contains("volume create"), "{label}: {recorded}");
+        }
     }
 }

@@ -77,7 +77,6 @@ fn a_teardown_draws_stopping_and_removing_as_the_runtime_reports_them() {
                 assert_eq!(steps.touched(), 1);
             }
         }
-        steps.finish_unfinished_teardown(None);
     });
     assert_eq!(
         lines.len(),
@@ -87,25 +86,6 @@ fn a_teardown_draws_stopping_and_removing_as_the_runtime_reports_them() {
     assert!(
         lines[0].starts_with("✓ removed web ("),
         "the step names the removed service and its duration: {lines:?}"
-    );
-}
-
-#[test]
-fn a_teardown_step_the_runtime_did_not_narrate_still_says_what_happened() {
-    let (_, lines) = effigy_ui::steps::capture_lines(|| {
-        let mut steps = ComposeSteps::new("demo-web-dev");
-        let stopping = parse_compose_step_event("Container demo-web-dev-web-1 Stopping").unwrap();
-        steps.observe(&stopping);
-        steps.finish_unfinished_teardown(Some(&["demo-web-dev-web-1".to_owned()]));
-    });
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].starts_with("✗ web is still present after the teardown ("),
-        "{lines:?}"
-    );
-    assert!(
-        lines[0].contains("`effigy container logs --service web`"),
-        "{lines:?}"
     );
 }
 

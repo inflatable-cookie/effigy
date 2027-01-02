@@ -3,23 +3,20 @@
 //! Colima lifecycle, observation, recovery, SSH-agent and virtiofs maintenance,
 //! and profile drift live in Barge. This module declares Effigy's managed
 //! profiles, builds the one Barge handle Effigy uses, re-exports the Barge types
-//! Effigy's callers name, and keeps the Compose argument builders Effigy owns.
+//! Effigy's callers name.
 
-use crate::compose::compose_args;
+use crate::DEFAULT_COLIMA_PROFILE;
 use crate::{
     user_global_backend_preference, BackendId, ContainerBackendDetection, ContainerManager,
 };
-use crate::{EffectiveContainerPolicy, DEFAULT_COLIMA_PROFILE};
 use barge_containers::colima::{Colima, GibRange, ManagedProfile};
-use effigy_manifest::ManifestContainerShutdownMode;
-use std::ffi::OsString;
 
 pub use barge_containers::colima::{
     classify_colima_observation, classify_colima_profile_state, colima_profile_creation_notice,
     colima_profile_mounts_in_config, colima_profile_recreated_notice, colima_profile_start_notice,
     colima_status_command, configure_colima_start, parse_colima_running, ColimaObservation,
     ColimaObservationDetail, ColimaProfileMount, ColimaProfileState, ColimaResourcePlan,
-    CommandSpec, ManagedColimaProfileDrift,
+    CommandSpec,
 };
 
 /// Effigy's second managed profile, sized for release builds.
@@ -131,21 +128,12 @@ pub fn start_colima_profile(profile: &str, explicit_disk_gib: Option<u64>) -> Re
     ))
 }
 
-/// The drift between a running managed profile and Effigy's settings, if any.
-pub fn managed_colima_profile_drift(profile: &str) -> Option<ManagedColimaProfileDrift> {
-    colima_handle().ok()?.drift(profile)
-}
-
 /// The mounts a profile's `colima.yaml` declares, or `None` when unreadable.
 pub fn colima_profile_mounts(profile: &str) -> Option<Vec<ColimaProfileMount>> {
     colima_handle().ok()?.profile_mounts(profile)
 }
 
 /// Write Effigy's managed settings for a managed profile, before `colima start`.
-pub fn prepare_managed_colima_profile(policy: &EffectiveContainerPolicy) -> Result<(), String> {
-    prepare_managed_colima_profile_name(&policy.profile)
-}
-
 pub fn prepare_managed_colima_profile_name(profile: &str) -> Result<(), String> {
     let disk_gib = (profile == DEFAULT_COLIMA_PROFILE)
         .then(crate::user_global_colima_profile_disk_gib)
@@ -192,77 +180,6 @@ fn colima_vm_type_override() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-/// Build the compose args for checking service status.
-pub fn compose_ps_args(policy: &EffectiveContainerPolicy) -> Vec<OsString> {
-    compose_args(policy, ["ps"])
-}
-
-/// Build the compose args for tearing down with volume removal.
-pub fn compose_reset_args(policy: &EffectiveContainerPolicy) -> Vec<OsString> {
-    compose_args(policy, ["down", "-v", "--remove-orphans"])
-}
-
-/// Build the ordered list of compose args for shutting down a container
-/// according to its configured shutdown policy.
-///
-/// Graceful: `docker compose down --remove-orphans`
-/// Immediate: `docker compose kill` then `docker compose down --remove-orphans`
-pub fn shutdown_compose_commands(
-    policy: &EffectiveContainerPolicy,
-) -> Vec<(Vec<OsString>, &'static str)> {
-    match policy.shutdown {
-        ManifestContainerShutdownMode::Graceful => {
-            vec![(
-                compose_args(policy, ["down", "--remove-orphans"]),
-                "docker compose down",
-            )]
-        }
-        ManifestContainerShutdownMode::Immediate => {
-            vec![
-                (compose_args(policy, ["kill"]), "docker compose kill"),
-                (
-                    compose_args(policy, ["down", "--remove-orphans"]),
-                    "docker compose down",
-                ),
-            ]
-        }
-    }
-}
-
-/// Build compose args for following logs of a specific service.
-pub fn compose_logs_follow_args(policy: &EffectiveContainerPolicy, service: &str) -> Vec<OsString> {
-    compose_args(policy, ["logs", "--follow", service])
-}
-
-/// Build compose args for following logs with tail.
-pub fn compose_logs_follow_tail_args(
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    tail: &str,
-) -> Vec<OsString> {
-    compose_args(policy, ["logs", "--follow", "--tail", tail, service])
-}
-
-/// Build compose args for exec into a service with a shell.
-pub fn compose_exec_shell_args(
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    shell: &str,
-) -> Vec<OsString> {
-    compose_args(policy, ["exec", service, shell])
-}
-
-/// Build compose args for exec into a service with a command.
-pub fn compose_exec_command_args(
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    command: &str,
-) -> Vec<OsString> {
-    let mut args = compose_args(policy, ["exec", service, "sh", "-lc"]);
-    args.push(OsString::from(command));
-    args
 }
 
 /// Adapter proofs: Effigy's managed-profile inputs reach Barge unchanged. Barge

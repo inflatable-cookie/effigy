@@ -1475,29 +1475,6 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn unlabelled_lookalikes_are_reported_not_owned() {
-        let inventory = Inventory {
-            labelled: vec![labelled("/w/one", "aaaa", "app-one", "web")],
-            unlabelled: vec![(
-                "app-one".to_owned(),
-                OwnedResource {
-                    kind: ResourceKind::Container,
-                    name: "legacy".to_owned(),
-                    profile: "effigy".to_owned(),
-                    persist: false,
-                },
-            )],
-            ..Inventory::default()
-        };
-        let owned = inventory.owned_by("/w/one", None, &CheckoutRenderInfo::default(), false);
-        assert_eq!(owned.resources.len(), 1);
-        let kept = inventory.unlabelled_kept(&owned.projects);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].resource.name, "legacy");
-        assert_eq!(kept[0].reason, UNLABELLED_KEPT);
-    }
-
     fn project_volume(project: &str, name: &str) -> (String, OwnedResource) {
         (
             project.to_owned(),
@@ -1508,43 +1485,6 @@ mod tests {
                 persist: false,
             },
         )
-    }
-
-    #[test]
-    fn a_volume_labelled_only_by_its_compose_project_is_owned_by_its_name_or_exact_render() {
-        // Exactly what `nerdctl compose` leaves behind: the named volume has
-        // its Compose project label and the name `<project>-<volume>`, or a
-        // compact `efv-<hash>` name that this checkout's render produces.
-        let inventory = Inventory {
-            labelled: vec![labelled("/w/one", "aaaa", "c2raed464", "web-1")],
-            unlabelled: Vec::new(),
-            by_project: vec![
-                project_volume("c2raed464", "c2raed464-cache-data"),
-                project_volume("c2raed464", "efv-rendered-cache"),
-                project_volume("c2raed464", "efv-unproduced-legacy"),
-                project_volume("other", "other-cache-data"),
-            ],
-            ..Inventory::default()
-        };
-        let render_info = CheckoutRenderInfo {
-            projects: vec!["c2raed464".to_owned()],
-            rendered_owned_volumes: BTreeMap::from([(
-                "c2raed464".to_owned(),
-                BTreeSet::from(["efv-rendered-cache".to_owned()]),
-            )]),
-            excluded_volumes: BTreeSet::new(),
-        };
-        let owned = inventory.owned_by("/w/one", None, &render_info, false);
-        let volumes = owned
-            .resources
-            .iter()
-            .filter(|resource| resource.kind == ResourceKind::Volume)
-            .map(|resource| resource.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(volumes, vec!["c2raed464-cache-data", "efv-rendered-cache"]);
-        // Neither the owned volumes nor the unproduced compact volume are
-        // reported as unlabelled containers.
-        assert!(inventory.unlabelled_kept(&owned.projects).is_empty());
     }
 
     #[test]

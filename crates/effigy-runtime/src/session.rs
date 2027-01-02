@@ -19,32 +19,6 @@ use crate::signals::{
     install_stop_requested_flag, spawn_compose_logs_inherit, terminate_inherited_child_graceful,
 };
 use crate::EffigyRuntimeError;
-use effigy_ui::steps::ProgressSource;
-
-pub fn run_attached_container_session<F>(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    colima_started: bool,
-    health: Option<&'static str>,
-    owner_task: Option<&str>,
-    deregister_gateway_routes: F,
-) -> Result<String, EffigyRuntimeError>
-where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-{
-    run_attached_container_session_with_hook(
-        repo_root,
-        policy,
-        colima_started,
-        health,
-        owner_task,
-        false,
-        deregister_gateway_routes,
-        |_repo_root, _policy, effect| {
-            effect(&ProgressSource::waiting_for("the test backend to stop"))
-        },
-    )
-}
 
 /// `transition` runs the configured shutdown as the environment's own
 /// transition (contract 053 §3); it may refuse while other runs hold it.

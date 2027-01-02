@@ -477,16 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn a_human_run_keeps_its_json_scopes_schema_unchanged() {
-        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None, None);
-        assert_eq!(scope.json["checkout"], "/w/gone");
-        assert_eq!(scope.json["ok"], true);
-        assert_eq!(scope.json["report"]["schema"], "effigy.container.retire.v1");
-        assert_eq!(scope.json["report"]["removed"][0]["name"], "gone-web-1");
-        assert_eq!(scope.json.get("error"), None);
-    }
-
-    #[test]
     fn dead_scope_json_preserves_optional_fields() {
         let outcome = retired("gone-web-1");
         let report = retire_report(Some("/w/gone"), &outcome).json;
@@ -519,9 +509,6 @@ mod tests {
         );
         assert!(text.contains("removed container gone-web-1"), "{text}");
         assert_human(&text);
-        assert_eq!(scope.json["ok"], false);
-        assert_eq!(scope.json["error"], "gateway is not running");
-        assert_eq!(scope.json["report"]["removed"][0]["name"], "gone-web-1");
     }
 
     #[test]

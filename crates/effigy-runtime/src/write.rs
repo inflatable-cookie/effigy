@@ -197,25 +197,6 @@ where
         .finish(report, output_json)
 }
 
-pub fn run_container_down_all<F, G>(
-    output_json: bool,
-    deregister_gateway_routes: F,
-) -> Result<String, EffigyRuntimeError>
-where
-    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
-    G: Into<GatewayWithdrawalReport>,
-{
-    run_container_down_all_with_hook(
-        false,
-        output_json,
-        deregister_gateway_routes,
-        |_repo_root, _policy, effect| {
-            effect(&ProgressSource::waiting_for("the backend to stop"))?;
-            Ok(BargeLeaseReturn::Unmanaged)
-        },
-    )
-}
-
 pub fn run_container_down_all_with_hook<F, G, T>(
     no_vm_cache_drop: bool,
     output_json: bool,

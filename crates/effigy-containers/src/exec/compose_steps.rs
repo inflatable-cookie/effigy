@@ -179,33 +179,6 @@ impl ComposeSteps {
         }
     }
 
-    /// Finish every container step the runtime did not report, from what the
-    /// post-invocation inventory still holds.
-    ///
-    /// A teardown that the runtime never narrated is still a teardown: a
-    /// container the inventory no longer lists is gone, and one it still lists
-    /// is named as present rather than assumed stopped. `remaining` is `None`
-    /// when the inventory could not be read, and then the step only claims
-    /// what the runtime was asked to do.
-    pub fn finish_unfinished_teardown(&self, remaining: Option<&[String]>) {
-        for (key, (step, subject)) in &self.steps {
-            if step.is_finished() || !key.starts_with("container:") {
-                continue;
-            }
-            let service = key.strip_prefix("container:").unwrap_or(key);
-            let duration = effigy_ui::human::human_duration(step.elapsed());
-            match remaining {
-                Some(remaining) if remaining.iter().any(|held| held == subject) => step.fail(format!(
-                    "{service} is still present after the teardown ({duration}); inspect it with `effigy container status` and `effigy container logs --service {service}`"
-                )),
-                Some(_) => step.succeed(format!("stopped and removed {service} ({duration})")),
-                None => step.succeed(format!(
-                    "asked the runtime to stop and remove {service} ({duration}); `effigy container status` confirms it"
-                )),
-            }
-        }
-    }
-
     /// How many subjects this invocation moved.
     pub fn touched(&self) -> usize {
         self.steps.len()
