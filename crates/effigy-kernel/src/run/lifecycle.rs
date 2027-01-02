@@ -20,6 +20,12 @@ pub enum SentinelStatus {
     Live,
     Gap(UnknownReason),
 }
+/// The gates one run shares with its sentinel, and what each copy locks.
+pub(crate) struct SharedGates {
+    pub(crate) ids: Vec<ResourceId>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) copies: Vec<std::os::fd::OwnedFd>,
+}
 impl<'a> Run<'a> {
     pub(crate) fn anchor_image(&self) -> Result<crate::supervise::anchor::Image, RunError> {
         let lease = self
@@ -106,12 +112,45 @@ impl Run<'_> {
                 }
             }
         }
-        result?;
-        let backup = self.start_checkout_backup();
-        if backup.is_err() {
-            self.poisoned = true;
+        result
+    }
+
+    /// The sentinel holds this exact receipt before its process may run, so an
+    /// owner death at any later point leaves someone able to stop it, even
+    /// when the checkout and its journal are already gone.
+    pub(crate) fn register_receipt(&mut self, ticket: &EffectTicket) -> Result<(), RunError> {
+        if self.root.is_machine() {
+            return Ok(());
         }
-        backup
+        let effect = journal::effect(self.store.conn(), self.id, ticket.sequence)?;
+        self.sentinel
+            .as_mut()
+            .ok_or_else(|| RunError::broken("custody needs its sentinel"))?
+            .register(&effect, &self.cx)
+    }
+
+    /// The closure pin this run's workloads carry, if it has one.
+    pub(crate) fn workload_pin(&self) -> Option<crate::closure::ClosurePin> {
+        self.sentinel
+            .as_ref()
+            .filter(|_| self.pins_workloads)
+            .and_then(|sentinel| sentinel.closure.clone())
+            .or_else(|| self.ancestor_closure.clone())
+    }
+
+    /// Open copies of the gates this run holds, for its sentinel to inherit.
+    pub(crate) fn share_gates(&mut self) -> std::io::Result<SharedGates> {
+        let (ids, scopes) = self.guard.custody_names();
+        Ok(SharedGates {
+            ids,
+            scopes,
+            copies: self.guard.share_custody()?,
+        })
+    }
+
+    /// The helper that would have inherited the gates is positively gone.
+    pub(crate) fn reclaim_gates(&mut self) {
+        self.guard.release_closed_custody();
     }
 }
 /// Pure reads of persisted identities plus fresh process facts. A dead,

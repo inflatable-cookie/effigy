@@ -241,9 +241,9 @@ The original QA records remain in `milestone-gateway-bundle-integrated.mm55sff6/
 A custody group that owes the caller no terminal also gets its own session, so a
 suite, a nested task session or a harness census never meets a custody helper of
 another run in the session it started.
-`custody_deleted_checkout_lease_survives_owner_kill_until_positive_group_closure`
-proves the anchor and lease survive deletion until closure; the same test proves
-the anchor is gone once settlement completes.
+`custody_deleted_checkout_and_killed_owner_leave_no_process`
+proves the anchor survives checkout deletion, and that no workload, anchor or
+sentinel is left once the owner dies.
 
 Helpers started any other way — `__kernel-sentinel`, the gateway daemon, the
 supervisors, fixture shells — inherit the marker and are swept.

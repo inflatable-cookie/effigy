@@ -68,7 +68,7 @@ impl<'a> Run<'a> {
             None,
         )?;
         if !detached && !run.root.is_machine() && run.ancestor_closure.is_none() {
-            run.ancestor_closure = self.checkout_closure_pin()?;
+            run.ancestor_closure = self.workload_pin();
         }
         if let Err(error) = self.applied(&ticket, Value::Null) {
             run.settle_inner(cleanup, adapter)?;

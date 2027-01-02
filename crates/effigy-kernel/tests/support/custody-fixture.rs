@@ -258,60 +258,14 @@ fn main() {
         }
         return;
     }
-    if entry == "checkout-lease-owner" {
-        let home = Path::new(args.get(1).expect("fixture home"));
-        let checkout = home.join("checkout");
-        let machine = home.join("machine");
-        std::fs::create_dir_all(&checkout).unwrap();
-        std::fs::create_dir_all(&machine).unwrap();
-        let op = op(router.root_cancel());
-        let cx = op.effects().unwrap();
-        let cleanup = op.cleanup(Duration::from_secs(10)).unwrap();
-        let root = StateRoot::checkout_effects(
-            &cx,
-            &machine,
-            &effigy_kernel::location::CheckoutLocation {
-                root: checkout.clone(),
-            },
-        )
-        .unwrap();
-        let mut spec_inv = invocation().spec().clone();
-        spec_inv.owner =
-            ResourceId::environment(spec_inv.task.checkout(), "lease-fixture").unwrap();
-        let invocation = ResolvedInvocation::new(spec_inv).unwrap();
-        let mut run = Run::begin(
-            &cx,
-            &root,
-            &invocation,
-            BeginOpts {
-                id: RunId::new(1, [9; 10]).unwrap(),
-                wait: Wait::FailFast,
-                acknowledge: vec![],
-                next: next(),
-                custody: Some(LifecyclePlan {
-                    executable: Executable::current().unwrap(),
-                    placement: effigy_kernel::supervise::Placement::Inline,
-                }),
-            },
-            &cleanup,
-            &mut Strict,
-        )
-        .unwrap();
-        let mut process_spec = spec(&checkout);
-        process_spec.grace = Duration::from_secs(2);
-        let mut child = Custody::spawn(&mut run, process_spec, &cx).unwrap();
-        run.advance(Phase::Active).unwrap();
-        publish_marker(
-            &home.join("lease-ready.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "identity": run.checkout_fence_identity(),
-                "child": child.identity(),
-                "anchor": child.anchor(),
-            }))
-            .unwrap(),
+    if entry == "deleted-checkout-owner" {
+        deleted_checkout_owner(
+            Path::new(args.get(1).expect("fixture home")),
+            args.get(2)
+                .and_then(|kind| kind.to_str())
+                .expect("run kind"),
+            &op(router.root_cancel()),
         );
-        let _ = child.wait(&op);
-        run.settle(&cleanup, &mut Strict).unwrap();
         return;
     }
     if entry == "anchor-owner-loss" {
@@ -612,6 +566,93 @@ fn main() {
         // SAFETY: observe our controlling terminal after the custody lease restored it.
         assert_eq!(unsafe { libc::tcgetpgrp(0) }, unsafe { libc::getpgrp() });
         publish_marker(&home.join("terminal-restored"), b"yes");
+    }
+}
+
+/// One live saved run of `kind` in a private checkout, for a proof that deletes
+/// that checkout and then kills the recorded owner.
+fn deleted_checkout_owner(home: &Path, kind: &str, op: &OperationContext) {
+    let checkout = home.join("checkout");
+    let machine = home.join("machine");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::create_dir_all(&machine).unwrap();
+    let cx = op.effects().unwrap();
+    let cleanup = op.cleanup(Duration::from_secs(10)).unwrap();
+    let location = effigy_kernel::location::CheckoutLocation {
+        root: checkout.clone(),
+    };
+    let root = StateRoot::checkout_effects(&cx, &machine, &location).unwrap();
+    let id = RunId::new(1, [9; 10]).unwrap();
+    let executable = Executable::current().unwrap();
+    if matches!(kind, "managed" | "detached") {
+        // A managed run owns several lanes and keeps its client; a detached run
+        // has no client left. Both are owned by their recorded supervisor.
+        let lanes = if kind == "managed" { 2 } else { 1 };
+        let mut client = start_detached_at(
+            &cx,
+            &root,
+            &invocation(),
+            id,
+            &next(),
+            vec![spec(&checkout); lanes],
+            &executable,
+            ClientMode::Owning,
+        )
+        .unwrap();
+        while !matches!(client.event(op).unwrap(), Event::Active) {}
+        if kind == "detached" {
+            client.detach(&cx, RunId::new(2, [8; 10]).unwrap()).unwrap();
+            publish_marker(&home.join("owner-ready"), b"ready");
+            return;
+        }
+        publish_marker(&home.join("owner-ready"), b"ready");
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let environment = {
+        let mut inv = invocation().spec().clone();
+        inv.owner = ResourceId::environment(inv.task.checkout(), "fixture").unwrap();
+        ResolvedInvocation::new(inv).unwrap()
+    };
+    let begin = |inv: &ResolvedInvocation, id, custody| {
+        Run::begin(
+            &cx,
+            &root,
+            inv,
+            BeginOpts {
+                id,
+                wait: Wait::FailFast,
+                acknowledge: vec![],
+                next: next(),
+                custody,
+            },
+            &cleanup,
+            &mut Strict,
+        )
+        .unwrap()
+    };
+    let custody = Some(LifecyclePlan {
+        executable,
+        placement: effigy_kernel::supervise::Placement::Inline,
+    });
+    let mut run = if kind == "environment" {
+        begin(&environment, id, custody)
+    } else {
+        let mut up = begin(&environment, RunId::new(2, [9; 10]).unwrap(), None);
+        Attachments::publish_active(&mut up).unwrap();
+        let fence = up.fence().clone();
+        up.finish(WorkloadOutcome::Succeeded).unwrap();
+        up.settle(&cleanup, &mut Strict).unwrap();
+        let mut run = begin(&invocation(), id, custody);
+        Attachments::attach(&mut run, &fence, AttachMode::Borrow, Wait::FailFast).unwrap();
+        run
+    };
+    let _child = Custody::spawn(&mut run, spec(&checkout), &cx).unwrap();
+    run.advance(Phase::Active).unwrap();
+    publish_marker(&home.join("owner-ready"), b"ready");
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

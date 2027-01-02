@@ -574,8 +574,8 @@ proves the bounded exit,
 `a_completed_invocation_leaves_no_custody_anchor` and
 `a_completed_hand_run_leaves_no_custody_group_behind` prove a completed direct
 invocation leaves no anchor, and
-`custody_deleted_checkout_lease_survives_owner_kill_until_positive_group_closure`
-still proves a deleted checkout retains custody until positive closure. The
+`custody_deleted_checkout_and_killed_owner_leave_no_process`
+proves a deleted checkout is still cleaned up after its owner dies. The
 built-in `effigy test` route now also owns the suite sweep described in
 [test fixture hygiene](test-fixture-hygiene.md).
 

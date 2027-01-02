@@ -56,26 +56,19 @@ impl MachineFacts {
         // Upgrade recovery uses the same settlement rules as Run::begin,
         // without manufacturing a successor run merely to edit a fact.
         for predecessor in journal::predecessors(store.conn(), &options.owner)? {
-            let mut previous = Run {
+            let owner = Fence {
+                resource: options.owner.clone(),
+                generation: predecessor.generation,
+            };
+            let mut previous = Run::recovering(
+                cx,
                 root,
                 store,
                 guard,
-                cx: cx.clone(),
-                id: predecessor.id,
-                owner: Fence {
-                    resource: options.owner.clone(),
-                    generation: predecessor.generation,
-                },
-                next: options.next.clone(),
-                poisoned: false,
-                completed: Default::default(),
-                sentinel: None,
-                closed_effects: None,
-                machine_startup: None,
-                checkout_custody: None,
-                ancestor_closure: None,
-                processes: Default::default(),
-            };
+                predecessor.id,
+                owner,
+                options.next.clone(),
+            );
             previous.settle_inner(cleanup, adapter)?;
             let effects = previous
                 .effects()?

@@ -12,7 +12,6 @@ mod foreground;
 pub use facts::{FactOptions, MachineFacts};
 mod history;
 pub use foreground::ForegroundRun;
-mod checkout_custody;
 mod journal;
 mod lifecycle;
 mod logs;
@@ -378,7 +377,9 @@ pub struct Run<'a> {
     completed: std::collections::BTreeMap<i64, crate::outcome::RequiredObligation>,
     sentinel: Option<crate::supervise::SentinelLease>,
     machine_startup: Option<machine::Startup>,
-    checkout_custody: Option<checkout_custody::CheckoutCustody>,
+    /// Workloads carry the sentinel's closure pin: an environment owner or an
+    /// attached run keeps its gates until every pinned descendant is gone.
+    pins_workloads: bool,
     ancestor_closure: Option<crate::closure::ClosurePin>,
     closed_effects: Option<Vec<Effect>>,
     processes: std::collections::BTreeMap<
@@ -514,26 +515,19 @@ impl<'a> Run<'a> {
         // A crash during recovery leaves one admitted run to recover, never a
         // reservation that could be handed off again after effects occurred.
         for (owner, predecessor) in predecessors {
-            let mut previous = Self {
+            let owner = Fence {
+                resource: owner,
+                generation: predecessor.generation,
+            };
+            let mut previous = Self::recovering(
+                cx,
                 root,
                 store,
                 guard,
-                cx: cx.clone(),
-                id: predecessor.id,
-                owner: Fence {
-                    resource: owner,
-                    generation: predecessor.generation,
-                },
-                next: opts.next.clone(),
-                poisoned: false,
-                completed: Default::default(),
-                sentinel: None,
-                closed_effects: None,
-                machine_startup: None,
-                checkout_custody: None,
-                ancestor_closure: None,
-                processes: Default::default(),
-            };
+                predecessor.id,
+                owner,
+                opts.next.clone(),
+            );
             previous.settle_recovering(&cleanup, adapter, None)?;
             let residue = previous
                 .effects()?
@@ -569,34 +563,16 @@ impl<'a> Run<'a> {
             Ok::<(), RunError>(())
         })();
         guard.set_run(&opts.id); // Diagnostics never affect outcome (K10).
-        let mut run = Self {
-            root,
-            store,
-            guard,
-            cx: cx.clone(),
-            id: opts.id,
-            owner: Fence {
-                resource: inv.spec().owner.clone(),
-                generation,
-            },
-            next: opts.next.clone(),
-            poisoned: false,
-            completed: Default::default(),
-            sentinel: None,
-            closed_effects: None,
-            machine_startup: planned.map(|_| machine::Startup::default()),
-            checkout_custody: None,
-            ancestor_closure: None,
-            processes: Default::default(),
+        let owner = Fence {
+            resource: inv.spec().owner.clone(),
+            generation,
         };
+        let mut run = Self::recovering(cx, root, store, guard, opts.id, owner, opts.next.clone());
+        run.machine_startup = planned.map(|_| machine::Startup::default());
         admitted_fault?;
-        if inv.spec().owner.kind() == crate::id::ResourceKind::Env {
-            if let crate::id::Scope::Checkout(checkout) = inv.spec().owner.scope() {
-                run.protect_checkout(checkout, opts.wait)?;
-            }
-        }
+        run.pins_workloads = inv.spec().owner.kind() == crate::id::ResourceKind::Env;
         if let Some(plan) = opts.custody {
-            let registration = crate::supervise::spawn_sentinel(&run, root, &plan, &opts.next);
+            let registration = crate::supervise::spawn_sentinel(&mut run, root, &plan, &opts.next);
             match registration.and_then(|registration| run.register_lifecycle(registration, &plan))
             {
                 Ok(()) => {}
@@ -607,6 +583,35 @@ impl<'a> Run<'a> {
             }
         }
         Ok(run)
+    }
+    /// A run over an admitted journal row, with no helper or live process of
+    /// its own yet: a fresh admission, or a dead owner's run being recovered.
+    pub(crate) fn recovering(
+        cx: &EffectContext,
+        root: &'a StateRoot,
+        store: Store,
+        guard: GateGuard,
+        id: RunId,
+        owner: Fence,
+        next: Invocation,
+    ) -> Self {
+        Self {
+            root,
+            store,
+            guard,
+            cx: cx.clone(),
+            id,
+            owner,
+            next,
+            poisoned: false,
+            completed: Default::default(),
+            sentinel: None,
+            closed_effects: None,
+            machine_startup: None,
+            pins_workloads: false,
+            ancestor_closure: None,
+            processes: Default::default(),
+        }
     }
     fn holds_owner_gate(&self) -> Result<bool, RunError> {
         Ok(self.guard.covers(&self.owner.resource))
@@ -626,7 +631,6 @@ impl<'a> Run<'a> {
     /// The reserved capture-failure effect is owned by the kernel, never an
     /// engine-provided kind. It survives missing/unusable output files.
     pub(crate) fn record_capture_failure(&mut self, reason: &'static str) -> Result<(), RunError> {
-        self.verify_custody()?;
         let ticket = self.intend_inner(EffectSpec {
             target: self.fence().clone(),
             kind: "kernel:capture-truncated".into(),
@@ -639,10 +643,6 @@ impl<'a> Run<'a> {
     /// Capture bounds of the run's own effect context.
     pub(crate) fn limits(&self) -> crate::ctx::Limits {
         self.cx.operation().limits().clone()
-    }
-    /// Recheck the filesystem generations retained by this run before continuing work.
-    pub fn verify_custody(&self) -> Result<(), RunError> {
-        self.verify_checkout_custody()
     }
     /// Whether this run already has the helper-backed custody a secret-bearing
     /// spawn needs. A caller that must spawn under custody can enable it once;
@@ -1320,7 +1320,8 @@ impl Run<'_> {
         if self.sentinel.is_some() {
             return Err(RunError::broken("sentinel already registered"));
         }
-        let lease = crate::supervise::spawn_sentinel(self, self.root, plan, &self.next)?;
+        let (root, next) = (self.root, self.next.clone());
+        let lease = crate::supervise::spawn_sentinel(self, root, plan, &next)?;
         self.register_lifecycle(lease, plan)
     }
 }
