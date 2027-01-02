@@ -24,32 +24,9 @@ where
         "decide" | "decision" => parse_release_decide(args),
         "receipt" => parse_release_receipt(args),
         "abort" => parse_release_abort(args),
-        "validate" => Err(CliParseError::InvalidArguments(
-            "`effigy release validate` is retired in v0.15: Effigy's own release metadata check is the repo task `effigy release:metadata`, which the `metadata` certify gate runs. A project keeps its own checks in `[tasks]` wired as `[release.gates]` or a target's `verify` (contract 054 §4.4). See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "preflight" => Err(CliParseError::InvalidArguments(
-            "`effigy release preflight` is retired in v0.15: Effigy's own preflight is the repo task `effigy release:preflight`, which the `preflight` pre gate runs in the `pre-gates` stage before `prepare` writes a version. A project keeps its own checks in `[tasks]` wired as `[release.gates]` or a target's `verify` (contract 054 §4.4). See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "proof" => Err(CliParseError::InvalidArguments(
-            "`effigy release proof` is retired in v0.15: Effigy's own artifact proof is the repo task `effigy release:proof`; `effigy release run` certifies the artifacts and `effigy release receipt <run>` records their digests (contract 054 §3, §6, §5). See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "check-binary" => Err(CliParseError::InvalidArguments(
-            "`effigy release check-binary` is retired in v0.15: Effigy's own GLIBC floor check is the repo task `effigy release:check-binary -- <bin> --glibc-floor <VER>`. See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "verify-install" => Err(CliParseError::InvalidArguments(
-            "`effigy release verify-install` is retired in v0.15: Effigy's own tagged-install proof is the repo task `effigy release:verify:install --tag <TAG>`, wired as a release target's `verify` (contract 054 §4.4). See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "evidence" => Err(CliParseError::InvalidArguments(
-            "`effigy release evidence` is retired in v0.15: `effigy release receipt <run> [--json]` prints what a Run recorded, and `effigy release:evidence:validate` / `effigy release:evidence:closeout` are Effigy repo tasks for artifact evidence (contract 054 §5). See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
         "--plan" | "--dry-run" => parse_release_plan(args),
-        "simulate" => Err(CliParseError::InvalidArguments(
-            "`effigy release simulate` is retired in v0.15: use `effigy release --plan`, which shows the whole pipeline (next versions, files, gates by stage, artifacts, targets and approval checkpoints) and still mutates nothing. See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
-        "prepare" | "execute" => Err(CliParseError::InvalidArguments(format!(
-            "`effigy release {subcmd}` is retired in v0.15: `effigy release run` prepares, certifies and publishes the release as one durable Run with a checkpoint at every stage boundary, and `effigy release resume <run>` continues an interrupted one (contract 054 §5). See the v0.15.0 Removed entry in CHANGELOG.md"
-        ))),
-        other => Err(unknown_argument(other)),
+        other => Err(crate::retired::error_for(&format!("release {other}"))
+            .unwrap_or_else(|| unknown_argument(other))),
     }
 }
 

@@ -56,22 +56,18 @@ where
     let Some(cmd) = args.next() else {
         return Ok(Command::Help(HelpTopic::General));
     };
+    if cmd != "system" {
+        if let Some(error) = crate::retired::error_for(&cmd) {
+            return Err(error);
+        }
+    }
 
     match cmd.as_str() {
         "--version" | "version" => parse_version_command(args),
         "--help" | "-h" => Ok(Command::Help(HelpTopic::General)),
         "help" => parse_help_command(args),
         "bundle" => parse_bundle_command(args),
-        "watch" => Err(CliParseError::InvalidArguments(
-            "`effigy watch` is retired; run a task with its tool’s native watch option, or rerun it explicitly".to_owned(),
-        )),
-        "catalog" => Err(CliParseError::InvalidArguments(
-            "`effigy catalog` was removed with ambient catalog discovery; declare members in root `effigy.toml` and use `effigy tasks` to inspect effective membership".to_owned(),
-        )),
         "changelog" => parse_changelog_command(args),
-        "deploy" => Err(CliParseError::InvalidArguments(
-            "`effigy deploy` was removed: deployment belongs in each project's own scripts. Define a `[tasks.deploy]` task in `effigy.toml` to run `effigy deploy …` (see CHANGELOG.md)".to_owned(),
-        )),
         "fmt" => parse_fmt_command(args),
         "fmt-rust" => parse_fmt_rust_command(args),
         "secrets" => parse_secrets_command(args),
@@ -82,13 +78,6 @@ where
         "workspace" => parse_workspace_command(args),
         "gateway" => parse_gateway_command(args),
         "service" => parse_service_command(args),
-        "demo" => Err(CliParseError::InvalidArguments(format!(
-            "`effigy demo` is retired in v0.15: the demo registry, receipts and browser are gone, and {}. See the v0.15.0 Removed entry in CHANGELOG.md",
-            effigy_core::retirement_text::DEMO_TO_TASK_RECIPE
-        ))),
-        "graph" => Err(CliParseError::InvalidArguments(
-            "`effigy graph` was removed in v0.15 with no replacement: the code graph, its SQLite index and the graph-backed scanners are gone. Use `rg` to navigate code, `docs/README.md` for the documentation index, and `effigy test --plan` to choose tests. See the v0.15.0 Removed entry in CHANGELOG.md".to_owned(),
-        )),
         "rhai" => parse_rhai_command(args),
         "skill" => parse_skill_command(args),
         "docs" => parse_docs_command(args),
@@ -109,19 +98,14 @@ where
                 None => Ok(Command::Help(HelpTopic::Runs)),
             }
         }
-        "artifact" | "artefact" => Err(CliParseError::InvalidArguments(
-            "`effigy artifact` was removed in v0.15: the standalone data-artifact verbs live under `effigy state artifact inspect|stage|capture` (see CHANGELOG.md), and layered captures retired with the state stack in v0.16, leaving ordinary repository tasks (see docs/knowledge/deployment-data-workflows.md)".to_owned(),
-        )),
-        "drafts" => Err(CliParseError::InvalidArguments(
-            "`effigy drafts` was removed in v0.15; use `effigy tasks --all` or `effigy tasks --json`, and move each `[drafts]` definition to `[tasks.<name>]` with `visibility = \"internal\"` (see CHANGELOG.md)".to_owned(),
-        )),
-        "draft" => Err(CliParseError::InvalidArguments(
-            "`effigy draft <task>` was removed in v0.15; run `effigy <task>` directly (see CHANGELOG.md)".to_owned(),
-        )),
         "script" => parse_internal_script_command(args),
         "__gateway-run" => parse_internal_gateway_command(args),
         "__guest-identity" => {
-            if args.next().is_some() { return Err(CliParseError::InvalidArguments("__guest-identity accepts no arguments".into())); }
+            if args.next().is_some() {
+                return Err(CliParseError::InvalidArguments(
+                    "__guest-identity accepts no arguments".into(),
+                ));
+            }
             Ok(Command::InternalGuestProbe(crate::GuestProbeArgs::Identity))
         }
         "__guest-reach" => parse_guest_probe(args),
@@ -700,11 +684,9 @@ where
 
     match subcmd.as_str() {
         "--help" | "-h" => Ok(Command::Help(HelpTopic::Contracts)),
-        "validate-selection" => Err(CliParseError::InvalidArguments(
-            "`effigy contracts validate-selection` was removed in v0.15: `check-json` validates the selection payload itself — run `effigy contracts check-json --validate-selection` (implied by `--print-selected=json`), or pass `--artifact <PATH>` to validate a stored artifact. The schema index and selection contract now come from `[contracts]` in effigy.toml (see CHANGELOG.md `[Unreleased]`)".to_owned(),
-        )),
         "check-json" => parse_contracts_check_json(args),
-        other => Err(unknown_argument(other)),
+        other => Err(crate::retired::error_for(&format!("contracts {other}"))
+            .unwrap_or_else(|| unknown_argument(other))),
     }
 }
 
@@ -798,10 +780,8 @@ where
     let mut pretty_seen = false;
 
     while let Some(arg) = args.next() {
-        if arg == "migrate" {
-            return Err(CliParseError::InvalidArguments(
-                "`effigy tasks migrate` is retired; define tasks explicitly in effigy.toml, using `effigy config` for examples".to_owned(),
-            ));
+        if let Some(error) = crate::retired::error_for(&format!("tasks {arg}")) {
+            return Err(error);
         }
         if matches!(arg.as_str(), "unlock" | "cache") {
             // `unlock` and `cache` are built-in `tasks` subcommands: they take
@@ -814,11 +794,6 @@ where
         }
         if arg == "qa-groups" || arg == "qa-group" {
             return parse_tasks_qa(arg == "qa-groups", args, common.repo_override);
-        }
-        if arg == "request" {
-            return Err(CliParseError::InvalidArguments(
-                crate::RETIRED_TASKS_REQUEST.to_owned(),
-            ));
         }
         match arg.as_str() {
             "status" => {
@@ -1194,25 +1169,10 @@ where
     if matches!(action, Some("--help" | "-h")) {
         return Ok(Command::Help(HelpTopic::Runs));
     }
-    if action == Some("prepare") {
-        return Err(CliParseError::InvalidArguments(
-            "`effigy run prepare` was retired in v0.16: runs need no preparation step, and \
-             strict persistence, its terminal ring and gate pre-creation are gone; remove the call"
-                .to_owned(),
-        ));
-    }
-    if action == Some("release") {
-        return Err(CliParseError::InvalidArguments(
-            "`effigy run release` was removed; use `effigy run stop <run>` (add \
-             `--abandon-pipe-holders` only to abandon an escaped process that still holds the \
-             run's pipe)"
-                .to_owned(),
-        ));
-    }
-    if action == Some("acknowledge") {
-        return Err(CliParseError::InvalidArguments(
-            "`effigy run acknowledge` was removed; use `effigy run stop <run>`".to_owned(),
-        ));
+    if let Some(action) = action {
+        if let Some(error) = crate::retired::error_for(&format!("run {action}")) {
+            return Err(error);
+        }
     }
     let number = |flag: &str, value: String| {
         value.parse::<u64>().map_err(|_| {

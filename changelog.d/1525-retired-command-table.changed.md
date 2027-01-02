@@ -1,0 +1,1 @@
+Every retired command refusal now comes from one table and reads as one short line naming the version that removed it and its replacement, e.g. `` `effigy graph` was removed in v0.15. Use `rg` to navigate code and `effigy test --plan` to choose tests. See CHANGELOG.md. `` Every retired word stays reserved, and a project task that shadows `demo` or `deploy` still wins.

@@ -17,13 +17,14 @@ where
     match subcommand.as_str() {
         "--help" | "-h" => Ok(Command::Help(HelpTopic::State)),
         "artifact" => parse_state_artifact_command(args),
-        "plan" | "apply" | "capture" | "capture-set" | "history" => Err(CliParseError::InvalidArguments(format!(
-            "`effigy state {subcommand}` was removed in v0.16: layered state stacks moved to repository tasks (see docs/knowledge/deployment-data-workflows.md). `effigy state artifact inspect|stage|capture` stays for plain data artifacts"
-        ))),
         other if other.starts_with('-') => Err(unknown_argument(other)),
-        other => Err(CliParseError::InvalidArguments(format!(
-            "unknown state subcommand `{other}`; only `effigy state artifact` remains"
-        ))),
+        other => Err(
+            crate::retired::error_for(&format!("state {other}")).unwrap_or_else(|| {
+                CliParseError::InvalidArguments(format!(
+                    "unknown state subcommand `{other}`; only `effigy state artifact` remains"
+                ))
+            }),
+        ),
     }
 }
 

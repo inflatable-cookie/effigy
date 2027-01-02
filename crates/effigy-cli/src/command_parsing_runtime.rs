@@ -29,21 +29,11 @@ where
         "down" => GatewaySubcommand::Down,
         "restart" => GatewaySubcommand::Restart,
         "status" => GatewaySubcommand::Status,
-        "repair" => {
-            return Err(CliParseError::InvalidArguments(
-                "`effigy gateway repair` is retired in v0.15: a dead owner's route and loopback address are reclaimed automatically, and a live owner refuses by name. Retry `effigy container up`; if another checkout still serves the domain, stop it there with `effigy container down`".to_owned(),
-            ))
-        }
-        "recover" => return Err(CliParseError::InvalidArguments(
-            "`effigy gateway recover` is retired; v0.14.1 gateways use `effigy gateway up`; for a pre-0.14 gateway ask the host administrator to verify and stop it before removing its old PID/version records".to_owned(),
-        )),
         "setup-tls" => GatewaySubcommand::SetupTls,
-        "setup-listener-handoff" | "listener-handoff-status" | "remove-listener-handoff" => {
-            return Err(CliParseError::InvalidArguments(
-                "`effigy gateway setup-listener-handoff`, `listener-handoff-status` and `remove-listener-handoff` are retired in v0.15 (Q-009); there is no replacement: the gateway runs as your user, so use `effigy gateway up` and `effigy gateway status`. See CHANGELOG.md `[Unreleased]`".to_owned(),
-            ));
+        other => {
+            return Err(crate::retired::error_for(&format!("gateway {other}"))
+                .unwrap_or_else(|| unknown_argument(other)))
         }
-        other => return Err(unknown_argument(other)),
     };
 
     let mut private_state_root = None;
@@ -171,41 +161,33 @@ pub(super) fn parse_gateway_addr(
     })
 }
 
-const RETIRED_SYSTEM_SUFFIX: &str =
-    "See CHANGELOG.md `[Unreleased]` > Removed for the v0.15 surface cut";
-
 /// `effigy system` retired in v0.15: every old spelling names its exact
 /// `effigy container` replacement before the argument is rejected.
 pub(super) fn parse_system_command<I>(args: I) -> Result<Command, CliParseError>
 where
     I: IntoIterator<Item = String>,
 {
-    const GENERAL_REPLACEMENT: &str = "Use `effigy container up|down|status|logs` for environment lifecycle and `effigy container profile repair|reset-runtime` for runtime recovery";
-    let mut args = args.into_iter();
-    let first = args.next();
-    let replacement = match first.as_deref() {
-        Some("up") => "Run `effigy container up` to start the environment",
-        Some("down") => "Run `effigy container down` to stop the environment",
-        Some("status") => "Run `effigy container status` to read environment state",
-        Some("logs" | "--follow") => "Run `effigy container logs` to read environment logs",
-        Some("repair") => "Run `effigy container profile repair` to recover the Colima runtime",
-        Some("reset-runtime") => {
-            "Run `effigy container profile reset-runtime` to stop the Colima runtime without deleting it"
-        }
-        Some("--help" | "-h") => {
-            "Use `effigy help container` for environment lifecycle and recovery help"
-        }
-        // No subcommand, or one this release never had: still name the
-        // lifecycle family rather than fall through as an unknown argument.
-        Some(_) | None => GENERAL_REPLACEMENT,
+    let first = args.into_iter().next();
+    let key = match first.as_deref() {
+        Some("up") => "system up",
+        Some("down") => "system down",
+        Some("status") => "system status",
+        Some("logs" | "--follow") => "system logs",
+        Some("repair") => "system repair",
+        Some("reset-runtime") => "system reset-runtime",
+        Some("--help" | "-h") => "system --help",
+        _ => "system",
     };
-    let spelling = match first.as_deref() {
-        Some(word) if !word.starts_with('-') => format!("`effigy system {word}`"),
-        _ => "`effigy system`".to_owned(),
+    let row = crate::retired::find(key).expect("system row in table");
+    let display = match first.as_deref() {
+        Some(word) if !word.starts_with('-') => format!("system {word}"),
+        _ => "system".to_owned(),
     };
-    Err(CliParseError::InvalidArguments(format!(
-        "{spelling} is retired in v0.15. {replacement}. {RETIRED_SYSTEM_SUFFIX}"
-    )))
+    Err(if key == "system" {
+        crate::retired::error_for_display(row, &display)
+    } else {
+        CliParseError::InvalidArguments(crate::retired::message(row))
+    })
 }
 
 pub(super) fn parse_workspace_command<I>(args: I) -> Result<Command, CliParseError>
@@ -293,8 +275,6 @@ where
     }))
 }
 
-const SERVICE_PACK_RETIRED_ERROR: &str = "`effigy service pack` is retired in v0.15 with the catalog-pack runtime. Services resolve from the project catalog (`infra/dev/catalog/`), the bundle's `catalog/`, declared `[catalog.sources.<name>]` sources pinned by `effigy bundle sync`, and the compiled baseline; `effigy service list` shows where each service comes from. Installed pack state is ignored and left untouched";
-
 pub(super) fn parse_service_command<I>(args: I) -> Result<Command, CliParseError>
 where
     I: IntoIterator<Item = String>,
@@ -308,10 +288,8 @@ where
         "--help" | "-h" => Ok(Command::Help(HelpTopic::Service)),
         "list" => parse_service_list(args),
         "extract" => parse_service_extract(args),
-        "pack" => Err(CliParseError::InvalidArguments(
-            SERVICE_PACK_RETIRED_ERROR.to_owned(),
-        )),
-        other => Err(unknown_argument(other)),
+        other => Err(crate::retired::error_for(&format!("service {other}"))
+            .unwrap_or_else(|| unknown_argument(other))),
     }
 }
 

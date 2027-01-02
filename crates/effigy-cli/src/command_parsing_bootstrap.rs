@@ -70,36 +70,17 @@ where
                     },
                 )?);
             }
-            "--start" => return Err(retired_flag(
-                "--start",
-                "start is the default in v0.15; drop the flag, or pass `--no-start` to skip `[bootstrap].start`",
-            )),
-            "--db-seed" => return Err(retired_flag(
-                "--db-seed",
-                "`--db-seed` was removed in v0.15; use `container data seed` in `[bootstrap].seed` or run it directly with `--db-seed`",
-            )),
-            "--fresh" | "--no-prompt" | "--reuse-path" | "--backend" => {
-                return Err(retired_flag(
-                    arg.as_str(),
-                    match arg.as_str() {
-                        "--fresh" => {
-                            "`--fresh` and `effigy bootstrap teardown` were removed in v0.15; environments own reset, use `effigy container <name> down` and a named environment"
-                        }
-                        "--backend" => {
-                            "`--backend` was removed in v0.15; the project's declared environment and the machine's backend preference choose the container backend"
-                        }
-                        _ => {
-                            "destination prompts were removed in v0.15; use `--no-seed` to skip bootstrap seeding"
-                        }
-                    },
-                ))
+            other if other.starts_with('-') => {
+                return Err(crate::retired::error_for(&format!("bootstrap {other}"))
+                    .unwrap_or_else(|| unknown_argument(other)))
             }
-            other if other.starts_with('-') => return Err(unknown_argument(other)),
             other => {
                 if repo_url.is_some() {
                     return Err(unknown_argument(other));
                 }
-                reject_retired_subcommand(other)?;
+                if let Some(error) = crate::retired::error_for(&format!("bootstrap {other}")) {
+                    return Err(error);
+                }
                 if !looks_like_git_url(other) {
                     return Err(CliParseError::InvalidArguments(format!(
                         "`effigy bootstrap {other}` is not a git URL; pass a clone URL, or run `effigy bootstrap` with no argument to use this checkout (see CHANGELOG.md)"
@@ -127,31 +108,6 @@ where
         plan,
         output_json,
     }))
-}
-
-/// Values that used to name a `bootstrap` subcommand.
-fn reject_retired_subcommand(value: &str) -> Result<(), CliParseError> {
-    let replacement = match value {
-        "children" => {
-            "`effigy bootstrap children status|sync` was removed in v0.15; declare each sibling as a pinned `[sources.<name>]` table (`git`, `rev` or `rev_file`, `path`) and inspect it with `effigy doctor`"
-        }
-        "deps" => {
-            "`effigy bootstrap deps sync` was removed in v0.15; dependency preparation is an ordinary repo task in `[bootstrap].setup`"
-        }
-        "teardown" => {
-            "`effigy bootstrap teardown` was removed in v0.15; environments own reset, stop them with `effigy container <name> down`"
-        }
-        _ => return Ok(()),
-    };
-    Err(CliParseError::InvalidArguments(format!(
-        "{replacement} (see CHANGELOG.md)"
-    )))
-}
-
-fn retired_flag(flag: &str, replacement: &str) -> CliParseError {
-    CliParseError::InvalidArguments(format!(
-        "`{flag}` was removed: {replacement} (see CHANGELOG.md)"
-    ))
 }
 
 /// A clone URL, or a path to a local repository. A bare word is not one.
@@ -238,37 +194,6 @@ mod tests {
             parse(&["--help"]).expect("parse help"),
             Command::Help(HelpTopic::Bootstrap)
         );
-    }
-
-    #[test]
-    fn retired_subcommands_name_their_replacement() {
-        for (subcommand, expected) in [
-            ("children", "[sources.<name>]"),
-            ("deps", "[bootstrap].setup"),
-            ("teardown", "container <name> down"),
-        ] {
-            let error = parse(&[subcommand]).expect_err("retired subcommand");
-            let message = error.to_string();
-            assert!(message.contains(expected), "{subcommand}: {message}");
-            assert!(message.contains("CHANGELOG.md"), "{subcommand}: {message}");
-        }
-    }
-
-    #[test]
-    fn retired_flags_name_their_replacement() {
-        for (flag, expected) in [
-            ("--start", "start is the default"),
-            ("--db-seed", "[bootstrap].seed"),
-            ("--fresh", "container <name> down"),
-            ("--backend", "environment"),
-            ("--no-prompt", "--no-seed"),
-            ("--reuse-path", "--no-seed"),
-        ] {
-            let error = parse(&["./repo", flag, "x"]).expect_err("retired flag");
-            let message = error.to_string();
-            assert!(message.contains(expected), "{flag}: {message}");
-            assert!(message.contains("CHANGELOG.md"), "{flag}: {message}");
-        }
     }
 
     #[test]

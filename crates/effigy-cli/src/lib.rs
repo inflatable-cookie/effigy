@@ -15,6 +15,7 @@ pub mod command_surface;
 mod global_json;
 pub mod header;
 pub mod help;
+mod retired;
 pub mod usage_hint;
 mod value_parsing;
 
@@ -853,12 +854,6 @@ pub struct TaskInvocation {
     pub args: Vec<String>,
 }
 
-/// The refusal for the retired `--host-run-request-id` flag.
-pub const RETIRED_HOST_RUN_REQUEST_ID: &str = "`--host-run-request-id` was retired with the host-run client (Q-006). Use `effigy --run-id <key> <task>`: a repeat with the same key attaches to that run and never starts a second; inspect it with `effigy run status <key>`";
-
-/// The refusal for the retired `effigy tasks request status|follow`.
-pub const RETIRED_TASKS_REQUEST: &str = "`effigy tasks request status|follow` was retired with the host-run client (Q-006). Start a run with `effigy --run-id <key> <task>`, then use `effigy run status <key>`, `effigy run logs <key> --follow` or `effigy run stop <key>`";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliParseError {
     MissingRepoValue,
@@ -993,31 +988,6 @@ where
 
 fn unknown_argument(arg: impl Into<String>) -> CliParseError {
     CliParseError::UnknownArgument(arg.into())
-}
-
-#[cfg(test)]
-mod retirement_tests {
-    #[test]
-    fn retirement_commands_refuse_with_actionable_messages() {
-        for (args, replacement) in [
-            (vec!["watch", "--help"], "native watch"),
-            (
-                vec!["tasks", "migrate", "--apply"],
-                "define tasks explicitly",
-            ),
-            (
-                vec!["gateway", "recover", "--adopt-candidate"],
-                "host administrator",
-            ),
-            (vec!["docs", "qualified", "resolve"], "qa:docs"),
-        ] {
-            let error = super::parse_command(args.into_iter().map(str::to_owned))
-                .expect_err("retired command must refuse")
-                .to_string();
-            assert!(error.contains("retired"), "{error}");
-            assert!(error.contains(replacement), "{error}");
-        }
-    }
 }
 
 #[cfg(test)]

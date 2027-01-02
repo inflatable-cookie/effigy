@@ -216,7 +216,7 @@ fn catalog_sources_resolve_from_pins_that_move_only_on_sync() {
     );
     assert!(!ok, "{output}");
     assert!(
-        output.contains("`effigy service pack` is retired"),
+        output.contains("`effigy service pack` was removed in v0.15"),
         "{output}"
     );
 }
