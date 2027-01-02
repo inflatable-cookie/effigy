@@ -52,6 +52,12 @@ the `run_manifest_task_builtin_test_sweeps_a_leaked_suite_process` proof: a
 suite that leaves a process in its own process group, which the route must name
 and reap.
 
+That sweep cannot see what custody hides on macOS, so this repository doesn't
+rely on it alone: `[test.runners.cargo-nextest]` runs
+`scripts/workspace-tests.sh`, which starts the suite through the same selector
+script and suite guard as everything else. It runs the whole workspace, or only
+the packages named with `-p`.
+
 The handoff descriptor controls re-exec a fresh test process for each source
 slot (11, 3 and 10). Its launcher first moves inherited non-stdio descriptors
 above fd 11, preserving suite markers and runner pipes while leaving the
@@ -300,9 +306,13 @@ halves: unreadable and untrusted journals are never accepted as settled, and
 a readable journal with no recorded helper settles without waiting.
 
 The gateway tests have no cleanup layer of their own behind the suite guard.
-A fixture's `Drop` runs `container down` and `gateway down`, which covers a
-failing or unwinding proof. A killed test runs no `Drop`, so the guard ends what
-it started. Two things make that enough on both systems:
+A fixture's `Drop` runs `container down` and `gateway down`, then removes its
+folder, which covers a passing, failing or unwinding proof: the kernel ends a
+listener's group once its leader exits, and a process that left the group exits
+with the folder. `managed_host_adapterless_cleanup_drop_stops_a_descendant_that_outlived_its_leader`
+and `…_stops_an_escaped_server_when_the_test_panics` prove both paths with the
+leader already gone. A killed test runs no `Drop`, so the guard ends what it
+started. Two things make that enough on both systems:
 
 - A fixture command that clears its environment passes `suite_identity()` on,
   so Linux finds the gateway, the supervisors and every child by
@@ -313,10 +323,12 @@ it started. Two things make that enough on both systems:
   exits when its folder or the guard's marker file is gone, or after ten minutes.
 
 `managed_host_adapterless_cleanup_stops_survivors_after_an_interrupted_parent`
-proves it: a test starts a gateway and, through a task, a listener with a
-background job and a double-forked server, then dies by SIGKILL under the real
-guard. It removes the
-dead test's folder only after `close_root` has seen its kernel helpers settle,
+proves it: a test starts a gateway, a job whose own leader has exited and,
+through a task, a listener with a background job and a double-forked server,
+then dies by SIGKILL under the real guard.
+`managed_host_adapterless_cleanup_covers_the_builtin_test_route` kills the same
+test under `effigy test`, with this repository's own `[test]` table and scripts.
+Both remove the dead test's folder only after `close_root` has seen its kernel helpers settle,
 because a supervisor can still be writing there (effigy#617).
 
 ## Gateway publication and readiness
