@@ -668,71 +668,32 @@ pub fn drop_colima_virtiofs_dentry_caches(
         .map_err(colima_error)
 }
 
-/// After a teardown on a Colima-backed policy, release the profile's VirtioFS
-/// references and show any handles that survived.
+/// After a teardown on a Colima-backed policy, drop the profile's guest
+/// VirtioFS caches once within [`barge_containers::colima::CACHE_DROP_TIMEOUT`].
+/// A failed or timed-out drop is ignored so teardown always succeeds, and
+/// residual VirtioFS handles are neither polled nor warned about.
 pub fn release_colima_virtiofs_references_after_teardown(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) {
+    release_colima_virtiofs_references_after_teardown_with_deadline(
+        repo_root,
+        policy,
+        Instant::now() + barge_containers::colima::CACHE_DROP_TIMEOUT,
+    );
+}
+
+pub(super) fn release_colima_virtiofs_references_after_teardown_with_deadline(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    deadline: Instant,
+) {
     if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::ColimaNerdctl {
         return;
     }
-    let Ok(colima) = crate::colima::colima_handle() else {
-        return;
-    };
     let timing = effigy_ui::steps::ContainerPhase::start("virtiofs_release", &policy.project_name);
-    for warning in colima.release_virtiofs_references_after_teardown(&policy.profile, repo_root) {
-        eprintln!(
-            "{}",
-            reword_colima_virtiofs_teardown_warning(&warning, &policy.profile)
-        );
-    }
+    let _ = drop_colima_virtiofs_dentry_caches(&policy.profile, deadline);
     timing.complete();
-}
-
-fn reword_colima_virtiofs_teardown_warning(warning: &str, profile: &str) -> String {
-    const RESTART_HINT: &str = ". Run `colima restart ";
-    let Some((details, _)) = warning.rsplit_once(RESTART_HINT) else {
-        return warning.to_owned();
-    };
-
-    format!(
-        "{details}. The stack stopped cleanly; only residual VirtioFS handles remain in the shared Colima VM. Any restart of profile `{profile}` is for the operator to consider, and only after confirming no other stacks are active on the shared profile."
-    )
-}
-
-#[cfg(test)]
-mod virtiofs_warning_tests {
-    use super::reword_colima_virtiofs_teardown_warning;
-
-    #[test]
-    fn colima_virtiofs_warning_routes_restart_to_operator_after_clean_teardown() {
-        let warning = reword_colima_virtiofs_teardown_warning(
-            "[warn] Colima profile `dev` still has 5 open VirtioFS handles under `/work` after teardown (Virtualization PID 42). Paths include `/work`, `/work/runtime`. Run `colima restart dev` to release them.",
-            "dev",
-        );
-
-        assert!(warning.contains("5 open VirtioFS handles"), "{warning}");
-        assert!(warning.contains("Virtualization PID 42"), "{warning}");
-        assert!(
-            warning.contains("Paths include `/work`, `/work/runtime`"),
-            "{warning}"
-        );
-        assert!(warning.contains("stack stopped cleanly"), "{warning}");
-        assert!(
-            warning.contains("only residual VirtioFS handles remain in the shared Colima VM"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("for the operator to consider"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("no other stacks are active on the shared profile"),
-            "{warning}"
-        );
-        assert!(!warning.contains("colima restart"), "{warning}");
-    }
 }
 
 /// Inspect the policy's profile for a usable forwarded SSH agent socket.

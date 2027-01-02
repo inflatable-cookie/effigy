@@ -1,0 +1,1 @@
+`effigy container down`, `effigy container reset`, and other Colima teardowns still ask the guest VM to drop its file caches once within the existing deadline (unless `--no-vm-cache-drop` is set), but no longer poll for open VirtioFS handles or warn about leftover handles or failed cache drops after a clean teardown.

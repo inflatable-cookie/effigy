@@ -1049,11 +1049,10 @@ descriptors and parent-directory descriptors. The pinned `barge-containers`
 rev (`27c8d4f4`) runs `echo 3`, which meets this requirement. The repro
 (`host-test-db-exec`) still needs to confirm that the host `lsof` handle count
 stays flat.
-On macOS, a bounded check looks for open checkout descriptors in the
-Virtualization service identified by the profile's Lima disk. Confirmed
-survivors warn on stderr with the PID, a count, sample paths and the recovery
-command `colima restart <profile>`. Effigy leaves the VM running and preserves
-the teardown result and JSON stdout when this check is unavailable.
+After the cache drop, Effigy does not poll macOS Virtualization handles or
+warn about leftover handles or failed cache drops. The drop is best-effort and
+bounded by `barge_containers::colima::CACHE_DROP_TIMEOUT`, so a failed or
+timed-out drop never fails or delays teardown beyond its deadline.
 
 ### Exact backend and resource adoption
 
