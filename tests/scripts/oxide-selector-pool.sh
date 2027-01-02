@@ -38,6 +38,7 @@ mkdir -p "$private_home" "$pool" "$other_pool" "$fx/bin"
 cat >"$fx/bin/oxide" <<'STUB'
 #!/bin/sh
 printf '%s|%s\n' "${1:-none}" "${OXIDE_POOL:-unset}" >>"$FAKE_OXIDE_LOG"
+printf '%s\n' "$*" >>"${FAKE_OXIDE_ARGS:-/dev/null}"
 if [ "${1:-}" = "status" ]; then
   [ "${FAKE_OXIDE_STATUS:-ok}" = "ok" ] || exit 0
   printf 'pool: %s (from config file)\n' "$FAKE_OXIDE_POOL"
@@ -167,6 +168,47 @@ if grep -q '^check|' "$log"; then
 else
   fail "unresolved pool never ran the command"
 fi
+
+# 6. nextest `list` and `show-config` page on a terminal, so both get
+# `--no-pager` on the Oxide route and the plain-Cargo escape. `run` is passed
+# through unchanged, and a caller's own `--no-pager` is not repeated.
+cat >"$fx/bin/cargo" <<'STUB'
+#!/bin/sh
+printf 'cargo %s\n' "$*" >>"${FAKE_OXIDE_ARGS:-/dev/null}"
+STUB
+chmod 0755 "$fx/bin/cargo"
+args_log="$fx/args.log"
+expect_args() { # label expected escape selector-args...
+  label=$1
+  expected=$2
+  escape=$3
+  shift 3
+  : >"$args_log"
+  if ! env -u OXIDE_POOL -u GITHUB_ACTIONS EFFIGY_OXIDE_ESCAPE="$escape" \
+    HOME="$private_home" FAKE_OXIDE_LOG="$log" FAKE_OXIDE_POOL="$pool" \
+    FAKE_OXIDE_ARGS="$args_log" PATH="$fx/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    sh "$selector" "$@" >/dev/null 2>"$fx/err6"; then
+    fail "$label exited $?: $(cat "$fx/err6")"
+    return
+  fi
+  got=$(grep -v '^status$' "$args_log" || true)
+  if [ "$got" = "$expected" ]; then
+    ok "$label"
+  else
+    fail "$label: got [$got], expected [$expected]"
+  fi
+}
+expect_args "nextest list gets --no-pager on the Oxide route" \
+  "exec -- cargo nextest --no-pager list -p effigy" "" nextest list -p effigy
+expect_args "nextest show-config gets --no-pager on the Oxide route" \
+  "exec -- cargo nextest --no-pager show-config test-groups" "" \
+  nextest show-config test-groups
+expect_args "nextest list gets --no-pager on the plain-Cargo escape" \
+  "cargo nextest --no-pager list -p effigy" cargo nextest list -p effigy
+expect_args "nextest run is passed through unchanged" \
+  "exec -- cargo nextest run -p effigy" "" nextest run -p effigy
+expect_args "an explicit --no-pager is not repeated" \
+  "exec -- cargo nextest list --no-pager -p effigy" "" nextest list --no-pager -p effigy
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails check(s) failed" >&2
