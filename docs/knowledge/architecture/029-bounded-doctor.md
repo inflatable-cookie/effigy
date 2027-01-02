@@ -86,22 +86,22 @@ package links fail the guard. No particular runtime entry point is required.
 Local manager store links remain valid, and verified workspace members may
 link into their workspace store even under isolated layouts.
 
-## Shared inventory
+## Content scans
 
-Each selected scope is walked once per deep invocation. The inventory applies
-the effective ignore posture and streams reusable observations to all enabled
-scanners. It must not retain all source text merely to share the walk.
-
-The god-file and duplicate-block evaluators consume that shared observation
-stream when enabled. Their finding semantics and deterministic ordering remain
-compatible with the standalone scan surfaces. v0.15 removed the other five
-scanners (Q-009), so the inventory no longer records comment counts, generated
-asset reasons, generated-in-source categories, or marker/suppression hits.
+Deep doctor runs each enabled scanner over the selected scope through the same
+single-root scan code as the standalone scan commands, so a scope is walked once
+per enabled scanner (once by default, where only god-files is on). Doctor adds
+its deadline, the pruned child scopes, a non-UTF-8 file read as empty text
+instead of a refusal, and one gitignore posture for the enabled scanners. Their
+finding semantics and deterministic ordering are the standalone scan surfaces'.
+v0.15 removed the other five scanners (Q-009), so doctor no longer records
+comment counts, generated asset reasons, generated-in-source categories, or
+marker/suppression hits.
 
 ## No persistent scan state
 
 Deep doctor keeps no cache. Every deep run reads the selected scope's files,
-derives the shared observations, and discards them when the run ends. Nothing
+scans them, and discards the results when the run ends. Nothing
 is written under `.effigy/doctor/`, no Git index identity subprocess runs, and
 an interrupted run leaves no partial scan state.
 
@@ -117,7 +117,7 @@ Fast doctor has a 10-second overall default budget. Deep doctor has a
 120-second overall default budget. `EFFIGY_DOCTOR_TIMEOUT_MS` overrides the
 selected default; `0` disables it deliberately.
 
-The remaining deadline flows through inventory, scan evaluation, and health
+The remaining deadline flows through the content scans and health
 execution. Work cooperatively stops between files. Health uses the existing
 interrupt-aware process ownership so deadline expiry terminates the child
 process tree and waits for cleanup; it must not leave detached work running.

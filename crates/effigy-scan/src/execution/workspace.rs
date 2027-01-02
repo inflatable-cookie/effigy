@@ -129,7 +129,6 @@ where
         exclude_patterns,
         should_skip,
     )?;
-    limits.ensure_budget()?;
     let analyzed = map_candidates_in_parallel(&candidates, |candidate| {
         limits.ensure_budget()?;
         // Text scans need text: unreadable files are typed read failures and
