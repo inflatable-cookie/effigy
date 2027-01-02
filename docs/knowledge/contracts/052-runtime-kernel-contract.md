@@ -3315,7 +3315,7 @@ v0.15 imports nothing (effigy#307, effigy#373).
   strict fake backend, with a concurrent attach; a `Closed` predecessor
   with residue followed by `begin`; owner loss followed by recovery stop over
   a reused or foreign process group; Observe with guarded subprocess and
-  control-socket probes; endpoint reserve and commit; vault write; legacy import.
+  control-socket probes; endpoint reserve and commit; vault write.
 
 | Oracle | Must hold after recovery |
 | --- | --- |

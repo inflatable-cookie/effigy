@@ -191,7 +191,7 @@ EOF within the original command deadline; incomplete or truncated capture fails
 the acquisition or check. Failure and cancellation settle through the kernel. Guests consume
 materialized pins. When a floating-Git remote-check TTL expires, a guest keeps
 its valid materialized pin without probing the remote. An explicit `bundle sync`,
-a missing or unimported pin, or a pin behind its declaration or path content
+a missing pin, or a pin behind its declaration or path content
 refuses and tells the operator to exit the container and run
 `effigy bundle sync` on the host.
 
@@ -289,21 +289,14 @@ only read-path notice is the declaration change, and only the start-of-command
 check learns that a floating source moved. A missing or unreadable update record
 grants no TTL: the next Prepare checks again.
 
-## v0.14.1 import
+## v0.14.1 bundle cache import (removed)
 
-Before fetching anything for an existing checkout, Prepare snapshots the bytes
-currently used by its path source or its existing Git/OCI cache and records the
-pins. If the subsequent sync fails, those imported bytes remain selected. Reads
-before this first Prepare use the existing bytes without changing them.
-A missing-pin read that only imports legacy bytes uses the checkout Prepare run,
-gates and atomic pin publication without starting a sentinel: it launches no
-child. Any fetch or remote check still requires full sentinel custody. If a
-planned legacy directory disappears before import, the read refuses rather than
-falling through to an unplanned fetch. Deadline and cancellation checks still
-apply to the local snapshot and publication.
-
-The old Git URL/ref and OCI registry/name/version cache layouts are import inputs
-only; their refresh writer and cache lock are removed.
+Effigy no longer reads or imports `.effigy/cache/bundles` from v0.14.1, and
+never deletes an existing `.effigy/cache/bundles` folder. A project with no
+`.effigy/sources.lock.json` pin acquires its bundle from its declared source
+the normal way (and fails naming `effigy bundle sync` on read-only resolution
+or when the source cannot be reached). Local path bundles still resolve with no
+pin.
 
 `EFFIGY_GIT_BUNDLE_REMOTE_CHECK_TTL_SECS` no longer controls source selection:
 the 10-minute floating-source window is fixed, and setting the variable is

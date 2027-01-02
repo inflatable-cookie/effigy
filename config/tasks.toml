@@ -63,16 +63,9 @@
 # A `package()` filter needs `-p` for each package it names (or `--workspace`):
 # focused-package-scope.sh refuses an unscoped one before anything builds (#1306).
 "test:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-package-scope.sh sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 }] }
-# Strict feature compile/lint for the real CLI bundle deadline discriminator.
-"lint:bundle:deadline-proof" = { visibility = "internal", group = "Maintenance", description = "Compile and strictly lint the test-only CLI sentinel boundary and its owned deadline proof.", run = [{ run = "sh scripts/oxide-selector.sh clippy -p effigy --all-targets --features fault-injection -- -D warnings", timeout_ms = 900000 }] }
 # Focused repros retain the owning durable-journal budget (600s per test).
 "test:focused:journal-heavy" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/journal-heavy-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1900000 }] }
 "test:deps:shared-process" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove dependency-library fixtures together in one libtest process, including private interrupt controls.", run = [{ run = "sh scripts/oxide-selector.sh test --locked -p effigy-deps --lib --no-fail-fast -- --test-threads=8", timeout_ms = 300000 }] }
-
-"test:bundles:consumers" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { run = "sh scripts/oxide-selector.sh exec -- cargo build --profile discovery-proof -p effigy-kernel --features fault-injection --bin kernel-custody-fixture", timeout_ms = 600000 },
-  { run = "EFFIGY_BUNDLE_CONSUMERS=$HOME/Dev/legacy/sites/cbs:$HOME/Dev/legacy/sites/inventors:$HOME/Dev/projects/acowtancy:$HOME/Dev/legacy/libraries/decodelabs/chirp EFFIGY_ACTIVE_VERSION=0.15.0 EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/discovery-proof/kernel-custody-fixture sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --run-ignored only -E 'test(bundle_pins::) & test(consumer_effective_)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
-] }
 
 "test:docs:parity" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --filterset 'test(documentation_coverage_tests::) & (test(project_local_and_distributed_effigy_skills_have_semantic_parity) | test(public_help_families_and_current_contract_paths_are_documented))' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 600000 }] }
 

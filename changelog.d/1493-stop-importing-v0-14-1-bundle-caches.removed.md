@@ -1,0 +1,1 @@
+Stopped reading and importing v0.14.1 `.effigy/cache/bundles` bundle caches. Existing old cache folders are left untouched on disk; a project coming straight from v0.14.1 without `.effigy/sources.lock.json` needs access to its bundle source the first time it runs. Local path bundles continue to work without a pin.

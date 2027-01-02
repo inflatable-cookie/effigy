@@ -325,7 +325,7 @@ fn retirement_vault_policy_keys_name_bundle_exports() {
 }
 
 #[test]
-fn retirement_vault_policy_keys_name_a_cached_git_bundle_export() {
+fn retirement_vault_policy_keys_name_a_pinned_git_bundle_export() {
     let root = tempfile::tempdir().expect("temporary bundle root");
     let manifest = root.path().join("effigy.toml");
     let url = "https://example.invalid/underlay.git";
@@ -334,14 +334,9 @@ fn retirement_vault_policy_keys_name_a_cached_git_bundle_export() {
         format!("[bundle]\nbase = {{ type = \"git\", url = \"{url}\" }}\n"),
     )
     .expect("write root");
-    let cache = root
-        .path()
-        .join(".effigy/cache/bundles/git")
-        .join(effigy_core::git_source::sha256_hex(
-            effigy_core::git_source::canonical_git_cache_identity(url).as_bytes(),
-        ))
-        .join("main");
-    std::fs::create_dir_all(&cache).expect("create cached bundle");
+    let object = "cache/sources/pinned/bundle";
+    let cache = root.path().join(".effigy").join(object);
+    std::fs::create_dir_all(&cache).expect("create pinned bundle");
     std::fs::write(
         cache.join("bundle.toml"),
         "[bundle]\nname = \"underlay\"\ndefaults = \"export.toml\"\n",
@@ -349,9 +344,25 @@ fn retirement_vault_policy_keys_name_a_cached_git_bundle_export() {
     .expect("write descriptor");
     let export = cache.join("export.toml");
     std::fs::write(&export, "[secrets.vault]\nidentity = \"passphrase\"\n").expect("write export");
+    std::fs::write(
+        root.path().join(".effigy/sources.lock.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "sources": {
+                "bundle": {
+                    "declaration": { "type": "git", "url": url, "ref": null },
+                    "object": object,
+                    "version": "sha256:pinned",
+                    "revision": "0123456789abcdef0123456789abcdef01234567",
+                }
+            }
+        }))
+        .expect("encode lock"),
+    )
+    .expect("write lock");
 
     let error = effigy_manifest::load_task_manifest(&manifest)
-        .expect_err("retired cached bundle key")
+        .expect_err("retired pinned bundle key")
         .to_string();
     assert!(
         error.contains(&format!("{}:2", export.display())),
@@ -361,7 +372,7 @@ fn retirement_vault_policy_keys_name_a_cached_git_bundle_export() {
     assert!(error.contains("effigy bundle sync"), "{error}");
     assert!(
         error.contains(&cache.display().to_string()),
-        "the cached bundle root is named: {error}"
+        "the pinned bundle root is named: {error}"
     );
     assert!(!error.contains("TOML parse error"), "{error}");
 }

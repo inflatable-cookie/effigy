@@ -113,7 +113,9 @@ can still acquire a missing pin in a fresh checkout. When a declaration has
 changed, read paths name the locked revision and say the next Prepare path will
 update it.
 
-Existing v0.14.1 cache bytes are imported automatically at the first Prepare.
+Effigy no longer reads or deletes `.effigy/cache/bundles` from v0.14.1; a
+project coming straight from v0.14.1 without `.effigy/sources.lock.json` needs
+access to its bundle source the first time it runs.
 Declared `[catalog.sources.<name>]` use the same typed grammar and checkout lock
 and accept their own `update = "manual"`; see
 [the source contract](../knowledge/contracts/020-remote-bundle-sources-git-and-oci-delivery-contract.md).
