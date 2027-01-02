@@ -11,8 +11,6 @@ use super::sources::{
     environment_generation, host_user, operator_workspace_for_policy, workspace_path_map,
     workspace_routes, workspace_source_closure, OperatorWorkspace,
 };
-use crate::runner::container_command::bounded_phase_error;
-use crate::runner::exec_command::{BoundedCommandBudget, BoundedCommandPhase};
 use crate::runner::workspace_client::context::{
     binary_path, context_path, read_published_context, sha256_text, snapshot_path,
     ContextReadError, GuestBinaryIdentity, GuestWorkspace, WorkspaceActivationIdentity,
@@ -382,42 +380,6 @@ pub(super) fn ensure_workspace_effigy_available_for_policy(
     };
     let mut guest = ComposeWorkspaceGuest::unbounded(workspace_repo_root, policy)?;
     verify_pinned_guest_binary(&mut guest, &live)
-}
-
-pub(super) fn ensure_workspace_effigy_available_for_policy_bounded(
-    workspace_repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    target_id: &str,
-    budget: &mut BoundedCommandBudget,
-) -> Result<(), RunnerError> {
-    if operator_workspace_for_policy(workspace_repo_root, policy)?.is_some() {
-        let live = LiveWorkspaceEntry {
-            environment: environment_generation(policy)?,
-        };
-        let verified = {
-            let mut guest =
-                ComposeWorkspaceGuest::bounded(workspace_repo_root, policy, target_id, budget);
-            verify_pinned_guest_binary(&mut guest, &live)
-        };
-        if let Err(error) = verified {
-            // Preserve bounded-capture detail; restate only verification refusals.
-            if error.json_error_details().is_some() {
-                return Err(error);
-            }
-            // Keep bounded diagnostics static; never echo container-controlled values.
-            return Err(bounded_phase_error(
-                policy,
-                policy.primary_service.as_str(),
-                budget,
-                BoundedCommandPhase::WorkspacePreparation,
-                "workspace_preparation_failed",
-                "bounded container command could not verify the prepared workspace guest; run \
-                 `effigy container up` on the host to re-prepare the workspace",
-                None,
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Compare published pins with the host version, executable bytes and live

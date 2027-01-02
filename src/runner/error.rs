@@ -248,14 +248,6 @@ pub enum RunnerError {
     CommandJsonFailure(Box<LegacyCommandFailure>),
     StructuredCommandFailure(Box<effigy_kernel::outcome::CommandFailure>),
     TaskJsonFailure(Box<effigy_kernel::outcome::TaskFailure>),
-    /// An opt-in bounded container command did not produce a complete,
-    /// in-budget capture. Carries a safe machine-readable reason/count
-    /// diagnostic; never raw command output, arguments or credentials.
-    BoundedExecFailure {
-        code: i32,
-        message: String,
-        json_details: String,
-    },
     DepsOperationNonZero {
         command: &'static str,
         outcome: &'static str,
@@ -570,7 +562,6 @@ impl RunnerError {
             | RunnerError::TaskCommandLaunch { .. }
             | RunnerError::TaskCommandFailure { .. }
             | RunnerError::EnvironmentUnavailable { .. }
-            | RunnerError::BoundedExecFailure { .. }
             | RunnerError::WorkspaceGuest { .. }
             | RunnerError::DepsOperationNonZero { .. }
             | RunnerError::ManagedProcess(_)
@@ -905,7 +896,6 @@ impl RunnerError {
             RunnerError::CommandJsonFailure(failure) => {
                 Some(legacy_exit_status(failure).unwrap_or(1))
             }
-            RunnerError::BoundedExecFailure { code, .. } => Some(*code),
             _ => None,
         }
     }

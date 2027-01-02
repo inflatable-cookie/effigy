@@ -365,4 +365,163 @@ mod tests {
             "a refused session renders no completion step: {message}"
         );
     }
+
+    fn guest_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.insert(path.clone(), Vec::new());
+                    walk(&path, files);
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        walk(root, &mut files);
+        files
+    }
+
+    // Neither a missing legacy Compose file nor an unavailable host catalog
+    // prevents local execution. Both would fail a host policy resolution.
+    #[test]
+    fn guest_resolves_execution_without_rendering_host_policy() {
+        let fixture = ShellFixture::new("guest-no-host-policy", None);
+        let _lock = lock_test();
+        let _env = fixture.handoff_env();
+        let dir = fixture.repo_root.parent().expect("fixture parent");
+        fs::remove_file(fixture.repo_root.join("docker-compose.yml")).unwrap();
+        // An ephemeral checkout used to mint a scope token during policy load.
+        fs::create_dir(fixture.repo_root.join(".git")).unwrap();
+        fs::write(
+            fixture.repo_root.join(".git/config"),
+            "[effigy]\nruntimeScope = ephemeral\n",
+        )
+        .unwrap();
+        let resolve = || {
+            crate::runner::container_runtime::resolve_handoff_local_execution(
+                &fixture.repo_root,
+                None,
+                None,
+            )
+            .expect("guest route")
+            .expect("manifest coordinates require no host policy")
+        };
+        let before = guest_tree(dir);
+        let target = resolve();
+        assert_eq!(
+            guest_tree(dir),
+            before,
+            "guest resolution must write nothing"
+        );
+        assert_eq!(target.container, "web");
+        assert_eq!(target.service, "app");
+        assert_eq!(target.working_dir, fixture.repo_root.join("workspace"));
+        assert!(!fixture.repo_root.join(".effigy").exists());
+        assert!(!fixture.repo_root.join(".git/effigy-runtime-scope").exists());
+        assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 0);
+        assert!(!fixture.host_runtime_was_probed());
+
+        fs::write(
+            fixture.repo_root.join("effigy.toml"),
+            format!(
+                "[containers]\ndefault = 'web'\n[containers.web]\nprimary_service = 'app'\nworking_dir = '{}'\n[containers.web.services.app]\ncatalog = 'host-only-unavailable-catalog'\n",
+                fixture.repo_root.join("workspace").display(),
+            ),
+        )
+        .unwrap();
+        let before = guest_tree(dir);
+        let target = resolve();
+        assert_eq!(
+            guest_tree(dir),
+            before,
+            "guest resolution must write nothing"
+        );
+        assert_eq!(target.service, "app");
+        assert!(!fixture.repo_root.join(".effigy").exists());
+        assert!(!fixture.repo_root.join(".git/effigy-runtime-scope").exists());
+        assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 0);
+        assert!(!fixture.host_runtime_was_probed());
+    }
+
+    #[test]
+    fn guest_non_primary_service_keeps_checkout_working_directory() {
+        let fixture = ShellFixture::new("guest-sidecar", None);
+        let _lock = lock_test();
+        let _env = fixture.handoff_env();
+        let dir = fixture.repo_root.parent().expect("fixture parent");
+        let before = guest_tree(dir);
+        let target = crate::runner::container_runtime::resolve_handoff_local_execution(
+            &fixture.repo_root,
+            Some("web"),
+            Some("sidecar"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(guest_tree(dir), before, "resolution writes no host state");
+        assert_eq!(target.service, "sidecar");
+        assert_eq!(target.working_dir, fixture.repo_root);
+        assert!(!fixture.repo_root.join(".effigy").exists());
+        assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 0);
+        assert!(!fixture.host_runtime_was_probed());
+    }
+
+    /// Both plain shell and exec capture run locally under the handoff marker
+    /// without probing a host runtime.
+    #[test]
+    fn handoff_shell_and_exec_run_locally_without_host_runtime() {
+        let fixture = ShellFixture::new("exec-operation-local", None);
+        let _lock = lock_test();
+        let _env = fixture.handoff_env();
+        let shell_marker = fixture.repo_root.join("shell-marker.txt");
+        let shell_output = run_container_shell(
+            &fixture.repo_root,
+            Some("web"),
+            Some("app"),
+            Some(&format!(
+                "printf handoff-shell-ok > '{}'",
+                shell_marker.display()
+            )),
+            false,
+        )
+        .expect("handoff shell command should run locally");
+        assert!(
+            shell_output.contains("finished container shell for `web` service `app`"),
+            "got: {shell_output}"
+        );
+        assert_eq!(
+            fs::read_to_string(&shell_marker).expect("read shell marker"),
+            "handoff-shell-ok"
+        );
+
+        let exec_marker = fixture.repo_root.join("exec-marker.txt");
+        let output =
+            crate::runner::container_command::lifecycle::run_container_exec_operation_capture(
+                &fixture.repo_root,
+                Some("web"),
+                effigy_containers::ContainerCapturedExecOperation {
+                    service: Some("app".to_owned()),
+                    command: vec![
+                        "sh".to_owned(),
+                        "-lc".to_owned(),
+                        format!(
+                            "printf handoff-exec-ok > '{}' && printf captured-out",
+                            exec_marker.display()
+                        ),
+                    ],
+                    stdin_file: None,
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                },
+            )
+            .expect("handoff exec operation should run locally");
+        assert!(output.status.success(), "exec failed: {output:?}");
+        assert_eq!(output.stdout, b"captured-out");
+        assert_eq!(
+            fs::read_to_string(&exec_marker).expect("read exec marker"),
+            "handoff-exec-ok"
+        );
+        assert!(!fixture.host_runtime_was_probed());
+    }
 }

@@ -18,7 +18,6 @@ pub(super) fn runner_error_json_details(error: &RunnerError) -> Option<&str> {
         RunnerError::AdmissionRefused { details_json, .. }
         | RunnerError::RunDeadline { details_json, .. }
         | RunnerError::RunControl { details_json, .. } => non_empty_rendered(details_json),
-        RunnerError::BoundedExecFailure { json_details, .. } => non_empty_rendered(json_details),
         RunnerError::ContainerWaitRefused {
             details,
             details_json,

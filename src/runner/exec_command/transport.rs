@@ -6,11 +6,13 @@ use std::path::Path;
 use std::process::{Command as ProcessCommand, Output};
 use std::time::Instant;
 
+#[cfg(test)]
+use effigy_containers::ContainerAction;
 use effigy_containers::{
     compose::{
         compose_args, compose_invocation_for_repo, resolve_compose_backend_for_repo, ComposeBackend,
     },
-    ContainerAction, EffectiveContainerPolicy,
+    EffectiveContainerPolicy,
 };
 use effigy_containers::{BackendId, ContainerComposeInvocationPlan};
 use effigy_core::shell::shell_quote;
@@ -20,112 +22,18 @@ use super::bounded::{run_command_capture_allow_failure_with_stdin, run_command_c
 use crate::runner::container_command::data_credentials::{
     wrap_credential_bootstrap, DataCredentialFile,
 };
-use crate::runner::container_command::{
-    bounded_failure_error, bounded_phase_error, bounded_runtime_phase_error,
-};
 use crate::runner::container_runtime_prep::OWNED_EXEC_VERIFICATION_TIMEOUT;
 use crate::runner::error::RunnerError;
-use crate::runner::exec_command::{BoundedCommandBudget, BoundedCommandPhase};
 
 use argv::format_args as format_argv;
 pub(in crate::runner) use argv::{
     append_color_exec_env, build_routed_task_exec_args, copy_file_into_service_invocation,
     parse_compose_exec_args, resolve_host_program, routed_task_exec,
-    verified_native_exec_invocation, verified_target_exec_args, verified_target_exec_tail_args,
-    RoutedExec,
+    verified_native_exec_invocation, verified_target_exec_args, RoutedExec,
 };
 
 pub(in crate::runner) mod argv;
 mod colima;
-
-/// Backend-specific runtime discovery belongs to this transport adapter. The
-/// caller's existing bounded budget owns every capture and failure observation.
-pub(in crate::runner) fn runtime_backend_is_running_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    budget: &mut BoundedCommandBudget,
-) -> Result<bool, RunnerError> {
-    if effigy_containers::compose::resolve_compose_backend_for_repo(repo_root, policy)
-        == effigy_containers::compose::ComposeBackend::ColimaNerdctl
-    {
-        let command = effigy_containers::colima::colima_status_command(&policy.profile);
-        let args = command
-            .args
-            .into_iter()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        let capture = budget
-            .run_command(
-                repo_root,
-                std::ffi::OsStr::new(&command.program),
-                &args,
-                None,
-                &[],
-                BoundedCommandPhase::RuntimeDiscovery,
-            )
-            .map_err(|failure| {
-                bounded_failure_error(policy, &policy.primary_service, budget, failure)
-            })?;
-        if !capture.status.success() {
-            let stdout = String::from_utf8_lossy(&capture.stdout);
-            let stderr = String::from_utf8_lossy(&capture.stderr);
-            if crate::runner::error::is_colima_runtime_unresponsive(&format!("{stdout}\n{stderr}"))
-            {
-                return Err(bounded_runtime_phase_error(
-                    policy,
-                    &policy.primary_service,
-                    budget,
-                    BoundedCommandPhase::RuntimeDiscovery,
-                    "runtime_discovery_failed",
-                    "colima status",
-                    &stdout,
-                    &stderr,
-                    "bounded container command could not inspect Colima runtime status",
-                    capture.status.code(),
-                ));
-            }
-            return Ok(false);
-        }
-        return Ok(effigy_containers::colima::parse_colima_running(
-            &String::from_utf8_lossy(&capture.stdout),
-            &String::from_utf8_lossy(&capture.stderr),
-        ));
-    }
-
-    let args = [OsString::from("ps")];
-    let plan = effigy_runtime::container_manager::runtime_invocation_plan(
-        repo_root,
-        policy,
-        "docker",
-        &args,
-        ContainerAction::Status,
-        "runtime ps",
-    )
-    .map_err(|_| {
-        bounded_phase_error(
-            policy,
-            &policy.primary_service,
-            budget,
-            BoundedCommandPhase::RuntimeDiscovery,
-            "runtime_discovery_failed",
-            "bounded container command could not resolve runtime discovery",
-            None,
-        )
-    })?;
-    let capture = budget
-        .run_command(
-            &plan.repo_root,
-            plan.program.as_os_str(),
-            &plan.args,
-            None,
-            &[],
-            BoundedCommandPhase::RuntimeDiscovery,
-        )
-        .map_err(|failure| {
-            bounded_failure_error(policy, &policy.primary_service, budget, failure)
-        })?;
-    Ok(capture.status.success())
-}
 
 pub(in crate::runner) fn run_compose_exec(
     repo_root: &Path,
@@ -603,60 +511,6 @@ pub(in crate::runner) fn copy_file_into_service(
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
-    }
-    Ok(())
-}
-
-/// Copy one host file into the verified container `target_id` inside the
-/// bounded budget. The caller proved ownership of `target_id`; resolving the
-/// service again here could select a different container.
-pub(in crate::runner) fn copy_file_into_service_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    service: &str,
-    target_id: &str,
-    host_source: &Path,
-    container_dest: &str,
-    budget: &mut BoundedCommandBudget,
-) -> Result<(), RunnerError> {
-    let (program, args, stdin_file) = copy_file_into_service_invocation(
-        repo_root,
-        policy,
-        target_id,
-        host_source,
-        container_dest,
-    )
-    .map_err(|_| {
-        bounded_phase_error(
-            policy,
-            service,
-            budget,
-            BoundedCommandPhase::WorkspacePreparation,
-            "workspace_preparation_failed",
-            "bounded container command could not resolve workspace artifact copy",
-            None,
-        )
-    })?;
-    let copy_capture = budget
-        .run_command(
-            repo_root,
-            program.as_os_str(),
-            &args,
-            stdin_file.as_deref(),
-            &[],
-            BoundedCommandPhase::WorkspacePreparation,
-        )
-        .map_err(|failure| bounded_failure_error(policy, service, budget, failure))?;
-    if !copy_capture.status.success() {
-        return Err(bounded_phase_error(
-            policy,
-            service,
-            budget,
-            BoundedCommandPhase::WorkspacePreparation,
-            "workspace_preparation_failed",
-            "bounded container command could not copy the workspace artifact",
-            copy_capture.status.code(),
-        ));
     }
     Ok(())
 }

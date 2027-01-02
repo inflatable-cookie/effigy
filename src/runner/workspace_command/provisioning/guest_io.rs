@@ -1,11 +1,7 @@
 //! Perform filesystem and identity I/O against the exact verified guest.
 
-use crate::runner::container_command::{bounded_failure_error, bounded_phase_error};
 use crate::runner::error::WorkspaceGuestFailure;
-use crate::runner::exec_command::{
-    copy_file_into_service, copy_file_into_service_bounded, run_command_capture_until,
-    BoundedCapture, BoundedCommandBudget, BoundedCommandPhase,
-};
+use crate::runner::exec_command::{copy_file_into_service, run_command_capture_until};
 use crate::runner::workspace_client::context::{
     GuestReader, GuestWorkspace, WorkspaceContainerIdentity, HOST_REPREPARE_COMMAND,
 };
@@ -46,53 +42,6 @@ pub(super) fn render_workspace_effigy_staging_path() -> String {
     )
 }
 
-fn run_workspace_compose_capture_bounded(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    target_id: &str,
-    args: Vec<OsString>,
-    budget: &mut BoundedCommandBudget,
-) -> Result<BoundedCapture, RunnerError> {
-    let plan = guest_exec_plan(
-        repo_root,
-        policy,
-        target_id,
-        args,
-        false,
-        "workspace preparation",
-    )
-    .map_err(|_| {
-        bounded_phase_error(
-            policy,
-            policy.primary_service.as_str(),
-            budget,
-            BoundedCommandPhase::WorkspacePreparation,
-            "workspace_preparation_failed",
-            "bounded container command could not resolve workspace preparation",
-            None,
-        )
-    })?;
-    budget
-        .run_command(
-            &plan.repo_root,
-            plan.program.as_os_str(),
-            &plan.args,
-            None,
-            &[],
-            BoundedCommandPhase::WorkspacePreparation,
-        )
-        .map_err(|failure| {
-            // A bounded capture failure is the bounded command's own verdict
-            // (deadline, overflow, launch) for the workspace-preparation phase,
-            // and the caller reads that verdict to classify the run. Wrapping it
-            // as a guest I/O refusal would report `workspace_preparation_failed`
-            // and hide which bound fired, so the closed-class classification is
-            // only for the adapter calls that have no bound of their own
-            // (effigy#1014 kept the call name; it does not replace the verdict).
-            bounded_failure_error(policy, policy.primary_service.as_str(), budget, failure)
-        })
-}
-
 /// Compose resolves the backend; every exec replaces the service alias with
 /// the verified full container ID before selecting its runtime command.
 fn guest_exec_plan(
@@ -125,20 +74,10 @@ fn guest_exec_plan(
 }
 
 /// The container-mode guest filesystem, reached through Compose exec and copy.
-enum GuestCommand<'a> {
-    Unbounded {
-        target_id: String,
-    },
-    Target {
-        target_id: &'a str,
-        budget: &'a mut BoundedCommandBudget,
-    },
-}
-
 pub(super) struct ComposeWorkspaceGuest<'a> {
     repo_root: &'a Path,
     policy: &'a EffectiveContainerPolicy,
-    command: GuestCommand<'a>,
+    target_id: String,
 }
 
 impl<'a> ComposeWorkspaceGuest<'a> {
@@ -151,9 +90,7 @@ impl<'a> ComposeWorkspaceGuest<'a> {
         Self {
             repo_root,
             policy,
-            command: GuestCommand::Unbounded {
-                target_id: target_id.to_owned(),
-            },
+            target_id: target_id.to_owned(),
         }
     }
 
@@ -170,37 +107,19 @@ impl<'a> ComposeWorkspaceGuest<'a> {
         Ok(Self {
             repo_root,
             policy,
-            command: GuestCommand::Unbounded {
-                target_id: binding.id().to_owned(),
-            },
+            target_id: binding.id().to_owned(),
         })
     }
 
     fn target_id(&self) -> &str {
-        match &self.command {
-            GuestCommand::Unbounded { target_id } => target_id,
-            GuestCommand::Target { target_id, .. } => target_id,
-        }
-    }
-
-    pub(super) fn bounded(
-        repo_root: &'a Path,
-        policy: &'a EffectiveContainerPolicy,
-        target_id: &'a str,
-        budget: &'a mut BoundedCommandBudget,
-    ) -> Self {
-        Self {
-            repo_root,
-            policy,
-            command: GuestCommand::Target { target_id, budget },
-        }
+        &self.target_id
     }
 
     pub(super) fn run_script(
         &mut self,
         script: &str,
         as_root: bool,
-    ) -> Result<BoundedCapture, RunnerError> {
+    ) -> Result<std::process::Output, RunnerError> {
         self.run_script_with_input(script, as_root, None)
     }
 
@@ -209,7 +128,7 @@ impl<'a> ComposeWorkspaceGuest<'a> {
         script: &str,
         as_root: bool,
         stdin_file: Option<&Path>,
-    ) -> Result<BoundedCapture, RunnerError> {
+    ) -> Result<std::process::Output, RunnerError> {
         let mut compose_args =
             effigy_containers::compose::compose_args(self.policy, ["exec", "-T"]);
         if as_root {
@@ -221,49 +140,28 @@ impl<'a> ComposeWorkspaceGuest<'a> {
             OsString::from("-lc"),
             OsString::from(script),
         ]);
-        match &mut self.command {
-            GuestCommand::Unbounded { target_id } => {
-                let plan = guest_exec_plan(
-                    self.repo_root,
-                    self.policy,
-                    target_id,
-                    compose_args,
-                    stdin_file.is_some(),
-                    "workspace guest command",
-                )?;
-                let output = run_command_capture_until(
-                    &plan.repo_root,
-                    plan.program.as_os_str(),
-                    &plan.args,
-                    stdin_file,
-                    None,
-                )
-                .map_err(|error| {
-                    guest_failure(
-                        "running a guest command",
-                        WorkspaceGuestFailure::Unavailable,
-                        error.to_string(),
-                    )
-                })?;
-                Ok(BoundedCapture {
-                    status: output.status,
-                    stdout: output.stdout,
-                    stderr: output.stderr,
-                })
-            }
-            GuestCommand::Target { target_id, budget } if stdin_file.is_none() => {
-                run_workspace_compose_capture_bounded(
-                    self.repo_root,
-                    self.policy,
-                    target_id,
-                    compose_args,
-                    budget,
-                )
-            }
-            GuestCommand::Target { .. } => Err(RunnerError::task_invocation(
-                "a bounded workspace verification cannot publish a guest",
-            )),
-        }
+        let plan = guest_exec_plan(
+            self.repo_root,
+            self.policy,
+            &self.target_id,
+            compose_args,
+            stdin_file.is_some(),
+            "workspace guest command",
+        )?;
+        run_command_capture_until(
+            &plan.repo_root,
+            plan.program.as_os_str(),
+            &plan.args,
+            stdin_file,
+            None,
+        )
+        .map_err(|error| {
+            guest_failure(
+                "running a guest command",
+                WorkspaceGuestFailure::Unavailable,
+                error.to_string(),
+            )
+        })
     }
 
     fn stage(&mut self, host_path: &Path, guest_path: &str) -> Result<(), RunnerError> {
@@ -279,24 +177,13 @@ impl<'a> ComposeWorkspaceGuest<'a> {
 
 impl<'a> ComposeWorkspaceGuest<'a> {
     fn copy_into_host(&mut self, host_path: &Path, guest_path: &str) -> Result<(), RunnerError> {
-        match &mut self.command {
-            GuestCommand::Unbounded { target_id } => copy_file_into_service(
-                self.repo_root,
-                self.policy,
-                target_id,
-                host_path,
-                guest_path,
-            ),
-            GuestCommand::Target { target_id, budget } => copy_file_into_service_bounded(
-                self.repo_root,
-                self.policy,
-                self.policy.primary_service.as_str(),
-                target_id,
-                host_path,
-                guest_path,
-                budget,
-            ),
-        }
+        copy_file_into_service(
+            self.repo_root,
+            self.policy,
+            &self.target_id,
+            host_path,
+            guest_path,
+        )
     }
 }
 
@@ -344,9 +231,8 @@ fn optional_guest_read(bytes: &[u8]) -> Result<Option<&[u8]>, RunnerError> {
 mod guest_read_protocol {
     use super::*;
     #[test]
-    fn selector_writes_prepare_missing_parents_through_the_bounded_guest_transport() {
+    fn selector_writes_prepare_missing_parents_through_the_guest_transport() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
         let _lock = crate::contract_test_support::lock_test();
         let fixture = effigy_test_support::Fixture::new("guest-selector-parent-").unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -383,10 +269,8 @@ exec "$@"
         )
         .unwrap();
         let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web")).unwrap();
-        let now = Instant::now();
-        let mut budget = BoundedCommandBudget::new(now, now + Duration::from_secs(10), 4096, 4096);
         let id = "a".repeat(64);
-        let mut guest = ComposeWorkspaceGuest::bounded(&root, &policy, &id, &mut budget);
+        let mut guest = ComposeWorkspaceGuest::test_target(&root, &policy, &id);
         let pointer = root.join("guest fresh ; literal/run/bin/current");
         guest
             .replace_pointer(pointer.to_str().unwrap(), "42")
@@ -413,7 +297,6 @@ exec "$@"
     #[test]
     fn a_failed_guest_exec_is_classified_by_the_observed_status() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
         let _lock = crate::contract_test_support::lock_test();
         let fixture = effigy_test_support::Fixture::new("guest-exec-status-").unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -459,11 +342,8 @@ exec "$@"
         )
         .unwrap();
         let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web")).unwrap();
-        let now = Instant::now();
-        let mut budget =
-            BoundedCommandBudget::new(now, now + Duration::from_secs(10), 65536, 65536);
         let id = "a".repeat(64);
-        let mut guest = ComposeWorkspaceGuest::bounded(&root, &policy, &id, &mut budget);
+        let mut guest = ComposeWorkspaceGuest::test_target(&root, &policy, &id);
         // The guest refuses this write inside this fixture's own temporary
         // storage: an ancestor of the target's parent is a regular file, so the
         // guest shell's `mkdir -p` cannot create the directory. Nothing is
@@ -1072,9 +952,7 @@ mod verified_target_tests {
         let mut guest = ComposeWorkspaceGuest {
             repo_root: fixture.path(),
             policy: &policy,
-            command: GuestCommand::Unbounded {
-                target_id: target.clone(),
-            },
+            target_id: target.clone(),
         };
         assert_eq!(
             guest.probe_container_identity().unwrap().container_id,

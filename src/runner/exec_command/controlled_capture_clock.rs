@@ -87,10 +87,6 @@ pub(in crate::runner) fn controlled_capture_now() -> Option<Instant> {
     })
 }
 
-pub(in crate::runner) fn now() -> Instant {
-    controlled_capture_now().unwrap_or_else(Instant::now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

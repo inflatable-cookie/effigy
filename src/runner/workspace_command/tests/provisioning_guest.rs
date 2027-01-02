@@ -1725,22 +1725,7 @@ fn conflicting_workspace_bindings_refuse_policy_prepare_and_both_entry_adapters(
     let entry = super::super::ensure_workspace_effigy_available_for_policy(&repo, &policy, None)
         .unwrap_err()
         .to_string();
-    let origin = std::time::Instant::now();
-    let mut budget = crate::runner::exec_command::BoundedCommandBudget::new(
-        origin,
-        origin + std::time::Duration::from_secs(60),
-        4096,
-        4096,
-    );
-    let bounded = super::super::ensure_workspace_effigy_available_for_policy_bounded(
-        &repo,
-        &policy,
-        HOST_CONTAINER_ID,
-        &mut budget,
-    )
-    .unwrap_err()
-    .to_string();
-    for error in [prepare, entry, bounded] {
+    for error in [prepare, entry] {
         assert!(
             error.contains("dev/app") && error.contains("dev/alt"),
             "{error}"
@@ -1787,22 +1772,7 @@ fn a_declared_custom_workspace_without_identity_refuses_instead_of_becoming_hybr
             super::super::ensure_workspace_effigy_available_for_policy(&repo, &policy, None)
                 .unwrap_err()
                 .to_string();
-        let origin = std::time::Instant::now();
-        let mut budget = crate::runner::exec_command::BoundedCommandBudget::new(
-            origin,
-            origin + std::time::Duration::from_secs(60),
-            4096,
-            4096,
-        );
-        let bounded = super::super::ensure_workspace_effigy_available_for_policy_bounded(
-            &repo,
-            &policy,
-            HOST_CONTAINER_ID,
-            &mut budget,
-        )
-        .unwrap_err()
-        .to_string();
-        for error in [prepare, entry, bounded] {
+        for error in [prepare, entry] {
             assert!(error.contains("no usable workspace identity"), "{error}");
             assert!(
                 error.contains("`user`") && error.contains("`home`"),
@@ -1888,20 +1858,6 @@ fn host_only_operator_workspace_skips_publication_and_entry_beside_a_guest_works
     assert_eq!(operator_workspace_for_policy(&repo, &hybrid).unwrap(), None);
     assert!(publish_workspace_guest(&repo, &hybrid).unwrap().is_none());
     super::super::ensure_workspace_effigy_available_for_policy(&repo, &hybrid, None).unwrap();
-    let origin = std::time::Instant::now();
-    let mut budget = crate::runner::exec_command::BoundedCommandBudget::new(
-        origin,
-        origin + std::time::Duration::from_secs(60),
-        4096,
-        4096,
-    );
-    super::super::ensure_workspace_effigy_available_for_policy_bounded(
-        &repo,
-        &hybrid,
-        HOST_CONTAINER_ID,
-        &mut budget,
-    )
-    .unwrap();
     assert!(!repo.join(".effigy/state").exists());
 
     let stack = crate::runner::test_support::load_fixture_policy(&repo, Some("stack")).unwrap();
@@ -2044,28 +2000,12 @@ fn explicitly_selected_non_default_workspaces_prepare_and_verify_the_guest() {
         );
         let workspace = operator_workspace_for_policy(&repo, &policy).unwrap();
         assert_eq!(workspace.as_ref().unwrap().guest_checkout, "/alternate");
-        // Both entry adapters must reach the activation fence instead of
+        // The entry adapter must reach the activation fence instead of
         // treating this selected container as a hybrid service.
         let error =
             super::super::ensure_workspace_effigy_available_for_policy(&repo, &policy, None)
                 .expect_err("an unprepared non-default workspace must refuse")
                 .to_string();
-        assert!(error.contains("no activation record"), "{system}: {error}");
-        let origin = std::time::Instant::now();
-        let mut budget = crate::runner::exec_command::BoundedCommandBudget::new(
-            origin,
-            origin + std::time::Duration::from_secs(60),
-            4096,
-            4096,
-        );
-        let error = super::super::ensure_workspace_effigy_available_for_policy_bounded(
-            &repo,
-            &policy,
-            HOST_CONTAINER_ID,
-            &mut budget,
-        )
-        .expect_err("bounded entry also needs a prepared activation")
-        .to_string();
         assert!(error.contains("no activation record"), "{system}: {error}");
         let artifact = artifact(&repo, "pinned selected workspace guest");
         let mut guest = guest();

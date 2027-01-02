@@ -19,10 +19,6 @@ use lifecycle::{
 use profile::run_container_profile_command;
 use volume::run_container_volume_command;
 
-pub(in crate::runner) use bounded_exec::{
-    bounded_failure_error, bounded_phase_error, bounded_runtime_phase_error,
-    run_container_shell_bounded,
-};
 pub(in crate::runner) use closeout::maybe_confirm_container_shell_exit_cleanup;
 pub(in crate::runner) use gateway_registration::{
     gateway_routes_registered_for_container, list_running_rows_with_colima_repair,
@@ -46,7 +42,6 @@ pub(in crate::runner) use shared_data::{
 pub(in crate::runner) mod barge_leases;
 pub(in crate::runner) mod barge_lifecycle;
 pub(in crate::runner) mod barge_remote_build;
-mod bounded_exec;
 mod cache;
 mod closeout;
 mod data;
@@ -304,33 +299,15 @@ fn run_container_with(
             name,
             service,
             command,
-            bounded,
         } => {
             let context = resolve_active_command_context(args.repo_override.clone())?;
-            match bounded {
-                Some(limits) => {
-                    let command = command.as_deref().ok_or_else(|| {
-                        RunnerError::task_invocation(
-                            "`effigy container <NAME> shell --bounded` requires `--command <CMD>`",
-                        )
-                    })?;
-                    run_container_shell_bounded(
-                        &context.resolved.resolved_root,
-                        name.as_deref(),
-                        service.as_deref(),
-                        command,
-                        limits,
-                        args.output_json,
-                    )
-                }
-                None => run_container_shell(
-                    &context.resolved.resolved_root,
-                    name.as_deref(),
-                    service.as_deref(),
-                    command.as_deref(),
-                    args.output_json,
-                ),
-            }
+            run_container_shell(
+                &context.resolved.resolved_root,
+                name.as_deref(),
+                service.as_deref(),
+                command.as_deref(),
+                args.output_json,
+            )
         }
         ContainerSubcommand::Reset {
             name,

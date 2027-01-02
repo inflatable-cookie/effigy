@@ -45,25 +45,10 @@ pub(in crate::runner) use bounded::{capture_command_until, CommandCaptureError};
 #[cfg(test)]
 pub(in crate::runner) use transport::parse_compose_exec_args;
 pub(in crate::runner) use transport::{
-    append_color_exec_env, copy_file_into_service, copy_file_into_service_bounded,
-    probe_container_capabilities, run_compose_exec, run_compose_exec_plan_with_credentials,
-    run_compose_exec_plan_with_deadline, run_compose_exec_plan_with_options,
-    run_managed_compose_exec_plan, run_verified_compose_exec_plan,
-    runtime_backend_is_running_bounded, verified_target_exec_args, verified_target_exec_tail_args,
-};
-
-pub(in crate::runner) use bounded::{
-    run_bounded_finite_capture, BoundedCapture, BoundedCaptureFailure, BoundedCommandBudget,
-    BoundedCommandPhase, BoundedObservedBytes, BoundedRefusalObservations,
-    BoundedScopedCaptureFailure, BoundedStream, BoundedStreamRefusalObservation,
-};
-// Observation vocabulary and construction used by the private refusal
-// accounting proofs; not part of the non-test runtime surface.
-#[cfg(test)]
-pub(in crate::runner) use bounded::{
-    refusal_stream_observation, BoundedLeaderExitObservation, BoundedSpawnDisposition,
-    BoundedStreamProgress, BoundedStreamRefusalState, StreamOutcome,
-    BOUNDED_REFUSAL_OBSERVATIONS_VERSION,
+    append_color_exec_env, copy_file_into_service, probe_container_capabilities, run_compose_exec,
+    run_compose_exec_plan_with_credentials, run_compose_exec_plan_with_deadline,
+    run_compose_exec_plan_with_options, run_managed_compose_exec_plan,
+    run_verified_compose_exec_plan, verified_target_exec_args,
 };
 
 pub(super) fn run_exec(args: ExecArgs) -> Result<String, RunnerError> {

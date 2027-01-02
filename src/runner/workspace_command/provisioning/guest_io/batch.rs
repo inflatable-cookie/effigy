@@ -1,7 +1,7 @@
 //! Read and commit a publication on the verified full container ID.
 
 use super::{
-    guest_failure, parse_container_identity, stage_host_bytes, ComposeWorkspaceGuest, GuestCommand,
+    guest_failure, parse_container_identity, stage_host_bytes, ComposeWorkspaceGuest,
     WorkspaceGuestFailure, GUEST_IDENTITY_SCRIPT,
 };
 use crate::runner::workspace_client::context::{
@@ -73,11 +73,6 @@ fi"#,
         &mut self,
         publication: &GuestPublication<'_>,
     ) -> Result<(), RunnerError> {
-        if !matches!(self.command, GuestCommand::Unbounded { .. }) {
-            return Err(RunnerError::task_invocation(
-                "a bounded workspace verification cannot publish a guest",
-            ));
-        }
         if !self
             .target_id()
             .eq_ignore_ascii_case(&publication.container.container_id)
@@ -328,36 +323,5 @@ mod provisioning_guest_tests {
         let state = parse_inspection(reply.as_bytes(), ID, 0).unwrap();
         assert_eq!(state.current, Some(u64::MAX));
         assert_eq!(state.next_generation, None);
-    }
-
-    #[test]
-    fn bounded_guest_refuses_publication_before_transport() {
-        use crate::runner::exec_command::BoundedCommandBudget;
-        use std::path::{Path, PathBuf};
-        use std::time::{Duration, Instant};
-
-        let root = Path::new("/");
-        let policy = crate::runner::test_support::effective_container_policy(
-            "dev",
-            "dev",
-            "app",
-            PathBuf::from("/unused-compose.yml"),
-        );
-        let now = Instant::now();
-        let mut budget = BoundedCommandBudget::new(now, now + Duration::from_secs(1), 4096, 4096);
-        let mut guest = ComposeWorkspaceGuest::bounded(root, &policy, ID, &mut budget);
-        let container = parse_container_identity(IDENTITY, ID).unwrap();
-        let error = guest
-            .commit_batch(&GuestPublication {
-                container: &container,
-                previous_generation: None,
-                objects: Vec::new(),
-                selectors: Vec::new(),
-            })
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "a bounded workspace verification cannot publish a guest"
-        );
     }
 }

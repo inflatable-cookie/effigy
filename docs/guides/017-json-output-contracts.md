@@ -221,7 +221,6 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.container.hosts.v1`
 - `effigy.container.retire.v1`
 - `effigy.container.retire-dead.v1` (`container retire --dead --json`)
-- `effigy.container.bounded-exec.v1` (`container <NAME> shell --bounded --json`)
 - `effigy.container-partial-activation.v2` (detached `container up` failure details)
 - `effigy.runs.v1` (`runs --json`)
 - `effigy.run.v1` (`run status|stop|release|acknowledge --json`)

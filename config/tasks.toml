@@ -121,14 +121,14 @@
 ] }
 "test:environment:ci:isolated:runner" = { durable = true, visibility = "internal", group = "Maintenance", admission = "heavy", run = [
   { run = "sh scripts/oxide-selector.sh build --bin effigy", timeout_ms = 600000 },
-  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/environment-nextest.toml --user-config-file none -p effigy -p effigy-containers --lib -E 'test(runtime::dns::tests::) | test(tests::compose::) | test(policy::render::tests::) | test(workspace::tests::host_git_mount_tests::) | test(bounded_exec::tests::) | test(runner::environment::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 2", timeout_ms = 1200000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/environment-nextest.toml --user-config-file none -p effigy -p effigy-containers --lib -E 'test(runtime::dns::tests::) | test(tests::compose::) | test(policy::render::tests::) | test(workspace::tests::host_git_mount_tests::) | test(runner::environment::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 2", timeout_ms = 1200000 },
 ] }
 "test:environment:ci:shared" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { task = "test:environment:ci:shared:runner", timeout_ms = 7200000 },
 ] }
 "test:environment:ci:shared:runner" = { durable = true, visibility = "internal", group = "Maintenance", admission = "heavy", run = [
   { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh build --bin effigy", timeout_ms = 600000 },
-  { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-containers --lib --no-fail-fast -E 'test(runtime::dns::tests::) | test(tests::compose::) | test(policy::render::tests::) | test(workspace::tests::host_git_mount_tests::) | test(bounded_exec::tests::) | test(runner::environment::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 8", timeout_ms = 1200000 },
+  { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-containers --lib --no-fail-fast -E 'test(runtime::dns::tests::) | test(tests::compose::) | test(policy::render::tests::) | test(workspace::tests::host_git_mount_tests::) | test(runner::environment::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 8", timeout_ms = 1200000 },
 ] }
 "test:environment:ci" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { task = "test:environment:ci:isolated" },
@@ -479,31 +479,10 @@
 "test:install:local" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "install-local-fixture", run = "sh tests/scripts/install-local-bin.sh", timeout_ms = 900000 },
 ] }
-# Opt-in bounded finite container-command capture: strict bound parsing and the
-# default non-opt-in command shell path, plus the bounded reader and owned-group
-# termination primitive. Public-path discovery and workspace preparation use
-# private fake backends under a forced-exit nextest profile; no runtime,
-# Reference, Acow, gateway or service is started. No live Colima instance is
-# started.
 "test:workspace:effigy-build" = { durable = true, visibility = "internal", group = "Maintenance", run = "sh scripts/oxide-selector.sh build --bin effigy" }
 "test:workspace:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { task = "test:workspace:effigy-build" },
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/environment-nextest.toml --user-config-file none -p effigy --lib --no-fail-fast --retries 0 --no-tests fail {args} workspace_command::", timeout_ms = 1800000 },
-] }
-"test:container:bounded-exec" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "bounded-exec-parser", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-cli --lib -E 'test(command_parsing::container::tests::)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },
-  { id = "bounded-exec-reader", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(exec_command::bounded::)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },
-  { id = "bounded-exec-public-entry", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/deadline-marker-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(bounded_exec::) and not test(refusal_accounting)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
-  { id = "bounded-exec-default-path", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(container_command::lifecycle::tests::)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },
-  { id = "bounded-exec-help", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(render_container_help)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },
-] }
-# Real private fake-backend public-path proof: discovery, workspace preparation,
-# both byte limits, one absolute deadline and inherited-pipe lifetime,
-# cumulative preparation/fallback accounting, selection and exit distinctions.
-# Nextest terminates slow/leaking tests; an independent 12s harness guard cleans
-# exact-owned fake clients. Fake `colima`/`docker` only; no live runtime.
-"proof:container:bounded-exec" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "bounded-exec-production-proof", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/deadline-marker-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(bounded_exec::) and not test(refusal_accounting)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
 ] }
 
 # Bounded QA-group proofs (contract 051 implementation)

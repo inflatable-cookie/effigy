@@ -531,9 +531,6 @@ the marker is only ever set by Effigy's own compose exec into the target
 service, so the local container is the requested one by construction.
 Task routing, suite targeting, and workspace-shell handoff already stay
 local under the same marker; this closes the remaining exec surfaces.
-The opt-in bounded shell takes the same local path with its absolute
-deadline and stream caps intact, rendering the same bounded-exec schema
-without discovery, hold, or workspace-user fallback phases.
 
 Ordinary workload entry gives the selected service's owned-binding observation
 (runtime inventory followed by strict inspect) a bounded 15-second window.
@@ -1367,177 +1364,6 @@ adoption. A managed listener no longer reads them.
 Existing container defaults and non-listener host-process behavior are
 unchanged; core does not select a framework or add a built-in dev verb.
 
-## Bounded finite container command ruling
-
-Tom's standing bounded hybrid-profile approval and deliberate owner coordination
-on 2026-10-11 authorize an opt-in, language-neutral finite container-command
-capability. Existing captured shell commands collect output before emission;
-finite streaming surfaces exist but do not expose a native caller deadline and
-independent stdout/stderr budgets. An external reader cap cannot bound an
-intermediate captured `Output`. This ruling specifies a required capability,
-not an available invocation or a retrospective consumer diagnosis.
-
-The caller must select the checkout, project/profile, service, user and working
-directory through the existing supported resolution. One absolute deadline
-covers discovery, preparation, spawn, eligible identity fallback and final
-draining. Independent hard stream budgets apply before collection; their
-accounting must remain bounded across any eligible fallback. Both streams drain
-fairly without unbounded buffers or reader joins. Overflow, truncation, read
-failure, incomplete output or deadline cannot report success or trigger fallback
-or retry. Existing command-exit distinctions and identity-fallback eligibility
-remain intact; unrelated interactive and default execution retain their
-semantics.
-
-Cancellation terminates and reaps only the exact owned host exec process group.
-Local client termination is not proof that a remote container command stopped.
-Remote cancellation and effects remain explicitly uncertain unless separately
-proved through a supported mechanism. No guessed remote PID, service kill,
-automatic repeat or cleanup authority follows from that uncertainty. Diagnostics
-must exclude raw output, commands, configuration and credentials; supported
-results are bounded and incomplete capture remains an error.
-
-Private generic production-path fixtures, independent review and existing CI
-must qualify the public spelling, result/error contract and platform limits.
-Coherent main assurance and exact-source/platform checksum provenance precede
-consumer admission. No consumer runtime attempt, binary replacement, release,
-default migration or scheduler authority is granted by this ruling.
-
-### Supported bounded finite command surface
-
-`effigy container <NAME> shell --command <CMD> --bounded --deadline-ms <MS>
---stdout-limit-bytes <N> --stderr-limit-bytes <N> [--service <SERVICE>] [--json]`
-is the opt-in invocation of that capability. All four bounded flags are
-required together with `--command`; each bound is strictly parsed as a positive
-integer and validated before any effect (`deadline_ms` 1..3600000,
-`stdout_limit_bytes` and `stderr_limit_bytes` 1..67108864). A missing, zero,
-negative, fractional, out-of-range or misplaced bound is refused at parse time;
-there is no partial-bound execution. Flags without `--bounded` are refused so
-the default command shell keeps its existing unbounded behavior.
-
-While the bounded option is present, the operation enforces one absolute
-deadline created before discovery and one cumulative stdout/stderr retention
-budget. Runtime liveness and identity discovery, primary workspace Effigy
-identity/architecture probes, pinned guest verification and the user command
-all use the same bounded reader and consume that same budget. Bounded
-preparation never builds, downloads or copies a workspace artifact: an
-unprepared or stale guest refuses and names the host re-prepare command.
-Their network request and process execution use the remaining absolute
-deadline; the deadline is checked before each spawn/request, through process
-draining and at phase boundaries. A phase that returns after expiry refuses
-without starting the next phase or user command. Local manifest and artifact
-selection checks are synchronous and have no command-output capture. Local
-filesystem calls cannot be interrupted mid-call; the shared deadline is checked
-before the next external operation and at phase boundaries.
-
-Workspace identity refresh keeps the existing primary-service repair selection,
-but the bounded runtime may refuse a repair that the plain shell would have
-more time to complete. The repair uses the operation's remaining deadline and
-budgets; bounded refusal does not fall back to unbounded shell preparation or
-launch the requested command.
-
-Both streams drain concurrently into bounded buffers; a stream that produces
-more than its remaining budget is an error even when the client exits `0`, and
-the retained prefix is never reported as success. Preparation captures and
-the eligible existing missing-workspace-user fallback draw from the same
-remaining per-stream budgets, so neither preparation nor a second attempt can
-reset the hard total. Preparation bytes count toward the whole-operation
-`retained` totals, but returned `stdout`, `stderr`, `stdout_bytes` and
-`stderr_bytes` contain only the completed user command capture. JSON success
-and failure payloads add `preparation.captures` and
-`preparation.retained.{stdout_bytes,stderr_bytes}`; failures identify their
-stable `phase` and the `owned_host_client_group` termination scope. These are
-additive fields in schema v1; existing command-output fields retain their
-command-only meaning. Preparation retained counts are bounded subprocess
-stdout/stderr, not downloaded artifact bytes. Overflow, read failure, incomplete output and deadline
-refuse before any fallback or repeat. The client is launched into an exactly
-owned process group; on refusal Effigy terminates and reaps only that group
-with a fixed bounded SIGTERM-to-SIGKILL grace that does not rebase the command
-deadline.
-
-Selection stays on the existing supported resolution: checkout, named
-profile, service and working directory resolve exactly as the plain command
-shell resolves them, and the same workspace-user identity is attempted first.
-An inner command exit distinction is preserved: a complete in-budget capture
-with a nonzero client status is an `inner_command_failed` result carrying the
-inner code, distinct from the bounds/deadline reasons. Credentials are excluded
-by the shared secret-env rules; neither a bounds failure nor an inner failure
-dumps raw command output, arguments or configuration into diagnostics.
-Human mode emits retained command stdout/stderr only after a successful inner
-exit; a nonzero exit returns safe failure details without writing captured
-bytes.
-
-`--json` is accepted only because the bounded mode is non-interactive. It emits
-the versioned `effigy.container.bounded-exec.v1` payload with `ok`, status,
-bounded command bytes and counts, the declared limits, whole-operation retained
-totals, preparation capture accounting, the attempt count, the workspace-user
-fallback flag and a `remote_cancellation: "unverified"` fact. Failure payloads
-carry a stable reason, phase, stream name when applicable, limit and safe
-counts. A launch failure is sanitized at capture construction and rendering:
-human and JSON diagnostics exclude raw argv, command strings, configured
-container/service names, output, credentials and host error payloads. The v1
-failure payload keeps its `container` and `service` keys and uses the literal
-`[redacted]` for launch failures. Other bounded diagnostics also never echo
-captured command output or credentials.
-
-Transport refusals additionally carry a versioned `refusal_observations`
-block, additive in schema v1 and internally versioned (`version: 1`). Every
-fact comes from the original monotonic operation origin/deadline and the
-capture's own transitions; no bytes, argv, environment, raw errors, content
-digests or names are exposed:
-
-- `operation_elapsed_ms` and `remaining_budget_ms` from the original
-  operation clock at one coherent snapshot instant, with
-  `preparation_elapsed_ms` (origin to the refused attempt's start) and
-  `attempt_elapsed_ms` (attempt start to the snapshot); the attempt fields
-  are null when no attempt began. The origin is never rebased and no budget
-  is reset or extended for diagnostics.
-- `spawn_disposition`: `not_attempted` (refusal before the spawn syscall),
-  `attempted_not_confirmed` (spawn failed), `spawned` (a host client child
-  was created) or `unknown`. It observes the owned host client only and is
-  never a claim that a remote or guest process began. A true pre-spawn
-  expiry is not an attempt, and the legacy attempt count keeps its
-  call-level meaning: `attempts` is not spawn confirmation.
-- Per-stream `stdout`/`stderr` objects with `state` (`pending`, `eof`,
-  `overflow`, `read_error`, `unknown`), `retained_prefix_bytes` and
-  `read_bytes`, each count carrying explicit `exact`, `lower_bound` or
-  `unknown` semantics. Pending readers report lower bounds; EOF-complete and
-  overflowed readers report exact retained prefixes; read failures report
-  final exact counters for a prefix that was never delivered. An exact zero
-  from a real EOF is distinct from unknown, and unknown is never zero or
-  proof of no effect.
-- `leader_exit_observed`: `alive` only after the existing safe `try_wait`
-  window observed the leader still running (returning `None` reaps
-  nothing); otherwise explicitly `unknown`. The snapshot never calls
-  `try_wait`, so no diagnostic observation reaps the leader, spawns a
-  process, or looks past the deadline.
-
-The refused attempt's per-stream retained prefix is the failed-prefix
-accounting: it is reported separately from the completed-capture `retained`
-totals, is never added to them, and draws nothing twice from the cumulative
-caps, so fallback eligibility is unchanged. Equal preparation and cumulative
-counts therefore still establish nothing about a failed command's output.
-Budget-boundary refusals that never reached a transport (for example an
-expired budget before a phase) carry the same versioned block with
-`not_attempted` and explicit unknown streams. Phase failures that are neither
-transport refusals nor budget boundaries carry no block: they are decided
-about completed captures (for example a probe that exited nonzero or returned
-unusable identity data) or about non-transport steps, where no refused
-capture exists to observe, and fabricating a snapshot there would misreport
-spawned work as `not_attempted`.
-
-A stream `read_error` is not inducible through the spawned production path:
-`Stdio::piped` builds each pipe internally and a child closing a stream yields
-EOF, not a read error. That state is qualified at the production reader
-itself, with a real owned reader that delivers bytes and then fails, plus the
-refusal-snapshot mapping; producing it inside the production transport would
-require new injection authority that does not exist.
-Terminating the owned host client group is not proof that a remote container
-process stopped: remote cancellation stays explicitly unverified, and no remote
-PID is guessed, no service or sibling is stopped, and an uncertain command is
-never automatically repeated. The bounded path uses the selected Docker or
-Colima runtime invocation and bounds each preparatory capture as well as the
-user command and eligible fallback. The plain command shell remains unchanged.
-
 ## Runtime-backed execution surfaces
 
 The contract applies to any Effigy surface that:
@@ -2292,37 +2118,6 @@ not restarted reports the readiness failure that names the service and its own
 health check, and `container status` lists stopped owned rows instead of
 omitting them.
 
-### Refusal-accounting observation boundary
-
-The bounded-execution receipt's legacy cumulative retained counts describe
-completed captures. A failed command can have private partial output without
-that output appearing in those counts. Equal preparation and cumulative counts
-therefore do not establish zero command output or absence of remote execution;
-the recorded attempt count is not spawn or remote-execution attestation.
-
-The 2026-10-14 owning hybrid coordination authorizes a bounded generic
-diagnostic extension: additive, versioned structural refusal observations from
-the original operation clock, truthful spawn disposition, and independent
-stdout/stderr count and completion states. Keep legacy meanings, failure
-behavior, deadlines, cumulative byte caps and fallback policy unchanged.
-Failed bytes, argv, environment, raw errors and content digests stay private.
-Unavailable or partial observations must say unknown or lower-bound explicitly.
-That block is delivered as the versioned `refusal_observations` payload
-described under the supported bounded surface above. It reports structure from
-the refused operation only: it does not capture, aggregate or drain beyond the
-existing bounded retention, and it adds no observation subprocess.
-
-The leader remains unreaped while either pipe is incomplete. Pretermination
-leader state is reported explicitly unknown unless safely observed without
-reaping within the original budget (the existing `try_wait` window); no new
-subprocess or post-deadline observation is implied. Host-client group
-cancellation does not prove remote cancellation or grant cleanup authority.
-Controlled private transport proof is separate from the selected image's
-PATH-resolved shell and login-input admission, and the observations cannot
-establish the historical deadline's cause, a remote process, or any consumer
-diagnosis: they distinguish missing host transport observations, nothing more.
-No qualified binary or consumer admission is claimed by this source delivery.
-
 ### Activation failure and recovery boundary
 
 The 2026-10-14 Acowtancy report establishes a consumer observation: a scoped
@@ -2949,8 +2744,6 @@ large generic runtime smoke tests.
 Artifact-recovery and reverse-handover fixtures isolate `HOME`; compiled
 children also use the fixture cwd. Run identity and admission follow
 [contract 049](049-heavy-validation-admission-contract.md).
-Bounded-exec public children snapshot inherited handoff markers under the
-same test environment lock used by their mutators.
 `test:environment:ci` covers these fixtures, DNS and Compose generation,
 mkcert mounts, and health-check recovery in isolated and shared test processes.
 The environment snapshot proof checks the child-spawn boundary directly.
