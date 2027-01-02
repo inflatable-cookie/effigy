@@ -97,19 +97,19 @@ impl LeaseFixture {
             .expect("git");
         assert!(git.success(), "fixture git init");
         effigy_core::worktree_scope::prepare_checkout_token(&repo).expect("checkout identity");
-        fs::write(
-            repo.join("docker-compose.yml"),
-            "services:\n  app:\n    image: example:one\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &repo,
+            "dev-app",
+            "image: example:one\n",
         )
-        .expect("compose");
+        .expect("fixture service");
         fs::write(
             repo.join("effigy.toml"),
             format!(
-                "[containers]\ndefault = \"dev\"\n\n[containers.dev]\ncompose_file = \"docker-compose.yml\"\nprimary_service = \"app\"\nproject_name = \"barge-fixture\"\nworking_dir = \"/workspace\"\n\n[containers.dev.host]\nmounts = [\"./:/workspace\"]\n{lifecycle}\n"
+                "[containers]\ndefault = \"dev\"\n\n[containers.dev]\nprimary_service = \"app\"\nproject_name = \"barge-fixture\"\nworking_dir = \"/workspace\"\n\n[containers.dev.services.app]\ncatalog = \"dev-app\"\n\n[containers.dev.host]\nmounts = [\"./:/workspace\"]\n{lifecycle}\n"
             ),
         )
         .expect("manifest");
-        crate::runner::test_support::migrate_declared_compose_files(&repo);
         write_executable(
             &bin.join("docker"),
             &FAKE_DOCKER
@@ -874,6 +874,10 @@ fn a_held_pinned_host_port_refuses_before_compose_applies_anything() {
         .expect("hold a loopback port");
     let port = listener.local_addr().expect("bound address").port();
     let fixture = LeaseFixture::managed(&format!("ports = [\"{port}:80\"]"));
+    assert!(
+        publish_app_mapping(&fixture.repo, &format!("{port}:80")) > 0,
+        "the fixture service publishes the pinned mapping"
+    );
 
     let error = fixture
         .up(false, Retention::Persistent)
@@ -900,7 +904,7 @@ fn a_held_derived_host_port_refuses_before_compose_applies_anything() {
     let fixture = LeaseFixture::managed("stable_ports = true");
     assert!(
         publish_app_port(&fixture.repo) > 0,
-        "the migrated compose declares the app service"
+        "the fixture compose declares the app service"
     );
     let owner = fixture.repo.display().to_string();
     let port = effigy_containers::policy::ports::stable_host_port(&owner, 80, &mut Vec::new());
@@ -926,13 +930,17 @@ fn a_held_derived_host_port_refuses_before_compose_applies_anything() {
 }
 
 /// Publish container port 80 of the fixture's `app` service, wherever the
-/// migrated compose keeps its image line. Returns how many files were edited.
+/// fixture's catalog fragment keeps its image line. Returns how many files were edited.
 fn publish_app_port(dir: &Path) -> usize {
+    publish_app_mapping(dir, "80:80")
+}
+
+fn publish_app_mapping(dir: &Path, mapping: &str) -> usize {
     let mut edited = 0;
     for entry in fs::read_dir(dir).expect("fixture directory") {
         let path = entry.expect("fixture entry").path();
         if path.is_dir() {
-            edited += publish_app_port(&path);
+            edited += publish_app_mapping(&path, mapping);
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -948,7 +956,7 @@ fn publish_app_port(dir: &Path) -> usize {
             if line.trim() == "image: example:one" {
                 let indent: String = line.chars().take_while(|c| *c == ' ').collect();
                 // `stable_ports` replaces the host port, so the source names only the container port's pair.
-                out.push_str(&format!("{indent}ports:\n{indent}  - \"80:80\"\n"));
+                out.push_str(&format!("{indent}ports:\n{indent}  - \"{mapping}\"\n"));
             }
         }
         fs::write(&path, out).expect("publish the app port");

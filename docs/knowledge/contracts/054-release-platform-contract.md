@@ -637,11 +637,11 @@ workflow succeeds and checks the four binary assets and four matching checksum
 sidecars on the GitHub Release, the Homebrew formula's version, and the
 tagged-source install through `release:verify:install`.
 
-**`[distribution]` retires as an ignored section, not a manifest error.** The
-table only configured the retired Effigy-only commands, so dropping it changes
-nothing else about a v0.14.1 project (052 §11): the manifest removes it and
-records one deprecation notice per manifest, naming `[release]` and `[tasks]` as
-the replacements. Each retired command still refuses with its repo task, and
+**`[distribution]` is refused as a removed section.** The table only
+configured the retired Effigy-only commands. v0.15 ignored it with one
+deprecation notice; a manifest that still declares it is now an error that says
+to delete it and names `[release]` and `[tasks]` as the replacements. Each
+retired command still refuses with its repo task, and
 `crates/effigy-distribution`, `src/runner/distribution_command` and the
 `distribution::` Rhai module were deleted with it.
 

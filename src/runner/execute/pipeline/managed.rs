@@ -1897,21 +1897,20 @@ container = "web"
 [containers]
 default = "web"
 [containers.web]
-compose_file = "compose.yaml"
 project_name = "private-proof"
 primary_service = "app"
 working_dir = "/workspace"
+[containers.web.services.app]
+catalog = "web-app"
 "#
             );
             fs::write(root.join("effigy.toml"), manifest).unwrap();
-            fs::write(
-                root.join("compose.yaml"),
-                "services:\n  app:\n    image: alpine\n",
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                "web-app",
+                "image: alpine\n",
             )
             .unwrap();
-            // The manifest predates the `compose_file` retirement; migrate it
-            // once to the project catalog fragments a migrated consumer has.
-            crate::runner::test_support::migrate_declared_compose_files(&root);
             let invocation = effigy_cli::TaskInvocation {
                 options: None,
                 name: "dev".into(),

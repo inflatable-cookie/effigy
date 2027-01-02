@@ -962,9 +962,9 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
         // authority.
         record_owner_loss(&config, coordinates.as_ref(), false, "unknown");
         // Retain exclusion with this verified holder. The park loop re-proves
-        // emptiness and polls `effigy run release` (effigy#1034). A provably
-        // empty group settles as interrupted; a release request with an empty
-        // group records `released`. KILL is not the supported path.
+        // emptiness and polls `effigy run stop` release requests (effigy#1034).
+        // A provably empty group with a closed pipe settles as interrupted; an
+        // explicit release request records `released`. KILL is not the supported path.
         park_unproved(&config, &mut watch, coordinates.as_ref(), &pgids, gates);
         return Ok(());
     }
@@ -1127,7 +1127,7 @@ pub(super) fn pin_is_closed(watch: &mut std::fs::File) -> bool {
     }
 }
 
-/// Hold the gates until the group is empty or `effigy run release` asks, then
+/// Hold the gates until the group is empty or `effigy run stop` asks, then
 /// drop them and record the honest outcome. Never signals.
 fn park_unproved(
     config: &Config,
@@ -1159,6 +1159,10 @@ fn park_unproved(
         checkout,
         pgids: pgids.to_vec(),
         state: "parked".into(),
+        sentinel_identity: ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        pipe_held: Some(!pin_is_closed(watch)),
     };
     let released = park_until_closed(root.as_ref(), &holder, watch);
     drop(gates);
@@ -1185,19 +1189,25 @@ pub(super) fn park_until_closed(
     // published once. A failed publication stays unpublished and is retried on
     // the next tick, which bounds the retry rate to the park loop (effigy#1054).
     let mut published = false;
+    let mut holder = holder.clone();
     loop {
         let pin_closed = pin_is_closed(watch);
+        let pipe_held = Some(!pin_closed);
         let inventory =
             super::park::inventory_groups(&holder.pgids).unwrap_or(super::park::GroupInventory {
                 live_pids: Vec::new(),
                 unproven: true,
             });
-        if !published {
-            published = root.is_some_and(|root| super::park::write_snapshot(root, holder).is_ok());
+        if !published || holder.pipe_held != pipe_held {
+            holder.pipe_held = pipe_held;
+            published = root.is_some_and(|root| super::park::write_snapshot(root, &holder).is_ok());
         }
-        let release = root.is_some_and(|root| super::park::release_requested(root, &holder.run));
-        if inventory.proved_empty() && (pin_closed || release) {
-            return release;
+        let request = root
+            .map(|root| super::park::release_requested(root, &holder.run))
+            .unwrap_or(super::park::ReleaseRequest::None);
+        let can_release = pin_closed || request == super::park::ReleaseRequest::AbandonPipeHolders;
+        if inventory.proved_empty() && can_release {
+            return request != super::park::ReleaseRequest::None;
         }
         std::thread::sleep(Duration::from_millis(250));
     }

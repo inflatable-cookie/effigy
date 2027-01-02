@@ -105,19 +105,19 @@ impl RelayFixture {
             .expect("git");
         assert!(git.success(), "fixture git init");
         effigy_core::worktree_scope::prepare_checkout_token(&repo).expect("checkout identity");
-        fs::write(
-            repo.join("docker-compose.yml"),
-            "services:\n  app:\n    image: example:one\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &repo,
+            "dev-app",
+            "image: example:one\n",
         )
-        .expect("compose");
+        .expect("fixture service");
         fs::write(
             repo.join("effigy.toml"),
             format!(
-                "[containers]\ndefault = \"dev\"\n\n[containers.dev]\ncompose_file = \"docker-compose.yml\"\nprimary_service = \"app\"\nproject_name = \"fs-relay-fixture\"\nworking_dir = \"/workspace\"\n\n[containers.dev.host]\nmounts = [\"./:/workspace\"]\n{host}\n"
+                "[containers]\ndefault = \"dev\"\n\n[containers.dev]\nprimary_service = \"app\"\nproject_name = \"fs-relay-fixture\"\nworking_dir = \"/workspace\"\n\n[containers.dev.services.app]\ncatalog = \"dev-app\"\n\n[containers.dev.host]\nmounts = [\"./:/workspace\"]\n{host}\n"
             ),
         )
         .expect("manifest");
-        crate::runner::test_support::migrate_declared_compose_files(&repo);
         write_executable(
             &bin.join("docker"),
             &FAKE_DOCKER
@@ -382,7 +382,6 @@ fn up_repairs_detached_named_volume_once_and_preserves_data() {
                 fs::read_to_string(fixture.repo.join("effigy.toml")).expect("manifest");
             manifest.push_str("\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'dev'\nworking_dir = '/workspace'\nuser = 'dev'\nhome = '/home/dev'\n");
             fs::write(fixture.repo.join("effigy.toml"), manifest).expect("manifest");
-            crate::runner::test_support::migrate_declared_compose_files(&fixture.repo);
             fs::write(fixture.state.join("running"), "").expect("running");
             fs::write(
             fixture.state.join("mountinfo"),
@@ -478,7 +477,6 @@ fn a_live_holder_prevents_detached_volume_recreation() {
         let mut manifest = fs::read_to_string(fixture.repo.join("effigy.toml")).expect("manifest");
         manifest.push_str("\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'dev'\nworking_dir = '/workspace'\nuser = 'dev'\nhome = '/home/dev'\n");
         fs::write(fixture.repo.join("effigy.toml"), manifest).expect("manifest");
-        crate::runner::test_support::migrate_declared_compose_files(&fixture.repo);
         fs::write(fixture.state.join("running"), "").expect("running");
         fs::write(fixture.state.join("mountinfo"), "1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n2 0 0:2 / /workspace/.effigy/secrets rw - ext4 /dev/b rw\n").expect("healthy mountinfo");
         fixture.up(false).expect("activate environment");
@@ -545,7 +543,6 @@ fn named_volume_fixture(mounted: bool, reattach: bool) -> RelayFixture {
     let mut manifest = fs::read_to_string(fixture.repo.join("effigy.toml")).expect("manifest");
     manifest.push_str("\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'dev'\nworking_dir = '/workspace'\nuser = 'dev'\nhome = '/home/dev'\n");
     fs::write(fixture.repo.join("effigy.toml"), manifest).expect("manifest");
-    crate::runner::test_support::migrate_declared_compose_files(&fixture.repo);
     fs::write(
         fixture.state.join("mountinfo"),
         if mounted {

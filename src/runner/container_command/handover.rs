@@ -570,7 +570,9 @@ default = "stack"
 [containers.stack]
 primary_service = "app"
 project_name = "acme-stack"
-compose_file = "compose.yml"
+
+[containers.stack.services.app]
+catalog = "stack-app"
 
 [containers.stack.dns]
 routes = [{ domain = "switch.test", tls = false, port = 80, service = "app" }]
@@ -578,7 +580,9 @@ routes = [{ domain = "switch.test", tls = false, port = 80, service = "app" }]
 [containers.web]
 primary_service = "app"
 project_name = "acme-web"
-compose_file = "compose.yml"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [[containers.web.host_processes]]
 name = "front"
@@ -597,11 +601,14 @@ domain = "switch.test"
 "#,
             )
             .expect("write manifest");
-            fs::write(
-                repo_root.join("compose.yml"),
-                "services:\n  app:\n    image: alpine:latest\n",
-            )
-            .expect("write compose");
+            for fragment in ["stack-app", "web-app"] {
+                effigy_test_support::catalog::write_catalog_service(
+                    &repo_root,
+                    fragment,
+                    "image: alpine:latest\n",
+                )
+                .expect("fixture service");
+            }
 
             let bin = parent.join("bin");
             fs::create_dir_all(&bin).expect("mkdir bin");
@@ -660,7 +667,7 @@ domain = "switch.test"
         }
 
         fn policy(&self, name: &str) -> EffectiveContainerPolicy {
-            crate::runner::test_support::load_fixture_policy(&self.repo_root, Some(name))
+            effigy_containers::load_container_policy(&self.repo_root, Some(name))
                 .expect("fixture policy")
         }
 
@@ -709,9 +716,10 @@ domain = "switch.test"
         };
         for case in ["owned", "live", "foreign"] {
             let fixture = RouteFixture::new();
-            fs::write(
-                fixture.repo_root.join("compose.yml"),
-                "services:\n  app:\n    image: alpine:latest\n    ports: ['8100:80']\n",
+            effigy_test_support::catalog::write_catalog_service(
+                &fixture.repo_root,
+                "stack-app",
+                "image: alpine:latest\nports: ['8100:80']\n",
             )
             .unwrap();
             let policy = fixture.policy("stack");
@@ -824,13 +832,13 @@ shared = true
             ));
         }
         fs::write(fixture.repo_root.join("effigy.toml"), manifest).unwrap();
-        let stack = crate::runner::test_support::load_fixture_policy_for_creation(
+        let stack = effigy_containers::load_container_policy_for_creation(
             &fixture.repo_root,
             Some("stack"),
         )
         .unwrap()
         .0;
-        let hybrid = crate::runner::test_support::load_fixture_policy_for_creation(
+        let hybrid = effigy_containers::load_container_policy_for_creation(
             &fixture.repo_root,
             Some("hybrid"),
         )

@@ -31,9 +31,10 @@ def prove(pinned):
         (checkout / "effigy.toml").write_text('''[containers]
     default="one"
     [containers.one]
-    compose_file="compose.yml"
     primary_service="app"
     working_dir="/workspace"
+    [containers.one.services.app]
+    catalog="one-app"
     [containers.one.host]
     mounts=["./:/workspace"]
     [systems]
@@ -46,7 +47,10 @@ def prove(pinned):
     run="true"
     run_in="container"
     ''')
-        (checkout / "compose.yml").write_text("services:\n  app:\n    image: example\n    volumes: ['./:/workspace']\n")
+        fragment = checkout / "infra/dev/catalog/one-app"
+        fragment.mkdir(parents=True)
+        (fragment / "service.toml").write_text('[service]\nname = "one-app"\ndescription = "Sentinel fixture service."\n')
+        (fragment / "compose.fragment.yml").write_text("services:\n  {{ service_name }}:\n    image: example\n    volumes:\n      - '{{ repo_root }}:/workspace'\n")
         for name in ["docker", "colima"]:
             executable = programs / name
             executable.write_text('''#!/bin/sh

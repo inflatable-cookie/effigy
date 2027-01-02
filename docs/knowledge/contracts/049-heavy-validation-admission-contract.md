@@ -299,14 +299,23 @@ row. Durable runs journal their lifecycle (contract 052 §3.1).
   `--follow` drains to the final outcome and exits with the run's result.
   JSON keeps `effigy.run.logs.v1`, base64 data and each `next_offset`.
   Foreground runs have no retained log; the command reports that explicitly.
-- **`effigy run stop <run> [--wait-ms MS]`.** Durable runs keep the journal's
-  generation-fenced Stop, verified holder signal and interrupted-settle path.
-  Foreground runs permit only a freshly verified live-owner stop; stale gate
-  bytes or discovered residue grant no signalling authority. A foreground run
-  whose owner is verifiably gone signals nothing: the command waits for that
-  run's own guard to settle and reports the row it wrote (else that no outcome
-  was recorded). An owner that cannot be verified is refused. Stop cannot
-  resurrect a vanished foreground record or signal its old group by number.
+- **`effigy run stop <run> [--wait-ms MS] [--abandon-pipe-holders]`.** Durable
+  runs keep the journal's generation-fenced Stop, verified holder signal and
+  interrupted-settle path. Foreground runs permit only a freshly verified
+  live-owner stop; stale gate bytes or discovered residue grant no signalling
+  authority. A foreground run whose owner is verifiably gone signals nothing:
+  the command waits for that run's own guard to settle and reports the row it
+  wrote (else that no outcome was recorded). On a parked run, `run stop`
+  rechecks its recorded process groups and, when they are proven empty, clears
+  a dead sentinel's snapshot or asks a live sentinel to drop custody (an
+  escaped process still holding the watch pipe requires
+  `--abandon-pipe-holders`, and is never signalled). On a `closed` +
+  `incomplete` run with leftover residue, `run stop` verifies every recorded
+  process and process group is dead and records `residue_ack` (signalling
+  nothing). When anything is still alive or cannot be proven dead, `run stop`
+  refuses and names what remains. Stop cannot resurrect a vanished foreground
+  record or signal its old group by number. `run release` and `run acknowledge`
+  are removed and direct callers to `run stop`.
 
 `--run-id` captures a single workload’s output unless both stdout and stderr
 are terminals. A built-in `test` run owns suite child runs rather than one

@@ -24,9 +24,8 @@ pub fn catalog_resolver(repo_root: Option<&Path>) -> Result<CatalogResolver, Con
     };
     let project = repo_root.join(PROJECT_LOCAL_CATALOG_DIR);
     let roots = effigy_manifest::catalog_source_roots(&repo_root.join(TASK_MANIFEST_FILE))?;
-    let mut resolver = CatalogResolver::new(project.is_dir().then_some(project))
-        .with_overlay(crate::policy::compose_file::overlay_for(repo_root))
-        .with_bundle_catalog(roots.bundle);
+    let mut resolver =
+        CatalogResolver::new(project.is_dir().then_some(project)).with_bundle_catalog(roots.bundle);
     for (name, root) in roots.declared {
         resolver = resolver.with_declared_source(&name, root)?;
     }

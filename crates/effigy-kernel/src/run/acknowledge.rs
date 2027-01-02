@@ -34,7 +34,7 @@ struct StoredRunRow {
     sentinel_identity: Option<ProcessIdentity>,
 }
 
-enum IdentityLiveness {
+pub(crate) enum IdentityLiveness {
     Dead,
     Live(u32),
     Unproven(String),
@@ -141,13 +141,13 @@ pub fn acknowledge_residue(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(RunError::refused(format!(
-            "run {id} still has live process(es) (pids {named}); `effigy run acknowledge {id}` \
-             signals nothing. Stop those processes through their own owner, then retry"
+            "run {id} still has live process(es) (pids {named}); `effigy run stop {id}` \
+             signals nothing when clearing residue. Stop those processes through their own owner, then retry"
         )));
     }
     if !unproven.is_empty() {
         return Err(RunError::unavailable(format!(
-            "run {id}: process liveness could not be verified ({}); `effigy run acknowledge {id}` signals nothing",
+            "run {id}: process liveness could not be verified ({}); `effigy run stop {id}` signals nothing when clearing residue",
             unproven.join("; ")
         )));
     }
@@ -314,7 +314,7 @@ fn group_in_this_boot(
     }
 }
 
-fn check_identity(identity: &ProcessIdentity) -> IdentityLiveness {
+pub(crate) fn check_identity(identity: &ProcessIdentity) -> IdentityLiveness {
     if identity.pid == 0 || identity.pid > i32::MAX as u32 {
         return IdentityLiveness::Unproven(format!("invalid pid {}", identity.pid));
     }
@@ -571,10 +571,7 @@ mod tests {
         }
         .to_string();
         assert!(
-            msg.contains(&format!(
-                "effigy run acknowledge {}",
-                super::super::tests::id(1)
-            )),
+            msg.contains(&format!("effigy run stop {}", super::super::tests::id(1))),
             "{msg}"
         );
         assert!(!msg.contains("stop what holds it"), "{msg}");

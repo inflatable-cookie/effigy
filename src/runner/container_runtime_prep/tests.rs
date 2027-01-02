@@ -1097,14 +1097,11 @@ fn activation_returns_the_published_snapshot_for_its_exec_caller() {
     let home = owner.path().join("home/.effigy");
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
-    fs::write(repo.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\ncompose_file='compose.yml'\nprimary_service='app'\n").unwrap();
-    fs::write(
-        repo.join("compose.yml"),
-        "services:\n  app:\n    image: original\n",
-    )
-    .unwrap();
+    fs::write(repo.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='app'\n[containers.web.services.app]\ncatalog='web-app'\n").unwrap();
+    effigy_test_support::catalog::write_catalog_service(&repo, "web-app", "image: original\n")
+        .unwrap();
     effigy_containers::with_test_effigy_home(&home, || {
-        let observed = crate::runner::test_support::load_fixture_policy(&repo, None).unwrap();
+        let observed = effigy_containers::load_container_policy(&repo, None).unwrap();
         let prepared = effigy_containers::policy::render::prepare_resolved(&observed).unwrap();
         let plan = runtime_activation_plan_from_request(
             &repo,
@@ -1124,8 +1121,7 @@ fn activation_returns_the_published_snapshot_for_its_exec_caller() {
             |_, policy, _, _, _, _| {
                 effigy_containers::policy::render::verify(policy).unwrap();
                 // Editing the resolved source after activation must not replace
-                // the caller's snapshot. The migration wrote the fragment the
-                // declaration now resolves through.
+                // the caller's snapshot.
                 fs::write(
                     repo.join("infra/dev/catalog/web-app/compose.fragment.yml"),
                     "services:\n  {{ service_name }}:\n    image: changed\n",
@@ -1147,7 +1143,7 @@ fn activation_returns_the_published_snapshot_for_its_exec_caller() {
             .contains("original"));
         assert_ne!(
             caller.render.as_ref().unwrap().closure.digest(),
-            crate::runner::test_support::load_fixture_policy(&repo, None)
+            effigy_containers::load_container_policy(&repo, None)
                 .unwrap()
                 .render
                 .unwrap()
@@ -1266,17 +1262,13 @@ fn non_bringup_routes_reuse_render_and_skip_held_reconcile_on_running_stack() {
     fs::create_dir_all(&repo).expect("mkdir repo");
     fs::create_dir_all(&bin).expect("mkdir bin");
     fs::create_dir_all(&home).expect("mkdir home");
-    fs::write(
-        repo.join("compose.yml"),
-        "services:\n  app:\n    image: busybox\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(&repo, "web-app", "image: busybox\n")
+        .expect("fixture service");
     fs::write(
         repo.join("effigy.toml"),
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nproject_name = \"demo-web\"\nworking_dir = \"/workspace\"\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"app\"\nproject_name = \"demo-web\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
     )
     .expect("write manifest");
-    crate::runner::test_support::migrate_declared_compose_files(&repo);
 
     let docker_log = root.join("docker-calls");
     let docker = bin.join("docker");

@@ -114,7 +114,6 @@ pub fn load_task_manifest_with_inspection(
             error,
         })?;
     manifest.validate(manifest_path)?;
-    crate::retired_notice::emit(manifest_path, &manifest.retired_config);
     for field in &manifest.unknown_task_fields {
         crate::retired_notice::warn(format!(
             "[warning] {}: unknown field '{}' in [{}] (ignored; upgrade Effigy or check spelling)",
@@ -291,7 +290,6 @@ fn load_composed_value(
             current_sources: &mut composed.source_map,
             root_manifest_path: manifest_path,
         })?;
-        composed.retired_config.merge(child.retired_config);
         for path in child.extend_paths {
             if !composed.extend_paths.contains(&path) {
                 composed.extend_paths.push(path);
@@ -1350,14 +1348,6 @@ paths = ["b"]
         let loaded = load_task_manifest_with_inspection(&root).expect("load");
         let domains = array_strings(&loaded.effective_value, "isolation.paths");
         assert_eq!(domains, vec!["b".to_owned()]);
-        assert!(
-            loaded
-                .manifest
-                .retired_config
-                .notice(&loaded.manifest_path)
-                .is_none(),
-            "the auto-discovered local overlay is not retired config"
-        );
         // Auto-discovered include shows up in the include graph.
         assert_eq!(loaded.include_graph.len(), 1);
         assert_eq!(
@@ -1723,15 +1713,6 @@ paths = ["overlay"]
                 .schema_index
                 .as_deref(),
             Some("index.json")
-        );
-        assert!(
-            loaded
-                .manifest
-                .retired_config
-                .notice(&loaded.manifest_path)
-                .is_none(),
-            "canonical forms stay silent: {:?}",
-            loaded.manifest.retired_config.statements()
         );
     }
 }

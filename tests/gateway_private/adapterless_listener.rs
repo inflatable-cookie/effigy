@@ -134,19 +134,19 @@ pub(super) fn adapterless_environment(root: &Path, profile: &str, manifest_tail:
     init_fixture_checkout(
         &checkout,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Adapterless Listener Fixture",
         "adapterless@example.invalid",
     );
     fs::write(
         checkout.join("effigy.toml"),
         format!(
-            "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n{manifest_tail}",
+            "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n{manifest_tail}",
             toml_quote(profile)
         ),
     )
     .expect("write adapterless manifest");
-    crate::compose_migration::migrate_declared(&checkout);
+    effigy_test_support::catalog::write_catalog_service(&checkout, "web-app", "image: fixture\n")
+        .expect("fixture service");
     checkout
 }
 

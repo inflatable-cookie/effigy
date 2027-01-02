@@ -802,7 +802,7 @@ qa = { visibility = "public", group = "Validation", description = "Built-in test
   { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(run_control_cli::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
 ] }
 "test:fixtures:hygiene:container-policy" = { durable = true, visibility = "internal", run = [
-  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy-containers -E 'test(backend::tests::) | test(policy::compose_file::tests::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy-containers -E 'test(backend::tests::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
 ] }
 
 "test:fixtures:hygiene:gateway-failure" = { durable = true, visibility = "internal", admission = "heavy", run = [

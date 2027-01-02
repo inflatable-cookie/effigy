@@ -23,9 +23,7 @@ choose and `[]` for a list item.
 | `contracts` | table ([ContractsConfig](#contractsconfig)) | The project's own JSON contract paths. |
 | `data` | table ([DataConfig](#dataconfig)) | Named database targets for data commands. |
 | `defer` | table ([Defer](#defer)) | Where selectors this catalog does not define are sent. |
-| `demos` | any value | Retired. Removed in v0.15. Loads and is ignored. |
 | `deploy` | table | Raw `[deploy...]` tables retained for compatibility; `[deploy.model]` is read only for dev route ownership. |
-| `distribution` | any value | Retired. Removed in v0.15. Loads and is ignored. |
 | `docs_policy` | table ([DocsPolicyConfig](#docspolicyconfig)) | Documentation indexes and cross-repository sharing. |
 | `env` | table of (string or list of table of string) | Reusable env entries for run-array directives (`{ env = "<name>" }` or `{ env = "<catalog-path>/<name>" }`). Missing named entries fall back to process env, then `<catalog-root>/.env`. |
 | `env_schema` | table ([EnvSchemaConfig](#envschemaconfig)) | Env schema resolution for task environments. |
@@ -36,7 +34,6 @@ choose and `[]` for a list item.
 | `release` | table ([ReleaseConfig](#releaseconfig)) | Release identities, gates, artifacts and targets. |
 | `scan` | table ([ScanConfig](#scanconfig)) | Built-in repository scanners. |
 | `secrets` | table ([SecretsConfig](#secretsconfig)) | Declared secrets and the backend that holds them. |
-| `shell` | any value | Retired. Removed in v0.15. Loads and is ignored. |
 | `sources` | table of table ([PinnedSourceConfig](#pinnedsourceconfig)) | Pinned extra sources acquired beside this checkout (contract 020). Declared as `[sources.<name>]`; replaces the removed `[bootstrap].children`. |
 | `systems` | table ([SystemsConfig](#systemsconfig)) | Systems and the workspaces tasks run in. |
 | `task_defaults` | table ([TaskDefaultsConfig](#taskdefaultsconfig)) | Optional defaults applied to tasks defined in this manifest only. |
@@ -73,7 +70,6 @@ At `catalog`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `alias` | string | Catalog alias used as the selector prefix for this catalog. |
-| `graph` | any value | Retired. Removed in v0.15. Loads and is ignored. |
 | `members` | table of string | Child catalogs included as workspace members. |
 | `sources` | table of table ([CatalogSourceConfig](#catalogsourceconfig)) | External catalog sources acquired beside this checkout. |
 
@@ -124,7 +120,7 @@ At `docs_policy`.
 | `graph` | any value | Retired. Retired in v0.16 (delivery D1): the repository-defined documentation graph. Accepted only so an older manifest still loads; nothing reads it and validation names it once so the owner can delete the table. Default `false`. |
 | `indexes` | table of table ([DocsPolicyIndexConfig](#docspolicyindexconfig)) | Repository-owned docs indexes an agent reads first. |
 | `next_actions` | table of table ([DocsPolicyNextActionConfig](#docspolicynextactionconfig)) | Next-action policy tables. |
-| `sources` | any value | Retired. Removed in v0.16. Loads and is ignored. |
+| `sources` | any value | Retired. Removed in v0.16: the cross-repository docs profile. Accepted only so an older manifest still loads; nothing reads it and validation names it once so the owner can delete the table. Default `false`. |
 
 ## EnvSchemaConfig
 
@@ -202,16 +198,8 @@ At `scan`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `attention_markers` | any value | Retired. `[scan.attention_markers]` is ignored; search markers with `rg -n 'TODO\|FIXME' <path>` instead |
-| `boundary_violations` | any value | Retired. `[scan.boundary_violations]` is ignored; the graph-backed boundary layers are gone and have no replacement |
-| `comment_ratio` | any value | Retired. `[scan.comment_ratio]` is ignored; the scanner was removed and has no replacement |
-| `dead_code` | any value | Retired. `[scan.dead_code]` is ignored; the graph-backed scanner is gone and has no replacement |
 | `duplicate_blocks` | table ([DuplicateBlocksConfig](#duplicateblocksconfig)) | Duplicate-block scanner thresholds use normalized code-only line spans. |
-| `generated_assets` | any value | Retired. `[scan.generated_assets]` is ignored; keep bulky generated output out of versioned paths with `.gitignore` |
-| `generated_in_src` | any value | Retired. `[scan.generated_in_src]` is ignored; keep generated output outside source trees |
 | `god_files` | table ([GodFilesConfig](#godfilesconfig)) | Oversized code-file scanner thresholds use code-only lines. |
-| `stale_suppressions` | any value | Retired. `[scan.stale_suppressions]` is ignored; let each tool report its own unused suppressions |
-| `validation_gaps` | any value | Retired. `[scan.validation_gaps]` is ignored; use `effigy test --plan` to choose tests for changed files |
 
 ## SecretsConfig
 
@@ -441,7 +429,6 @@ One named container environment.
 | --- | --- | --- |
 | `aliases` | table of (string or table ([ContainerExecAliasTableConfig](#containerexecaliastableconfig))) | Named exec aliases for this container environment. |
 | `checkout_scoped_identity` | boolean | Own one Compose identity per checkout even when the checkout keeps primary-checkout behaviour. The identity's suffix is derived from the canonical checkout path, so two primary checkouts on one host never share this environment's project while repeated commands in one checkout reuse it. Runtime-scoped checkouts keep their generation token. Contradicts `share_runtime_identity`. Default `false`. |
-| `compose_file` | string | Compose file for a direct Compose environment, relative to the repository root. |
 | `data` | table ([ContainerDataConfig](#containerdataconfig)) | Data service media configuration. |
 | `data_from` | string | Borrow this environment's service data volumes from another environment: services present in both environments with the same catalog entry mount the target environment's named volumes, so the two environments see one database per checkout. Validated at manifest load; see `TaskManifest::validate`. |
 | `dns` | table ([ContainerDnsConfig](#containerdnsconfig)) | DNS routes published for this environment. |

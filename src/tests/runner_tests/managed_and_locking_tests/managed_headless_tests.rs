@@ -230,20 +230,16 @@ default = "web"
 [containers.web]
 driver = "colima"
 startup = "detached"
-compose_file = "docker-compose.yml"
 project_name = "demo-web-dev"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     );
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write docker compose");
-    // The manifest predates the `compose_file` retirement; migrate it once to
-    // the project catalog fragments a migrated consumer's checkout has.
-    crate::runner::test_support::migrate_declared_compose_files(&root);
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
     let root_for_thread = root.clone();
     let run = std::thread::spawn(move || run_dev(&root_for_thread, &["--headless"]));
     let status = wait_for_dev(&root, &["status"], "api          running");
@@ -324,10 +320,12 @@ default = "web"
 [containers.web]
 driver = "colima"
 startup = "detached"
-compose_file = "docker-compose.yml"
 project_name = "plain-env-dev"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [[containers.web.host_processes]]
 name = "api"
@@ -349,14 +347,8 @@ WORKER_PID_FILE = {worker_pid}
             worker_pid = toml_quote(&worker_pid.display().to_string()),
         ),
     );
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write docker compose");
-    // The manifest predates the `compose_file` retirement; migrate it once to
-    // the project catalog fragments a migrated consumer's checkout has.
-    crate::runner::test_support::migrate_declared_compose_files(root);
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 }
 
 /// A container environment's machine store lives beside the fixture, never
@@ -488,19 +480,17 @@ fn managed_secret_named_exec_verifies_ownership_and_forwards_only_names() {
         r#"[containers]
 default = "web"
 [containers.web]
-compose_file = "compose.yaml"
 project_name = "private-secret-proof"
 primary_service = "app"
 working_dir = "/workspace"
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     );
-    fs::write(
-        root.join("compose.yaml"),
-        "services:\n  app:\n    image: alpine\n",
-    )
-    .unwrap();
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine\n")
+        .unwrap();
     let _runtime = install_fake_container_runtime(&root);
-    let policy = crate::runner::test_support::load_fixture_policy(&root, None).unwrap();
+    let policy = effigy_containers::load_container_policy(&root, None).unwrap();
     let value = "named-secret-'quoted'\nwith newline\n";
     let script = format!(
         "set +x\nexport DATABASE_URL={}\n",

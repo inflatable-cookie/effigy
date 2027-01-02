@@ -188,11 +188,6 @@ impl<'a> Case<'a> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
             .expect("executable wrapper");
-        fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: alpine\n  db:\n    image: alpine\n",
-        )
-        .expect("compose");
         let mut manifest = String::from(
             "[tasks.serve]\nmode = \"tui\"\nworkspace = \"app\"\ncontainer_lifecycle = true\nconcurrent = [\n  { role = \"lifecycle\", start = 1 },\n",
         );
@@ -219,7 +214,7 @@ impl<'a> Case<'a> {
         }
         manifest.push_str("[systems]\ndefault = \"dev\"\n[systems.dev]\ndefault_workspace = \"app\"\n[systems.dev.workspaces.app]\ncontainer = \"stack\"\n[containers]\ndefault = \"stack\"\n");
         for environment in ["stack", "other"] {
-            manifest.push_str(&format!("[containers.{environment}]\ndriver = \"colima\"\nstartup = \"detached\"\nprofile = \"matrix\"\ncompose_file = \"compose.yml\"\nproject_name = \"matrix-{environment}\"\nprimary_service = \"app\"\nworking_dir = {}\n[containers.{environment}.host]\nports = [\"{port}:8080\"]\n[containers.{environment}.dns]\nroutes = [{{ domain = \"{domain}\", tls = false, service = \"app\", port = {port} }}]\n[containers.{environment}.lifecycle]\non_task_exit = \"stop\"\ndetach_timeout_secs = 1\n", toml_quote(&root.display().to_string())));
+            manifest.push_str(&format!("[containers.{environment}]\ndriver = \"colima\"\nstartup = \"detached\"\nprofile = \"matrix\"\nproject_name = \"matrix-{environment}\"\nprimary_service = \"app\"\nworking_dir = {}\n[containers.{environment}.services.app]\ncatalog = \"{environment}-app\"\n[containers.{environment}.services.db]\ncatalog = \"{environment}-db\"\n[containers.{environment}.host]\nports = [\"{port}:8080\"]\n[containers.{environment}.dns]\nroutes = [{{ domain = \"{domain}\", tls = false, service = \"app\", port = {port} }}]\n[containers.{environment}.lifecycle]\non_task_exit = \"stop\"\ndetach_timeout_secs = 1\n", toml_quote(&root.display().to_string())));
             let project = format!("matrix-{environment}");
             let mut rows = String::new();
             let ids = if environment == "stack" {
@@ -255,7 +250,20 @@ impl<'a> Case<'a> {
             fs::write(state.join(format!("ps-{project}.txt")), rows).expect("owned inventory");
         }
         fs::write(root.join("effigy.toml"), manifest).expect("manifest");
-        crate::compose_migration::migrate_declared(&root);
+        for environment in ["stack", "other"] {
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                &format!("{environment}-app"),
+                &format!("image: alpine\nports:\n  - \"{port}:8080\"\n"),
+            )
+            .expect("fixture service");
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                &format!("{environment}-db"),
+                "image: alpine\n",
+            )
+            .expect("fixture service");
+        }
         fs::write(root.join("volume-data"), "retained matrix data").expect("volume sentinel");
         fs::write(root.join("matrix-adapter.pl"), ADAPTER).expect("private adapter");
         Self {

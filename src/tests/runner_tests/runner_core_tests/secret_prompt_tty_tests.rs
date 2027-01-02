@@ -252,7 +252,7 @@ fn running_workspace_prepare_pty_helper() {
     }
     let root = PathBuf::from(std::env::var(FIXTURE_ROOT).expect("the fixture root"));
     effigy_ui::steps::configure(effigy_ui::steps::StepMode::Spinner);
-    let prepared = crate::runner::test_support::load_fixture_policy(&root, Some("web"));
+    let prepared = effigy_containers::load_container_policy(&root, Some("web"));
     let policy = match prepared {
         Ok(policy) => policy,
         Err(error) => {
@@ -611,18 +611,17 @@ targets = ["containers"]
 default = "web"
 
 [containers.web]
-compose_file = "docker-compose.yml"
 primary_service = "app"
 project_name = "pty-prep"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write the fixture manifest");
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write the fixture compose file");
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 
     // A vault with no local-dev key: this run is not a `dev` session, and its
     // required key has to be asked for.

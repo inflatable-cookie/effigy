@@ -29,30 +29,27 @@ working_dir = "/workspace-root/workspace-app-reference"
 mounts = ["../platform"]
 
 [containers.stack]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
+
+[containers.stack.services.workspace]
+catalog = "stack-workspace"
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        r#"
-services:
-  workspace:
-    image: "node:22"
-    volumes:
-      - ../../../:/workspace-root
-      - stack-cache:/cache
-      - stack-node-modules:/workspace-root/workspace-app-reference/acme-client/node_modules
-      - /tmp/host-path:/workspace-root/host-cache
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "stack-workspace",
+        r#"image: "node:22"
 volumes:
-  stack-cache:
-  stack-node-modules:
+  - "{{ repo_root }}/..:/workspace-root"
+  - "{{ project_name }}-stack-cache:/cache"
+  - "{{ project_name }}-stack-node-modules:/workspace-root/workspace-app-reference/acme-client/node_modules"
+  - /tmp/host-path:/workspace-root/host-cache
 "#,
     )
-    .expect("compose");
+    .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let targets = load_workspace_ownership_targets(&policy).expect("targets");
 
     assert!(targets.iter().any(|value| value == "/home/dev"));
@@ -78,23 +75,25 @@ fn load_all_container_policies_returns_every_declared_environment() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 
+[containers.web.services.app]
+catalog = "web-app"
+
 [containers.worker]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "jobs"
+
+[containers.worker.services.jobs]
+catalog = "worker-jobs"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    for fragment in ["web-app", "worker-jobs"] {
+        effigy_test_support::catalog::write_catalog_service(&root, fragment, "image: example\n")
+            .expect("fixture service");
+    }
 
-    let policies = crate::tests::fixture_all_policies(&root).expect("policies");
+    let policies = crate::load_all_container_policies(&root).expect("policies");
     assert_eq!(policies.len(), 2);
     assert_eq!(policies[0].name, "web");
     assert_eq!(policies[1].name, "worker");
@@ -139,19 +138,17 @@ fn status_report_shows_an_unhealthy_services_last_check_output() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let health = ContainerServiceHealth {
         status: "unhealthy".to_owned(),
         failing_streak: 12,
@@ -270,19 +267,17 @@ fn status_report_renders_shared_services_and_media_mounts() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let mut policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let mut policy = crate::load_container_policy(&root, None).expect("policy");
     policy.shared_services = vec![SharedServiceBinding {
         service_name: "db".to_owned(),
         catalog: "mariadb".to_owned(),
@@ -338,7 +333,7 @@ working_subdir = "managed-volumes"
     )
     .expect("write manifest");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
 
     // The workspace catalog declares exactly two managed volumes; their
     // names embed a hash of the fixture path, so the set is pinned on the
@@ -416,7 +411,7 @@ catalog = "mariadb"
     )
     .expect("write manifest");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
 
     assert_eq!(
         policy.declared_media_mounts,
@@ -477,7 +472,7 @@ catalog = "mariadb"
     )
     .expect("write manifest");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
 
     let expected = format!(
         "{}:/var/www/mortcalc",
@@ -501,19 +496,17 @@ fn reset_report_renders_keep_data_volume_actions() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let report = crate::reset_report(
         &policy,
         true,
@@ -553,19 +546,17 @@ fn data_list_report_renders_volume_inventory_and_unavailable_metadata() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let report = data_list_report(
         &policy,
         false,
@@ -846,19 +837,17 @@ fn data_transfer_report_renders_export_contract() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let report = data_transfer_report(
         &policy,
         ContainerDataTransferAction::Export,
@@ -889,19 +878,17 @@ fn status_report_prefers_runtime_services_over_compose_ps_text() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let services = vec![ContainerStatusService {
         name: "app".to_owned(),
         container_name: "demo-app-1".to_owned(),
@@ -938,19 +925,17 @@ fn status_report_renders_exited_owned_services() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let services = vec![ContainerStatusService {
         name: "postgres".to_owned(),
         container_name: "demo-postgres-1".to_owned(),
@@ -990,19 +975,17 @@ fn status_report_includes_primary_service_exec_ready_state() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let report = status_report(&policy, "containerd", true, None, Some(false), &[], None);
 
     assert_eq!(report.json["primary_service_exec_ready"], false);
@@ -1021,19 +1004,17 @@ fn status_report_emits_an_empty_services_array_when_the_runtime_is_stopped() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let report = status_report(&policy, "containerd", false, None, None, &[], None);
 
     assert_eq!(report.json["runtime_running"], false);

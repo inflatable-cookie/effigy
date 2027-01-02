@@ -1,5 +1,4 @@
 pub mod barge_lease;
-pub mod compose_file;
 pub mod data_from;
 pub mod host_alias;
 pub(crate) mod host_ports;

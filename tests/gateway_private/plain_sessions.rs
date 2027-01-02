@@ -25,9 +25,6 @@ fn container_up_waits_for_slow_service_health_before_host_processes() {
     init_fixture_checkout(
         &checkout,
         "web",
-        Some(
-            "services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48091:80\"\n    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 1s\n",
-        ),
         "Slow Health Fixture",
         "slow-health-fixture@example.invalid",
     );
@@ -39,14 +36,19 @@ fn container_up_waits_for_slow_service_health_before_host_processes() {
     let healthy_marker = stand.path().join("service-healthy");
     let manifest = format!(
         "[containers]\ndefault = \"web\"\n\n\
-[containers.web]\ndriver = \"colima\"\nprofile = \"slow-health\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[containers.web]\ndriver = \"colima\"\nprofile = \"slow-health\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n\
 [[containers.web.host_processes]]\nname = \"worker\"\nrun = {}\nrestart = \"never\"\n\n\
 [containers.web.host_processes.env]\nHOST_PROCESS_START_FILE = {}\n",
         toml_quote("printf started > \"$HOST_PROCESS_START_FILE\"; exec /bin/sleep 20"),
         toml_quote(&started_marker.display().to_string()),
     );
     fs::write(checkout.join("effigy.toml"), manifest).expect("write slow-health manifest");
-    crate::compose_migration::migrate_declared(&checkout);
+    effigy_test_support::catalog::write_catalog_service(
+        &checkout,
+        "web-app",
+        "image: fixture\nports:\n  - \"48091:80\"\nhealthcheck:\n  test: [\"CMD\", \"true\"]\n  interval: 1s\n",
+    )
+    .expect("fixture service");
 
     let mut cleanup = stand.container_cleanup(vec![checkout.clone()]);
 
@@ -135,9 +137,6 @@ impl PlainEnvironmentFixture {
         init_fixture_checkout(
             &checkout,
             "web",
-            Some(
-                "services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48092:80\"\n",
-            ),
             "Plain Environment Fixture",
             "plain-environment-fixture@example.invalid",
         );
@@ -154,7 +153,7 @@ impl PlainEnvironmentFixture {
 [systems.dev]\ndefault_workspace = \"app\"\n\n\
 [systems.dev.workspaces.app]\ncontainer = \"web\"\nworking_dir = \"/workspace\"\n\n\
 [containers]\ndefault = \"web\"\n\n\
-[containers.web]\ndriver = \"colima\"\nprofile = \"plain-environment\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[containers.web]\ndriver = \"colima\"\nprofile = \"plain-environment\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n\
 [[containers.web.host_processes]]\nname = \"api\"\nrun = {api_run}\nrestart = \"never\"\n\n\
 [containers.web.host_processes.env]\nAPI_PID_FILE = {api_pid}\n\n\
 [[containers.web.host_processes]]\nname = \"worker\"\nrun = {worker_run}\nrestart = \"never\"\n\n\
@@ -165,7 +164,12 @@ impl PlainEnvironmentFixture {
             worker_pid = toml_quote(&worker_pid.display().to_string()),
         );
         fs::write(checkout.join("effigy.toml"), manifest).expect("write session manifest");
-        crate::compose_migration::migrate_declared(&checkout);
+        effigy_test_support::catalog::write_catalog_service(
+            &checkout,
+            "web-app",
+            "image: fixture\nports:\n  - \"48092:80\"\n",
+        )
+        .expect("fixture service");
         Self {
             checkout,
             docker_log: stand.docker_log.clone(),

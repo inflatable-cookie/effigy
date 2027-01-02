@@ -344,7 +344,7 @@ impl std::fmt::Display for ContainerPolicyError {
             Self::TaskInvocation(message) => write!(f, "{message}"),
             Self::PredecessorUnsettled { run, effects } => write!(
                 f,
-                "container render: run {run} has {effects} unsettled effect(s) from incomplete cleanup; inspect with `effigy run status {run}` and acknowledge dead residue with `effigy run acknowledge {run}`"
+                "container render: run {run} has {effects} unsettled effect(s) from incomplete cleanup; inspect with `effigy run status {run}` and clear dead residue with `effigy run stop {run}`"
             ),
             Self::Read { path, error } => {
                 write!(f, "failed to read {}: {error}", path.display())

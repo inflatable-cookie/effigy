@@ -1020,8 +1020,24 @@ fn check_foreground_owner_loss(pin_held: bool, owner_end: OwnerEnd, followup: Pa
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                crate::supervise::park::request_release(&root, &run_text)
-                    .expect("empty recorded groups release");
+                // Plain stop refuses while an escaped process still holds the watch pipe.
+                assert!(matches!(
+                    crate::supervise::park::request_release(
+                        &root,
+                        &run_text,
+                        crate::supervise::park::PipePolicy::RefuseEscaped,
+                    ),
+                    Err(crate::supervise::park::ReleaseError::EscapedPipeHolder {
+                        legacy_snapshot: false,
+                        ..
+                    })
+                ));
+                crate::supervise::park::request_release(
+                    &root,
+                    &run_text,
+                    crate::supervise::park::PipePolicy::AbandonEscaped,
+                )
+                .expect("empty recorded groups release with explicit pipe-holder abandonment");
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while !guard.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));

@@ -145,7 +145,6 @@ version = "10.11"
             .environments
             .get("web")
             .expect("web container");
-        assert!(web.compose_file.is_none());
         assert_eq!(web.primary_service.as_deref(), Some("app"));
 
         let app = web.services.get("app").expect("app service");
@@ -267,31 +266,6 @@ enabled = true
     }
 
     #[test]
-    fn container_config_accepts_direct_compose_file() {
-        let parsed: ContainerWrapper = toml::from_str(
-            r#"
-[containers]
-default = "dev"
-
-[containers.dev]
-compose_file = "infra/dev/docker-compose.yml"
-primary_service = "app"
-"#,
-        )
-        .expect("parse containers");
-
-        let dev = parsed
-            .containers
-            .environments
-            .get("dev")
-            .expect("dev container");
-        assert_eq!(
-            dev.compose_file.as_deref(),
-            Some("infra/dev/docker-compose.yml")
-        );
-    }
-
-    #[test]
     fn container_config_accepts_exec_working_dir_and_aliases() {
         let parsed: ContainerWrapper = toml::from_str(
             r#"
@@ -299,7 +273,6 @@ primary_service = "app"
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "/var/www/html"
 
@@ -603,7 +576,6 @@ paths = ["node_modules", ".svelte-kit", "dist"]
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 
 [containers.web.dns]

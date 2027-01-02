@@ -596,42 +596,6 @@ fn container_render_contract_has_owned_inputs_and_requires_its_public_fields() {
 }
 
 #[test]
-fn container_migrate_contract_has_owned_compose_file_inputs_and_requires_its_fields() {
-    let repo = tempfile::tempdir().unwrap();
-    let mut fixtures = super::ContractFixtures::new(repo.path());
-    let args = super::expand_contract_fixture_tokens(
-        "effigy container migrate web --json --repo <fixture_container_migrate>",
-        &mut fixtures,
-    )
-    .unwrap();
-    let root = std::path::PathBuf::from(args.last().unwrap());
-    assert!(!root.starts_with(repo.path()));
-    assert!(std::fs::read_to_string(root.join("effigy.toml"))
-        .unwrap()
-        .contains("compose_file='compose.yml'"));
-    assert!(root.join("compose.yml").is_file());
-    let payload = json!({"schema":"effigy.container.migrate.v1", "schema_version":1,
-        "environment":"web", "compose_file":"compose.yml", "manifest":"effigy.toml",
-        "fragments":[], "render_unchanged":true});
-    let schema = repo_payload_schema("effigy.container.migrate.v1");
-    assert!(schema.validate(&payload).is_empty());
-    for key in [
-        "environment",
-        "compose_file",
-        "manifest",
-        "fragments",
-        "render_unchanged",
-    ] {
-        let mut incomplete = payload.clone();
-        incomplete.as_object_mut().unwrap().remove(key);
-        assert!(
-            !schema.validate(&incomplete).is_empty(),
-            "removing {key} must fail the payload schema"
-        );
-    }
-}
-
-#[test]
 fn release_platform_contract_fixture_is_a_ready_single_identity_release() {
     let repo = tempfile::tempdir().unwrap();
     let mut fixtures = super::ContractFixtures::new(repo.path());

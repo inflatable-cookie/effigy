@@ -11,7 +11,7 @@ const CONTAINER_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
     topic: "container",
     notices: text_lines![
         "`container render <NAME>` prints the exact immutable render, generation path and digest without writing files or contacting the container engine.",
-        "`compose_file` is retired: ordinary commands refuse it and name `container migrate <NAME>`, which writes its project catalog fragments under `infra/dev/catalog/` and replaces the key with `[containers.<NAME>.services]`; the render is unchanged.",
+        "`compose_file` was removed: a manifest that sets it is refused. Declare services under `[containers.<NAME>.services]` with project catalog fragments under `infra/dev/catalog/`; v0.21.0 is the last version whose `container migrate` converts a Compose file.",
         "Operate a manifest-defined local container environment by name, or the default environment when no name is given: `[containers].default`, else the `[systems].default` workspace container.",
         "`--system <NAME>` selects the environment through `[systems.<NAME>]`'s default workspace instead of naming its container.",
         "Host ports and repo-relative mounts are declared in `[containers.*.host]`. Leaving an interactive workspace or shell asks whether to bring the environment down (default yes).",
@@ -30,7 +30,6 @@ const CONTAINER_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
     ],
     usage: text_lines![
         "effigy container render [<NAME>] [--repo <PATH>] [--json]",
-        "effigy container migrate [<NAME>] [--repo <PATH>] [--json]",
         "effigy container up [--repo <PATH>] [--system <NAME>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]",
         "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]",
         "effigy container down [--repo <PATH>] [--system <NAME>] [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]] [--json]",
@@ -128,7 +127,6 @@ const CONTAINER_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "effigy container web shell --command \"php artisan tinker\"",
         "effigy container web reset --keep-data",
         "effigy container web reset",
-        "effigy container migrate linux-release",
         "effigy container hosts --json",
         "effigy container scope --json",
         "effigy container retire --yes",

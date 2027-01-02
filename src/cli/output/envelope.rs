@@ -112,7 +112,7 @@ fn build_json_envelope_success_with_binary(
     })
 }
 
-/// Retired v0.15 config this invocation read, as envelope warnings. JSON mode
+/// Manifest warnings this invocation collected, as envelope warnings. JSON mode
 /// keeps them out of stderr so machine readers get one parseable document.
 fn retired_config_warnings() -> serde_json::Value {
     serde_json::Value::Array(

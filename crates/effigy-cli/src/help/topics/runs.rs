@@ -14,17 +14,13 @@ const RUNS_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "`effigy --run-id <key> <task>` names a run with your own key. A repeat with the same key attaches to that run and exits with its result; it never starts a second run.",
         "A run reads by its run id or its key. A run started with `--run-id` logs each stream's output (redacted) unless both were terminals; other runs keep no log.",
         "`run logs --follow` ends when the run settles. Resume a lost follow with the byte offsets you already received; expired bytes are reported, never skipped.",
-        "`run stop` asks the run's owner to stop through the kernel journal; the owner stops the task's whole process group and settles the run.",
-        "`run release` re-inventories a parked sentinel's process group with the same membership the sentinel uses. An empty group asks that sentinel to drop its gates and record `released`; a live member is named and nothing is signalled.",
-        "`run acknowledge` verifies that a `closed` run with `incomplete` cleanup has no remaining live processes or groups and records `residue_ack` so subsequent runs on that owner can proceed. `doctor` reports leftover files from retired Compose environment delivery.",
+        "`run stop` asks a live run's owner to stop through the kernel journal, re-inventories a parked sentinel and asks it to drop custody when its recorded process groups are proven empty, and clears verified-dead `closed` + `incomplete` residue (`residue_ack`). When a process is still live or an escaped process still holds the run's watch pipe, `run stop` refuses without signalling it; pass `--abandon-pipe-holders` only to abandon an escaped pipe holder once recorded groups are empty. `doctor` reports leftover files from retired Compose environment delivery.",
     ],
     usage: text_lines![
         "effigy runs [--limit <N>] [--all] [--json]",
         "effigy run status <run> [--json]",
         "effigy run logs <run> [--follow] [--stdout-offset <N>] [--stderr-offset <N>] [--json]",
-        "effigy run stop <run> [--wait-ms <MS>] [--json]",
-        "effigy run release <run> [--wait-ms <MS>] [--json]",
-        "effigy run acknowledge <run> [--json]",
+        "effigy run stop <run> [--wait-ms <MS>] [--abandon-pipe-holders] [--json]",
         "effigy --run-id <key> <task> [task args]",
     ],
     leading_common_options: &[],
@@ -39,8 +35,7 @@ const RUNS_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "effigy run logs ci-1234 --follow",
         "effigy run logs ci-1234 --follow --stdout-offset 5120 --stderr-offset 96",
         "effigy run stop ci-1234",
-        "effigy run release ci-1234",
-        "effigy run acknowledge ci-1234",
+        "effigy run stop ci-1234 --abandon-pipe-holders",
     ],
 };
 
@@ -50,5 +45,6 @@ const RUNS_OPTIONS: &[(&str, &str)] = option_rows![
     "--follow" => "Keep reading until the run settles, then exit with its result",
     "--stdout-offset <N>" => "Resume stdout at this byte offset",
     "--stderr-offset <N>" => "Resume stderr at this byte offset",
-    "--wait-ms <MS>" => "How long `run stop` or `run release` waits for the sentinel to drop its gates (default 30000)",
+    "--wait-ms <MS>" => "How long `run stop` waits for the owner or sentinel to drop its gates (default 30000)",
+    "--abandon-pipe-holders" => "Let a parked sentinel drop custody when recorded groups are proven empty even if an escaped process still holds its watch pipe (never signals)",
 ];

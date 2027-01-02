@@ -77,18 +77,19 @@ impl Fixture {
 #[test]
 fn reset_publishes_fresh_and_changed_compose_and_keeps_sibling_files() {
     let f = Fixture::new();
-    fs::write(f.repo.join("effigy.toml"), "[containers]\ndefault='one'\n[containers.one]\ncompose_file='one.yml'\nprimary_service='app'\n[containers.two]\ncompose_file='two.yml'\nprimary_service='app'\n").unwrap();
-    fs::write(
-        f.repo.join("one.yml"),
-        "services:\n  app:\n    image: example:original\n",
+    fs::write(f.repo.join("effigy.toml"), "[containers]\ndefault='one'\n[containers.one]\nprimary_service='app'\n[containers.one.services.app]\ncatalog='one-app'\n[containers.two]\nprimary_service='app'\n[containers.two.services.app]\ncatalog='two-app'\n").unwrap();
+    effigy_test_support::catalog::write_catalog_service(
+        &f.repo,
+        "one-app",
+        "image: example:original\n",
     )
     .unwrap();
-    fs::write(
-        f.repo.join("two.yml"),
-        "services:\n  app:\n    image: example:sibling\n",
+    effigy_test_support::catalog::write_catalog_service(
+        &f.repo,
+        "two-app",
+        "image: example:sibling\n",
     )
     .unwrap();
-    crate::compose_migration::migrate_declared(&f.repo);
     f.run(&["container", "two", "down"]);
     let sibling = PathBuf::from(f.calls()[0]["files"][0].as_str().unwrap());
     let sibling_bytes = fs::read(&sibling).unwrap();
@@ -134,13 +135,9 @@ fn reset_does_not_mint_or_stop_an_uninitialized_scoped_checkout() {
         "[effigy]\nruntimeScope=ephemeral\n",
     )
     .unwrap();
-    fs::write(f.repo.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\ncompose_file='compose.yml'\nprimary_service='app'\n").unwrap();
-    fs::write(
-        f.repo.join("compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .unwrap();
-    crate::compose_migration::migrate_declared(&f.repo);
+    fs::write(f.repo.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='app'\n[containers.web.services.app]\ncatalog='web-app'\n").unwrap();
+    effigy_test_support::catalog::write_catalog_service(&f.repo, "web-app", "image: example\n")
+        .unwrap();
     f.run(&["container", "reset", "--wipe-data", "--yes"]);
     assert!(
         f.calls().is_empty(),

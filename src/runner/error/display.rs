@@ -227,7 +227,7 @@ pub(super) fn fmt_runner_error(
             }
             write!(
                 f,
-                "run {run} has {effects} unsettled effect(s) from incomplete cleanup\nnext: Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run acknowledge {run}`"
+                "run {run} has {effects} unsettled effect(s) from incomplete cleanup\nnext: Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run stop {run}`"
             )
         }
         RunnerError::AdmissionRefused { detail, .. }

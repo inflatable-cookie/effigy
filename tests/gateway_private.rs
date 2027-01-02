@@ -1,7 +1,5 @@
 #![allow(unused_imports)]
 
-#[path = "support/compose_migration.rs"]
-mod compose_migration;
 #[path = "support/scoped_env.rs"]
 mod env_test_support;
 #[path = "support/host_lifecycle.rs"]

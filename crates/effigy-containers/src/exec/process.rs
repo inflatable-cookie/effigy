@@ -2073,13 +2073,14 @@ print('detached output')
 print('detached diagnostic',file=sys.stderr)
 "#).expect("private detached CLI");
         let mut policy = crate::with_test_effigy_home(&fixture.path().join("home"), || {
-            fs::write(fixture.path().join("effigy.toml"),"[containers]\ndefault = \"web\"\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\n").expect("manifest");
-            fs::write(
-                fixture.path().join("compose.yml"),
-                "services:\n  app:\n    image: fixture.invalid/app\n",
+            fs::write(fixture.path().join("effigy.toml"),"[containers]\ndefault = \"web\"\n[containers.web]\nprimary_service = \"app\"\n[containers.web.services.app]\ncatalog = \"web-app\"\n").expect("manifest");
+            effigy_test_support::catalog::write_catalog_service(
+                fixture.path(),
+                "web-app",
+                "image: fixture.invalid/app\n",
             )
-            .expect("compose");
-            crate::tests::fixture_policy(fixture.path(), None).expect("private policy")
+            .expect("fixture service");
+            crate::load_container_policy(fixture.path(), None).expect("private policy")
         });
         policy.shared_services.clear();
         let logs_dir = fixture.path().join(".effigy/runtime/logs");

@@ -1736,7 +1736,7 @@ fn predecessor_unsettled_names_acknowledge_and_detached_failure_promotes_it() {
     };
     let display = error.to_string();
     assert!(
-        display.contains(&format!("effigy run acknowledge {run_id}")),
+        display.contains(&format!("effigy run stop {run_id}")),
         "{display}"
     );
     assert!(!display.contains("stop what holds it"), "{display}");
@@ -1744,7 +1744,7 @@ fn predecessor_unsettled_names_acknowledge_and_detached_failure_promotes_it() {
     assert!(
         human
             .next_action_text()
-            .is_some_and(|next| next.contains(&format!("effigy run acknowledge {run_id}"))),
+            .is_some_and(|next| next.contains(&format!("effigy run stop {run_id}"))),
         "{:?}",
         human.next_action_text()
     );
@@ -1760,7 +1760,7 @@ fn predecessor_unsettled_names_acknowledge_and_detached_failure_promotes_it() {
     );
     let rendered = wrapped.human_error().render_text();
     assert!(
-        rendered.contains(&format!("effigy run acknowledge {run_id}")),
+        rendered.contains(&format!("effigy run stop {run_id}")),
         "{rendered}"
     );
     assert!(!rendered.contains("stop what holds it"), "{rendered}");

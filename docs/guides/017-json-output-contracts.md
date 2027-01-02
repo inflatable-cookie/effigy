@@ -26,8 +26,8 @@ An explicit `--json` — global or command-local — is the machine contract, so
 always emits one `effigy.command.v1` document. That holds wherever the
 invocation runs: a plain shell, a task, a managed run, a container handoff or a
 host-process workload. The internal nested-invocation marker a parent sets
-(`EFFIGY_INTERNAL_SUPPRESS_HEADER`) hides the header and the retired-config
-notice only; it never changes the output schema, and a workload that inherited
+(`EFFIGY_INTERNAL_SUPPRESS_HEADER`) hides the header and stderr manifest
+warnings only; it never changes the output schema, and a workload that inherited
 the marker from its supervisor still reads the envelope.
 
 For QA groups, prefer the global form for automation: `effigy --json tasks
@@ -217,7 +217,7 @@ Payload examples guide: `026-json-payload-examples.md`
 - `effigy.container.retire-dead.v1` (`container retire --dead --json`)
 - `effigy.container-partial-activation.v2` (detached `container up` failure details)
 - `effigy.runs.v1` (`runs --json`)
-- `effigy.run.v1` (`run status|stop|release|acknowledge --json`)
+- `effigy.run.v1` (`run status|stop --json`)
 - `effigy.run.logs.v1` (`run logs --json`)
 - `effigy.admission.v1` (error details when a heavy run is not admitted)
 - `effigy.admission-request.v1` (the `EFFIGY_ADMISSION_REQUEST` hook input)

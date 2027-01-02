@@ -1937,14 +1937,26 @@ run = "sh -lc 'printf seeded > .effigy/local/db-seed.marker'"
     .expect("write generated data-seed manifest");
 }
 
-fn write_compose_file(root: &std::path::Path) {
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
+/// Project catalog fragment `<container>-app`: the fixture's one Compose
+/// service. `ports` are the `HOST:CONTAINER` mappings its `[host].ports`
+/// declare, which the service must publish.
+fn write_app_service(root: &std::path::Path, container: &str, ports: &[&str]) {
     fs::create_dir_all(root.join("app")).expect("mkdir app dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
+    let ports = if ports.is_empty() {
+        String::new()
+    } else {
+        let entries = ports
+            .iter()
+            .map(|port| format!("  - \"{port}\"\n"))
+            .collect::<String>();
+        format!("ports:\n{entries}")
+    };
+    effigy_test_support::catalog::write_catalog_service(
+        root,
+        &format!("{container}-app"),
+        &format!("image: alpine:3.20\ncommand: [\"sh\", \"-lc\", \"sleep 3600\"]\n{ports}"),
     )
-    .expect("write compose file");
+    .expect("fixture service");
 }
 
 /// `effigy --repo <root> <args>` for a managed run. Its children run through
@@ -1979,7 +1991,15 @@ fn write_container_fixture_with_task(
     include_task: bool,
     publish_host_ports: bool,
 ) {
-    write_compose_file(root);
+    write_app_service(
+        root,
+        "web",
+        if publish_host_ports {
+            &["8080:80", "3306:3306"]
+        } else {
+            &[]
+        },
+    );
 
     let host_ports = if publish_host_ports {
         r#"ports = ["8080:80", "3306:3306"]"#
@@ -2009,10 +2029,12 @@ default = "web"
 driver = "colima"
 startup = "attached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.lifecycle]
 on_task_exit = "stop"
@@ -2027,7 +2049,6 @@ mounts = ["{mount}"]
         ),
     )
     .expect("write container manifest");
-    crate::compose_migration::migrate_declared(root);
 }
 
 fn append_required_container_secret(root: &std::path::Path) {
@@ -2217,7 +2238,7 @@ fn cli_managed_start_reports_unresponsive_colima_profile_repair_advice() {
     let root = home.path().join("repo");
     let bin = home.path().join("bin");
     fs::create_dir_all(&bin).expect("mkdir fake bin");
-    write_compose_file(&root);
+    write_app_service(&root, "web", &[]);
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -2247,17 +2268,18 @@ default = "web"
 driver = "colima"
 startup = "detached"
 profile = "effigy"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.host]
 mounts = ["./app:/workspace"]
 "#,
     )
     .expect("write managed manifest");
-    crate::compose_migration::migrate_declared(&root);
     write_executable(
         &bin.join("colima"),
         r#"#!/bin/sh
@@ -3371,7 +3393,7 @@ fn cli_managed_headless_lifecycle_reaches_running_on_healthy_stack() {
     // Unix socket limit.
     let home = effigy_test_support::Fixture::short_home("e235h.").expect("short private home");
     fake.home = home.path().to_path_buf();
-    write_compose_file(&root);
+    write_app_service(&root, "web", &["8080:80"]);
     // The window child runs on the host so the run stays alive past the
     // slow first start; api/front attach through the fake runtime the
     // moment exec readiness succeeds after `up` completes.
@@ -3408,10 +3430,12 @@ default = "web"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.lifecycle]
 on_task_exit = "stop"
@@ -3424,7 +3448,6 @@ mounts = ["./app:/workspace"]
 "#,
     )
     .expect("write managed headless manifest");
-    crate::compose_migration::migrate_declared(&root);
     let service_state = fake.service();
     let effigy = |args: &[&str]| {
         managed_command(&fake, args)
@@ -3543,7 +3566,7 @@ fn cli_managed_headless_stop_settles_remote_exec_children_and_locks() {
     let home = effigy_test_support::Fixture::short_home("e235s.").expect("short private home");
     fake.home = home.path().to_path_buf();
     let home_display = home.path().display();
-    write_compose_file(&root);
+    write_app_service(&root, "web", &[]);
     // The concurrent child execs into the environment and runs a nested
     // Effigy task that takes its own task lock, like an in-container
     // `cargo run` behind a task reference.
@@ -3580,10 +3603,12 @@ default = "web"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
 working_dir = "{root_display}"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.lifecycle]
 on_task_exit = "stop"
@@ -3592,7 +3617,6 @@ detach_timeout_secs = 1
         ),
     )
     .expect("write managed headless manifest");
-    crate::compose_migration::migrate_declared(&root);
     let service_state = fake.service();
     let remote_done_dir = root.join("remote-done");
     fs::create_dir_all(&remote_done_dir).expect("mkdir remote done dir");
@@ -3844,7 +3868,8 @@ fn cli_forward_handover_waits_for_owner_whose_stop_cascade_is_slow() {
     // Unix socket limit.
     let home = effigy_test_support::Fixture::short_home("e235f.").expect("short private home");
     fake.home = home.path().to_path_buf();
-    write_compose_file(&root);
+    write_app_service(&root, "stack", &["8080:80"]);
+    write_app_service(&root, "web", &["8081:80"]);
     let root_display = root.display();
     fs::write(
         root.join("effigy.toml"),
@@ -3886,10 +3911,12 @@ default = "stack"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-stack-dev"
 primary_service = "app"
 working_dir = "{root_display}"
+
+[containers.stack.services.app]
+catalog = "stack-app"
 
 [containers.stack.dns]
 routes = [{{ domain = "switch.test", tls = false, port = 8080, service = "app" }}]
@@ -3905,10 +3932,12 @@ detach_timeout_secs = 1
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
 working_dir = "{root_display}"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.dns]
 routes = [{{ domain = "switch.test", tls = false, port = 8081, service = "app" }}]
@@ -3923,7 +3952,6 @@ detach_timeout_secs = 1
         ),
     )
     .expect("write handover manifest");
-    crate::compose_migration::migrate_declared(&root);
     // A fixture-owned gateway: both environments below claim one route domain,
     // and a fixture process never starts, stops or replaces the operator's
     // machine gateway (effigy#382). Its state root, CA and loopback ports are

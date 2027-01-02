@@ -1037,6 +1037,10 @@ fn hold_until_unpinned(
         },
         pgids: park::effect_pgids(unproved),
         state: "parked".into(),
+        sentinel_identity: ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        pipe_held: Some(!memory::pin_is_closed(watch)),
     };
     memory::park_until_closed(root, &holder, watch);
 }

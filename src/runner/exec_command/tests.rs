@@ -58,12 +58,8 @@ fn temp_repo(name: &str) -> PathBuf {
 }
 
 fn write_container_manifest(root: &std::path::Path, working_dir: &str) {
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: busybox\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: busybox\n")
+        .expect("fixture service");
     fs::write(
         root.join("effigy.toml"),
         format!(
@@ -71,9 +67,11 @@ fn write_container_manifest(root: &std::path::Path, working_dir: &str) {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "{working_dir}"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems]
 default = "dev"
@@ -87,7 +85,6 @@ container = "web"
         ),
     )
     .expect("write manifest");
-    crate::runner::test_support::migrate_declared_compose_files(root);
 }
 
 fn test_policy() -> effigy_containers::EffectiveContainerPolicy {
@@ -136,7 +133,6 @@ fn resolve_exec_working_dir_prefers_exec_config() {
         driver: None,
         startup: None,
         profile: None,
-        compose_file: Some("infra/dev/docker-compose.yml".to_owned()),
         project_name: None,
         data_from: None,
         primary_service: Some("app".to_owned()),
@@ -165,7 +161,6 @@ fn build_alias_table_resolves_config_and_string_aliases() {
         driver: None,
         startup: None,
         profile: None,
-        compose_file: Some("infra/dev/docker-compose.yml".to_owned()),
         project_name: None,
         data_from: None,
         primary_service: Some("app".to_owned()),
@@ -221,7 +216,6 @@ fn build_raw_exec_args_uses_mapped_cwd() {
         driver: None,
         startup: None,
         profile: None,
-        compose_file: Some("infra/dev/docker-compose.yml".to_owned()),
         project_name: None,
         data_from: None,
         primary_service: Some("app".to_owned()),
@@ -278,7 +272,6 @@ fn build_raw_exec_args_keeps_tty_and_service_user_for_non_primary_services() {
         driver: None,
         startup: None,
         profile: None,
-        compose_file: Some("infra/dev/docker-compose.yml".to_owned()),
         project_name: None,
         data_from: None,
         primary_service: Some("app".to_owned()),
@@ -640,7 +633,6 @@ fn build_alias_table_renders_service_param_templates() {
         driver: None,
         startup: None,
         profile: None,
-        compose_file: Some("infra/dev/docker-compose.yml".to_owned()),
         project_name: None,
         data_from: None,
         primary_service: Some("app".to_owned()),
@@ -717,18 +709,16 @@ fn resolve_default_exec_surface_reports_missing_registry_and_target_with_typed_e
     ));
 
     let root = temp_repo("missing-default-target");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: busybox\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: busybox\n")
+        .expect("fixture service");
     fs::write(
         root.join("effigy.toml"),
         r#"[containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "/var/www/html"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
@@ -748,26 +738,28 @@ fn resolve_default_exec_surface_ignores_unbound_extra_containers() {
         Some("docker".to_owned()),
     )]);
     let root = temp_repo("extra-default-containers");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: busybox\n",
-    )
-    .expect("write compose");
+    for fragment in ["web-app", "admin-app"] {
+        effigy_test_support::catalog::write_catalog_service(&root, fragment, "image: busybox\n")
+            .expect("fixture service");
+    }
     fs::write(
         root.join("effigy.toml"),
         r#"[containers]
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "/var/www/html"
 
+[containers.web.services.app]
+catalog = "web-app"
+
 [containers.admin]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "/var/www/admin"
+
+[containers.admin.services.app]
+catalog = "admin-app"
 
 [systems]
 default = "dev"
@@ -780,7 +772,6 @@ container = "web"
 "#,
     )
     .expect("write manifest");
-    crate::runner::test_support::migrate_declared_compose_files(&root);
 
     let surface = resolve_default_exec_surface(&root).expect("surface");
     assert_eq!(surface.container_name, "web");
@@ -809,9 +800,11 @@ fn resolve_named_exec_surface_reports_policy_translation_with_typed_error() {
     fs::write(
         root.join("effigy.toml"),
         r#"[containers.web]
-compose_file = "infra/dev/missing.yml"
 primary_service = "app"
 working_dir = "/var/www/html"
+
+[containers.web.services.app]
+catalog = "missing-fragment"
 "#,
     )
     .expect("write manifest");
@@ -826,7 +819,7 @@ working_dir = "/var/www/html"
         } => {
             assert_eq!(phase, "policy load");
             assert_eq!(container, "web");
-            assert!(detail.contains("infra/dev/missing.yml"), "got: {detail}");
+            assert!(detail.contains("missing-fragment"), "got: {detail}");
         }
         other => panic!("unexpected error variant: {other}"),
     }

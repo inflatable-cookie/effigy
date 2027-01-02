@@ -244,21 +244,16 @@ pub(crate) fn git(checkout: &Path, args: &[&str]) {
     );
 }
 
-/// Initialize a disposable git checkout seeded with `compose.yml` (if provided)
-/// and a minimal `effigy.toml` naming `default_env`.
+/// Initialize a disposable git checkout seeded with a minimal `effigy.toml`
+/// naming `default_env`.
 pub(crate) fn init_fixture_checkout(
     checkout: &Path,
     default_env: &str,
-    compose_yml: Option<&str>,
     git_user: &str,
     git_email: &str,
 ) {
     fs::create_dir(checkout).expect("fixture checkout");
     let mut staged = Vec::new();
-    if let Some(compose) = compose_yml {
-        fs::write(checkout.join("compose.yml"), compose).expect("write fixture compose file");
-        staged.push("compose.yml");
-    }
     fs::write(
         checkout.join("effigy.toml"),
         format!("[containers]\ndefault = {}\n", toml_quote(default_env)),

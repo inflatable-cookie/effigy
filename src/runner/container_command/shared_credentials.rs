@@ -348,7 +348,7 @@ shared = true
             crate::runner::manifest::load_task_manifest(&root.join("effigy.toml"))
                 .expect("load manifest");
         let policy: EffectiveContainerPolicy =
-            crate::runner::test_support::load_fixture_policy(root, Some("stack")).expect("policy");
+            effigy_containers::load_container_policy(root, Some("stack")).expect("policy");
         super::super::shared_data::resolve_shared_data_binding(&policy, &manifest, "mysql")
             .expect("resolve")
             .expect("shared binding")

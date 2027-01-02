@@ -549,7 +549,7 @@ shared = true
         }
 
         fn policy(&self, name: &str) -> EffectiveContainerPolicy {
-            crate::runner::test_support::load_fixture_policy(&self.root, Some(name))
+            effigy_containers::load_container_policy(&self.root, Some(name))
                 .expect("load fixture policy")
         }
 
@@ -1713,11 +1713,9 @@ run = "true"
         .expect("write barn manifest");
         repo.install_fake_runtime();
         let _env = repo.env();
-        let barn = crate::runner::test_support::load_fixture_policy(
-            &repo.root.join("barn"),
-            Some("catalog"),
-        )
-        .expect("load barn policy");
+        let barn =
+            effigy_containers::load_container_policy(&repo.root.join("barn"), Some("catalog"))
+                .expect("load barn policy");
         let shared = barn
             .shared_services
             .first()

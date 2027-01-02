@@ -107,9 +107,8 @@ fn help_and_flag_argv_parses() {
                 false,
             ),
         ),
-        ("run stop ci-1234 --wait-ms 500", runs(RunsAction::Stop { run: "ci-1234".into(), wait_ms: Some(500) }, false)),
-        ("run release ci-1234 --wait-ms 250", runs(RunsAction::Release { run: "ci-1234".into(), wait_ms: Some(250) }, false)),
-        ("run acknowledge ci-1234 --json", runs(RunsAction::Acknowledge { run: "ci-1234".into() }, true)),
+        ("run stop ci-1234 --wait-ms 500", runs(RunsAction::Stop { run: "ci-1234".into(), wait_ms: Some(500), abandon_pipe_holders: false }, false)),
+        ("run stop ci-1234 --abandon-pipe-holders --json", runs(RunsAction::Stop { run: "ci-1234".into(), wait_ms: None, abandon_pipe_holders: true }, true)),
         ("run", Command::Help(HelpTopic::Runs)),
         ("run --help", Command::Help(HelpTopic::Runs)),
         ("--repo /tmp/workspace doctor --help", Command::Help(HelpTopic::Doctor)),
@@ -163,6 +162,14 @@ fn help_and_flag_argv_refuses() {
         (
             "run status",
             "`effigy run status` requires a run id or `--run-id` key",
+        ),
+        (
+            "run release ci-1234 --wait-ms 250",
+            "`effigy run release` was removed; use `effigy run stop <run>` (add `--abandon-pipe-holders` only to abandon an escaped process that still holds the run's pipe)",
+        ),
+        (
+            "run acknowledge ci-1234 --json",
+            "`effigy run acknowledge` was removed; use `effigy run stop <run>`",
         ),
         (
             "help repo docs",

@@ -2253,7 +2253,7 @@ mounts = [
             let bin = fake_runtime(&root, &calls, &script);
             let _guard = PathGuard::with_docker_bin(&bin);
 
-            let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+            let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
             let source = SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned();
             let compact = compact_named_volume_name(&source);
 
@@ -2572,7 +2572,7 @@ working_dir = "/workspace"
             )
             .expect("write manifest");
 
-            let mut policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+            let mut policy = crate::load_container_policy(&root, Some("web")).expect("policy");
             let shared_raw = format!("{}-shared-cache", policy.project_name);
             let pure_raw = format!("{}-pure-cache", policy.project_name);
             let shared_compact = compact_named_volume_name(&shared_raw);
@@ -2740,7 +2740,7 @@ working_dir = "/workspace"
                 )
                 .expect("write manifest");
 
-                let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+                let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
                 let raw_name = format!("{}-zstore-data", policy.project_name);
                 let compact_name = compact_named_volume_name(&raw_name);
                 let managed = policy

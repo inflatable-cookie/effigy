@@ -969,26 +969,25 @@ fn private_startup_failure_and_interruption_withhold_ready_and_cleanup() {
 }
 
 #[test]
-fn private_translated_scoped_compose_renders_its_own_port() {
+fn private_scoped_project_service_renders_its_own_port() {
     let fixture = Fixture::new();
     let root = &fixture.stacks[2].root;
+    let port = fixture.stacks[2].port;
     let manifest = fs::read_to_string(root.join("effigy.toml")).unwrap();
-    let direct = manifest
+    let project_service = manifest
         .split("[containers.web.services.db]")
         .next()
         .unwrap()
-        .replace(
-            "primary_service = \"db\"",
-            "compose_file = \"compose.yml\"\nprimary_service = \"db\"",
-        );
-    fs::write(root.join("effigy.toml"), direct).unwrap();
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  db:\n    image: fixture.invalid/db\n    ports: [\"4000:5432\"]\n",
+        .to_owned()
+        + "[containers.web.services.db]\ncatalog = \"web-db\"\n";
+    fs::write(root.join("effigy.toml"), project_service).unwrap();
+    effigy_test_support::catalog::write_catalog_service(
+        root,
+        "web-db",
+        &format!("image: fixture.invalid/db\nports:\n  - \"4000:5432\"\n  - \"{port}:{port}\"\n"),
     )
-    .unwrap();
-    crate::compose_migration::migrate_declared(root);
-    // A translated `compose_file` is a catalog environment: the scoped
+    .expect("fixture service");
+    // A project catalog service: the scoped
     // checkout renders its own port instead of the primary's fixed one.
     let output = fixture
         .command(2, &["container", "render", "--json"])

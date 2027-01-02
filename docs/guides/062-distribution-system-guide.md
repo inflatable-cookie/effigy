@@ -32,8 +32,8 @@ platform contract the next day. v0.15 retired:
 | the `distribution::` Rhai module | Repo tasks and ordinary process calls |
 
 Each retired command refuses with the replacement above. A manifest that still declares
-`[distribution]` loads and is ignored with one deprecation notice per manifest,
-because dropping the table changes nothing else about a v0.14.1 project.
+`[distribution]` is refused, and the error says to delete the section and
+declare the release in `[release]`.
 
 ## Why It Retired
 

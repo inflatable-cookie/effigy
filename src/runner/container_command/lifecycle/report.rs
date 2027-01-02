@@ -212,7 +212,7 @@ pub(super) fn detached_activation_failure(
     }
 
     if let RunnerError::PredecessorUnsettled { run, .. } = inner {
-        let ack_command = format!("effigy run acknowledge {run}");
+        let ack_command = format!("effigy run stop {run}");
         let message = format!(
             "Detached activation was blocked before Compose ran by unsettled residue from run {run}."
         );
@@ -515,11 +515,11 @@ mod tests {
         assert_eq!(value["blocking_run"], "01JABCDEF1234567890ABCDEF");
         assert_eq!(
             value["recovery"],
-            "effigy run acknowledge 01JABCDEF1234567890ABCDEF"
+            "effigy run stop 01JABCDEF1234567890ABCDEF"
         );
         let rendered = err.human_error().render_text();
         assert!(
-            rendered.contains("effigy run acknowledge 01JABCDEF1234567890ABCDEF"),
+            rendered.contains("effigy run stop 01JABCDEF1234567890ABCDEF"),
             "{rendered}"
         );
     }

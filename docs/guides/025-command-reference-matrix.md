@@ -148,7 +148,7 @@ through the help route.
 | `effigy state` | Inspect, stage, capture, and push standalone data artifacts; the layered stack verbs (`plan`, `apply`, `capture`, `capture-set`, `history`) retired in v0.16 and name [deployment data workflows](../knowledge/deployment-data-workflows.md) | `artifact inspect|stage|capture`, `--ref`, `--kind`, `--environment`, `--push`, `--farmyard-handoff`, `--repo`, `--json` | `effigy.artifact.inspect.v1`, `effigy.artifact.stage.v1`, `effigy.artifact.capture.v1` | `072-artifact-commands-guide.md` |
 | `effigy <task>` / `effigy <catalog>/<task>` | Run manifest-defined tasks with routing rules; `--plan` inspects the resolved task, catalog, and command without executing; managed tasks also support a concurrent headless supervisor selected by flag or environment | Effigy flags before the task: `--json`, `--plan`, `--platform`, `--repo`, `--verbose-root`, `--env-schema`, `--lock-wait-ms`; `EFFIGY_LOCK_WAIT_MS`; everything after the task name is the task's (`<task> --plan` / `<task> --json` still Effigy's for one release); managed `--headless` / `EFFIGY_MANAGED_HEADLESS=1`, `status`, `logs [process] [--follow]`, `stop` | `effigy.task.run.v1`, `effigy.task.plan.v1`; lock-conflict details use `effigy.lock-wait.v2` | `012-dev-process-manager-tui.md`, `016-task-routing-precedence.md`, `020-dag-lock-policy-baseline.md`, `022-manifest-cookbook.md`, `050-env-schema-integration.md` |
 | `effigy --run-id <key> <task>` | Name a task run with a caller key; a repeat attaches to that run and exits with its result | leading `--run-id`; `EFFIGY_ADMISSION_HOOK` gates `admission = "heavy"` tasks | `effigy.task.run.v1`; attach reuses the run's result | `080-host-wide-validation-admission.md` |
-| `effigy runs` / `effigy run status\|logs\|stop\|release\|acknowledge` | List, inspect, follow and stop runs from the kernel run journal; `run release` drops a parked sentinel after proving its process group is empty and never signals; `run acknowledge` clears verified-dead `closed` + `incomplete` residue (`residue_ack`) | `--limit`, `--all`; `logs --follow`, `--stdout-offset`, `--stderr-offset`; `stop --wait-ms`; `release --wait-ms`; `--json` | `effigy.runs.v1`, `effigy.run.v1`, `effigy.run.logs.v1` | `080-host-wide-validation-admission.md`, [`../knowledge/contracts/049-heavy-validation-admission-contract.md`](../knowledge/contracts/049-heavy-validation-admission-contract.md) |
+| `effigy runs` / `effigy run status\|logs\|stop` | List, inspect, follow and stop runs from the kernel run journal; `run stop` also releases a parked sentinel once its recorded process groups are proven empty (requiring `--abandon-pipe-holders` when an escaped process still holds the watch pipe) and clears verified-dead `closed` + `incomplete` residue (`residue_ack`), never signalling processes it cannot identify | `--limit`, `--all`; `logs --follow`, `--stdout-offset`, `--stderr-offset`; `stop --wait-ms`, `--abandon-pipe-holders`; `--json` | `effigy.runs.v1`, `effigy.run.v1`, `effigy.run.logs.v1` | `080-host-wide-validation-admission.md`, [`../knowledge/contracts/049-heavy-validation-admission-contract.md`](../knowledge/contracts/049-heavy-validation-admission-contract.md) |
 
 ## JSON Envelope
 
@@ -270,7 +270,6 @@ effigy container <NAME> restart <process>... [--repo <PATH>] [--json]
 effigy container <NAME> shell [--repo <PATH>] [--service <NAME>] [--command <CMD>]
 effigy container <NAME> reset [--repo <PATH>] [--keep-data] [--json]
 effigy container render [<NAME>] [--repo <PATH>] [--json]
-effigy container migrate [<NAME>] [--repo <PATH>] [--json]
 effigy container hosts [--repo <PATH>] [--json]
 effigy container <NAME> hosts [--repo <PATH>] [--json]
 effigy container scope [--repo <PATH>] [--json]
@@ -338,9 +337,7 @@ effigy --run-id <key> <task> [task args]
 effigy runs [--limit <N>] [--all] [--json]
 effigy run status <run> [--json]
 effigy run logs <run> [--follow] [--stdout-offset <N>] [--stderr-offset <N>] [--json]
-effigy run stop <run> [--wait-ms <MS>] [--json]
-effigy run release <run> [--wait-ms <MS>] [--json]
-effigy run acknowledge <run> [--json]
+effigy run stop <run> [--wait-ms <MS>] [--abandon-pipe-holders] [--json]
 ```
 
 See [`080-host-wide-validation-admission.md`](080-host-wide-validation-admission.md)
@@ -414,9 +411,8 @@ Use the deeper guides for full surface detail. The main sharp edges here are:
 - `workspace` and `container shell` do not support `--json`; tasks provide
   `timeout_ms` when a command needs a time limit
 - `container status --global` and `container stats --global` are cross-project views
-- `container migrate` writes a retired `compose_file` out as project catalog
-  fragments with an unchanged render; ordinary commands refuse the key and
-  name this command, and `container eject` is retired
+- `compose_file` and `container migrate` were removed (v0.21.0 is the last
+  version that converts a Compose file), and `container eject` is retired
 - volume and data commands run on the environment's exact backend and touch
   only volumes whose Effigy labels name the project
 - `container logs --json` returns a finite snapshot; `container logs --follow`

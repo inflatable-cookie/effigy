@@ -35,10 +35,12 @@ default = "workspace"
 [containers.workspace]
 driver = "colima"
 startup = "detached"
-compose_file = "docker-compose.yml"
 project_name = "root-workspace"
 primary_service = "workspace"
 working_dir = "/workspace"
+
+[containers.workspace.services.workspace]
+catalog = "workspace-workspace"
 
 [systems]
 default = "yard"
@@ -63,10 +65,12 @@ default = "cattle"
 [containers.cattle]
 driver = "colima"
 startup = "detached"
-compose_file = "docker-compose.yml"
 project_name = "cattle-grid-cattle"
 primary_service = "cattle"
 working_dir = "/workspace"
+
+[containers.cattle.services.cattle]
+catalog = "cattle-cattle"
 
 [systems]
 default = "ranch"
@@ -96,9 +100,11 @@ default = "sty"
 
 [containers.sty]
 driver = "colima"
-compose_file = "docker-compose.yml"
 project_name = "pen-sty"
 primary_service = "sty"
+
+[containers.sty.services.sty]
+catalog = "sty-sty"
 
 [tasks.vet]
 run = "printf pen-vet"
@@ -131,12 +137,13 @@ fn git_init(root: &Path) {
     git(&["commit", "-m", "fixture checkout"]);
 }
 
-fn write_compose(root: &Path, service: &str) {
-    fs::write(
-        root.join("docker-compose.yml"),
-        format!("services:\n  {service}:\n    image: alpine:latest\n"),
+fn write_service(root: &Path, service: &str) {
+    effigy_test_support::catalog::write_catalog_service(
+        root,
+        &format!("{service}-{service}"),
+        "image: alpine:latest\n",
     )
-    .expect("write docker compose");
+    .expect("fixture service");
 }
 
 /// Install a fake docker/colima pair that logs every invocation, including
@@ -292,18 +299,15 @@ fn nested_container_fixture(name: &str) -> NestedContainerFixture {
     // symlinked temp directories (/var -> /private/var).
     let root = fs::canonicalize(temp_workspace(name)).expect("canonicalize fixture root");
     write_root_manifest(&root, ROOT_MANIFEST);
-    write_compose(&root, "workspace");
-    crate::runner::test_support::migrate_declared_compose_files(&root);
+    write_service(&root, "workspace");
     let cattle = root.join("cattle-grid");
     fs::create_dir_all(&cattle).expect("mkdir cattle-grid");
     write_manifest(&cattle.join("effigy.toml"), CATTLE_MANIFEST);
-    write_compose(&cattle, "cattle");
-    crate::runner::test_support::migrate_declared_compose_files(&cattle);
+    write_service(&cattle, "cattle");
     let pen = root.join("pen");
     fs::create_dir_all(&pen).expect("mkdir pen");
     write_manifest(&pen.join("effigy.toml"), PEN_MANIFEST);
-    write_compose(&pen, "sty");
-    crate::runner::test_support::migrate_declared_compose_files(&pen);
+    write_service(&pen, "sty");
     // The root catalog is a Git checkout, as a monorepo is. The nested
     // catalog directories below it carry no Git metadata of their own, so
     // their environments and task runs share this checkout's identity and
@@ -479,9 +483,11 @@ default = "loose"
 
 [containers.loose]
 driver = "colima"
-compose_file = "docker-compose.yml"
 project_name = "loose-sty"
 primary_service = "loose"
+
+[containers.loose.services.loose]
+catalog = "loose-loose"
 
 [tasks.host-task]
 run = "printf host-ran"

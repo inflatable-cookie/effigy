@@ -102,29 +102,33 @@ effigy --run-id ci-1234 qa:ci:fast        # start, or attach if ci-1234 exists
 effigy runs                               # this checkout's runs
 effigy run status ci-1234                 # by key or run id
 effigy run logs ci-1234 --follow          # output until it settles, then its exit code
-effigy run stop ci-1234                   # stop it and its whole process group
-effigy run release ci-1234                # drop a parked sentinel after proving its group is empty
-effigy run acknowledge ci-1234            # verify recorded processes and groups are dead and set residue_ack
+effigy run stop ci-1234                   # stop a live run, release a parked sentinel, or clear dead residue
+effigy run stop ci-1234 --abandon-pipe-holders # let a parked sentinel drop custody when an escaped process still holds its pipe
 ```
 
-A parked sentinel is a foreground memory guard whose owner is gone and whose
-process-group closure is still unproved. `run status`, a lock-wait timeout and
-`doctor` name that holder (run id, task, sentinel or owner PID, checkout, state)
-and print `effigy run release <run>` when a parked snapshot exists. Release
-re-inventories the same membership the sentinel uses; live PIDs are named and
-nothing is signalled. An older sentinel that never wrote a parked snapshot
-cannot handle the request.
+A parked sentinel is a guard whose owner is gone and whose process-group
+closure is still unproved. `run status`, a lock-wait timeout and `doctor` name
+that holder (run id, task, sentinel or owner PID, checkout, state) and print
+`effigy run stop <run>` when a parked snapshot exists. `run stop` re-inventories
+the same membership the sentinel uses; live PIDs are named and nothing is
+signalled. If the sentinel is proven dead and its recorded groups are empty,
+`run stop` removes the stale snapshot directly. If an escaped process still
+holds the run's watch pipe (or the snapshot was written by an older Effigy
+version that did not record watch-pipe state), plain `run stop` refuses without
+signalling; pass `--abandon-pipe-holders` to ask the sentinel to drop custody
+without signalling that process. An older sentinel that never wrote a parked
+snapshot cannot handle the request.
 
 A `closed` run with `incomplete` cleanup and unacknowledged residue blocks later
-admissions for the same owner (`PredecessorUnsettled`). `effigy run acknowledge
-<run>` verifies the run is `closed`, `incomplete`, and unacknowledged, re-checks
-that every recorded owner, supervisor, sentinel, and residue effect process or
+admissions for the same owner (`PredecessorUnsettled`). `effigy run stop <run>`
+verifies the run is `closed`, `incomplete`, and unacknowledged, re-checks that
+every recorded owner, supervisor, sentinel, and residue effect process or
 process group is dead (refusing by PID and signalling nothing if any process is
 alive), and records `residue_ack` through the kernel store so later runs admit
-again. When an older journal records a Compose interpolation file,
-acknowledgement leaves it for manual cleanup. The text and
-`skipped_interpolation_files` in JSON direct the operator to `effigy doctor`.
-The JSON field `removed_interpolation_files` stays empty.
+again. When an older journal records a Compose interpolation file, clearing
+residue leaves it for manual cleanup and directs the operator to `effigy doctor`.
+`run release` and `run acknowledge` have been removed and point callers to
+`effigy run stop <run>`.
 
 A repeat of `--run-id ci-1234` never starts a second run: it attaches to the
 first and exits with that run's result, even when the run already finished.

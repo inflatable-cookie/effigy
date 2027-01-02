@@ -262,13 +262,14 @@ exec "$@"
             ("COLIMA_HOME", Some(root.join("c").display().to_string())),
             ("EFFIGY_COMPOSE_BACKEND", Some("colima".into())),
         ]);
-        std::fs::write(root.join("effigy.toml"), "[containers.web]\ncompose_file='compose.yml'\nprimary_service='app'\nprofile='fixture'\n").unwrap();
-        std::fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: fixture:one\n",
+        std::fs::write(root.join("effigy.toml"), "[containers.web]\nprimary_service='app'\nprofile='fixture'\n[containers.web.services.app]\ncatalog='web-app'\n").unwrap();
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: fixture:one\n",
         )
-        .unwrap();
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web")).unwrap();
+        .expect("fixture service");
+        let policy = effigy_containers::load_container_policy(&root, Some("web")).unwrap();
         let id = "a".repeat(64);
         let mut guest = ComposeWorkspaceGuest::test_target(&root, &policy, &id);
         let pointer = root.join("guest fresh ; literal/run/bin/current");
@@ -333,15 +334,16 @@ exec "$@"
         std::fs::create_dir(root.join("t")).unwrap();
         std::fs::write(
             root.join("effigy.toml"),
-            "[containers.web]\ncompose_file='compose.yml'\nprimary_service='app'\nprofile='fixture'\n",
+            "[containers.web]\nprimary_service='app'\nprofile='fixture'\n[containers.web.services.app]\ncatalog='web-app'\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: fixture:one\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: fixture:one\n",
         )
-        .unwrap();
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web")).unwrap();
+        .expect("fixture service");
+        let policy = effigy_containers::load_container_policy(&root, Some("web")).unwrap();
         let id = "a".repeat(64);
         let mut guest = ComposeWorkspaceGuest::test_target(&root, &policy, &id);
         // The guest refuses this write inside this fixture's own temporary
