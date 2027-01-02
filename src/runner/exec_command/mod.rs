@@ -32,12 +32,14 @@ use surface::{
 };
 
 mod bounded;
+mod colima_probe;
 #[cfg(test)]
 pub(in crate::runner) mod controlled_capture_clock;
 mod surface;
 mod transport;
 
 pub(in crate::runner) use bounded::run_command_capture_until;
+pub(in crate::runner) use colima_probe::probe_colima_profile;
 // The Compose-exec parser is the executor's own reading of a plan; a proof of
 // what will run reads it the same way rather than restating the grammar.
 #[cfg(not(test))]

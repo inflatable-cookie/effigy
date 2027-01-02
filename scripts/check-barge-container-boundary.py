@@ -309,12 +309,12 @@ _ALLOWED_RAW_CALLS: dict[tuple[str, str, str], tuple[int, str]] = {
         "perform the confirmed profile restart during gateway recovery",
     ),
     ("OsStr::new executable", "src/runner/doctor_ports.rs", "colima"): (
-        4,
-        "bounded Colima health and profile diagnostics",
+        1,
+        "bounded Colima swap diagnostics",
     ),
-    ("OsStr::new executable", "src/runner/container_command/gateway_registration/mod.rs", "colima"): (
-        3,
-        "bounded Colima reachability checks around confirmed recovery",
+    ("OsStr::new executable", "src/runner/exec_command/colima_probe.rs", "colima"): (
+        1,
+        "the one bounded Colima reachability probe shared by doctor and gateway recovery",
     ),
     ("OsStr::new executable", "src/runner/exec_command/transport/colima.rs", "colima"): (
         1,

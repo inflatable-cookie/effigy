@@ -10,8 +10,8 @@ use serde_yaml::Value as YamlValue;
 
 use super::host_ports::port_is_free;
 pub use super::host_ports::{
-    allocate_free_host_loopback_ports, listener_command_looks_runtime_managed, port_holder,
-    PortHolder,
+    allocate_free_host_loopback_ports, listener_command_looks_runtime_managed,
+    non_runtime_port_holder, port_listeners, PortHolder,
 };
 use crate::record_file;
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
@@ -86,13 +86,14 @@ pub fn pinned_host_port_conflict(
         // A listener the container runtime owns is left to Compose's own bind
         // failure. Any other holder is refused, and one the inventory cannot
         // name is refused as "another process".
-        let holder = port_holder(port);
-        if holder.as_ref().is_some_and(PortHolder::is_runtime_managed) {
+        let listeners = port_listeners(port);
+        let foreign = listeners
+            .iter()
+            .find(|listener| !listener.is_runtime_managed());
+        if foreign.is_none() && !listeners.is_empty() {
             continue;
         }
-        let holder = holder
-            .map(|holder| holder.describe())
-            .unwrap_or_else(|| "another process".to_owned());
+        let holder = foreign.map_or_else(|| "another process".to_owned(), PortHolder::describe);
         return Some(format!(
             "container `{container}` pins host port {port} ({declared}), but 127.0.0.1:{port} is already held by {holder}; stop that process or change `[containers.{container}.host].ports`"
         ));
@@ -812,7 +813,8 @@ mod tests {
     #[test]
     fn a_foreign_listener_with_a_runtime_word_in_its_arguments_still_conflicts() {
         let listener = NamedListener::start("python3", "/work/docker-project/server.py");
-        let holder = port_holder(listener.port).expect("the inventory names the listener");
+        let holder =
+            non_runtime_port_holder(listener.port).expect("the inventory names the listener");
         assert!(!holder.is_runtime_managed(), "{holder:?}");
         let conflict =
             pinned_host_port_conflict("web", &[format!("{}:80", listener.port)], &BTreeSet::new());
@@ -824,7 +826,7 @@ mod tests {
     #[test]
     fn a_runtime_proxy_on_the_pinned_port_is_left_to_compose() {
         let listener = NamedListener::start("docker-proxy", "matrix");
-        let holder = port_holder(listener.port).expect("the inventory names the listener");
+        let holder = &port_listeners(listener.port)[0];
         assert!(holder.is_runtime_managed(), "{holder:?}");
         assert_eq!(
             pinned_host_port_conflict("web", &[format!("{}:80", listener.port)], &BTreeSet::new(),),

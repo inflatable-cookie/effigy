@@ -4,7 +4,6 @@ pub(super) use ownership::mark_owned;
 
 use super::support::exec_error_means_runtime_not_running;
 use effigy_containers::exec::ContainerLifecycle;
-use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -20,7 +19,7 @@ use crate::runner::gateway_client::{
     },
     foreign_route, list_routes_sync, normalized_name,
     paths::{active_home, active_paths},
-    withdraw_routes_sync_retaining, withdraw_routes_verified_sync_retaining, LiveWithdrawalStatus,
+    withdraw_routes_verified_sync_retaining,
 };
 use crate::runner::gateway_command::gateway_up_for_managed_task;
 use effigy_containers::exec::{
@@ -30,7 +29,9 @@ use effigy_containers::exec::{
     list_running_compose_containers_for_policy_with_deadline, run_compose_up, ComposeUpRequest,
     RunningComposeContainer,
 };
-use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
+use effigy_containers::{
+    EffectiveContainerPolicy, EffectiveDnsRoute, EffectiveServiceAlias, SharedServiceBinding,
+};
 use effigy_ui::steps::ContainerPhase;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -110,73 +111,94 @@ pub(in crate::runner) fn register_gateway_routes_for_container(
     register_gateway_routes_for_verified_container(repo_root, policy, None)
 }
 
-/// One gateway domain this environment will claim when it activates, with the
-/// shared-service project that backs it when the claim comes from a shared
-/// service binding. Two environments of one checkout sharing the same backing
-/// shared-service project never conflict on that domain; everything else does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::runner) struct DeclaredRouteClaim {
-    pub(in crate::runner) domain: String,
-    pub(in crate::runner) shared_project: Option<String>,
+/// Where one declared gateway domain comes from.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runner) enum DeclaredRouteSource<'a> {
+    Dns,
+    Listener,
+    ServiceAlias(&'a EffectiveServiceAlias),
+    SharedService(&'a SharedServiceBinding),
 }
 
-/// The gateway domains this environment's activation would claim, resolved
-/// from the effective policy alone: DNS routes, managed listener routes,
-/// service aliases and shared-service bindings. No runtime or route-table
-/// state is read.
-pub(in crate::runner) fn declared_route_claims(
-    policy: &EffectiveContainerPolicy,
-) -> Vec<DeclaredRouteClaim> {
-    let mut claims: Vec<DeclaredRouteClaim> = Vec::new();
-    let push = |claims: &mut Vec<DeclaredRouteClaim>, claim: DeclaredRouteClaim| {
-        if !claims
-            .iter()
-            .any(|existing| existing.domain == claim.domain)
-        {
-            claims.push(claim);
+/// One gateway domain this environment will claim when it activates.
+#[derive(Debug, Clone)]
+pub(in crate::runner) struct DeclaredRoute<'a> {
+    pub(in crate::runner) domain: String,
+    pub(in crate::runner) source: DeclaredRouteSource<'a>,
+}
+
+impl DeclaredRoute<'_> {
+    /// The shared-service project that backs the domain. Two environments of
+    /// one checkout sharing the same backing project never conflict on it;
+    /// everything else does.
+    pub(in crate::runner) fn shared_project(&self) -> Option<&str> {
+        match self.source {
+            DeclaredRouteSource::SharedService(shared) => Some(shared.project_name.as_str()),
+            _ => None,
         }
-    };
+    }
+}
+
+/// Every gateway domain this environment's activation would claim, resolved
+/// from the effective policy alone: DNS routes, managed listener routes,
+/// service aliases and shared-service bindings, in that order. No runtime or
+/// route-table state is read. A domain appears once, under the first source
+/// that declares it, so an explicit DNS route wins over an alias and an alias
+/// over a shared service. Callers filter this list rather than re-deriving it.
+pub(in crate::runner) fn declared_routes(
+    policy: &EffectiveContainerPolicy,
+) -> Vec<DeclaredRoute<'_>> {
+    fn push<'a>(
+        routes: &mut Vec<DeclaredRoute<'a>>,
+        domain: String,
+        source: DeclaredRouteSource<'a>,
+    ) {
+        if !routes.iter().any(|existing| existing.domain == domain) {
+            routes.push(DeclaredRoute { domain, source });
+        }
+    }
+    let mut routes = Vec::new();
     for route in &policy.dns_routes {
-        push(
-            &mut claims,
-            DeclaredRouteClaim {
-                domain: route.domain.clone(),
-                shared_project: None,
-            },
-        );
+        push(&mut routes, route.domain.clone(), DeclaredRouteSource::Dns);
     }
     for process in &policy.host_processes {
         if let Some(listener) = &process.listener {
             push(
-                &mut claims,
-                DeclaredRouteClaim {
-                    domain: listener.route_domain.clone(),
-                    shared_project: None,
-                },
+                &mut routes,
+                listener.route_domain.clone(),
+                DeclaredRouteSource::Listener,
             );
         }
     }
-    if let Some(base_domain) = project_base_domain(policy) {
+    if let Some(base_domain) = policy.dns_effective_base_domain() {
         for alias in &policy.service_aliases {
             push(
-                &mut claims,
-                DeclaredRouteClaim {
-                    domain: format!("{}.{}", alias.domain_label, base_domain),
-                    shared_project: None,
-                },
+                &mut routes,
+                format!("{}.{}", alias.domain_label, base_domain),
+                DeclaredRouteSource::ServiceAlias(alias),
             );
         }
         for shared in &policy.shared_services {
             push(
-                &mut claims,
-                DeclaredRouteClaim {
-                    domain: format!("{}.{}", shared.domain_label, base_domain),
-                    shared_project: Some(shared.project_name.clone()),
-                },
+                &mut routes,
+                format!("{}.{}", shared.domain_label, base_domain),
+                DeclaredRouteSource::SharedService(shared),
             );
         }
     }
-    claims
+    routes
+}
+
+fn declared_tcp_aliases(policy: &EffectiveContainerPolicy) -> Vec<DeclaredRoute<'_>> {
+    declared_routes(policy)
+        .into_iter()
+        .filter(|route| {
+            matches!(
+                route.source,
+                DeclaredRouteSource::ServiceAlias(_) | DeclaredRouteSource::SharedService(_)
+            )
+        })
+        .collect()
 }
 
 /// A live same-checkout managed-listener route standing on one of the
@@ -203,7 +225,7 @@ pub(in crate::runner) fn preflight_route_claims(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<LiveListenerConflict>, RunnerError> {
-    let claims = declared_route_claims(policy);
+    let claims = declared_routes(policy);
     let project_path = repo_root.display().to_string();
     let mut conflicts = Vec::new();
     if !claims.is_empty() {
@@ -248,8 +270,7 @@ pub(in crate::runner) fn preflight_route_claims(
     // Resolve the alias and shared-service addresses now: an exhausted pool
     // must refuse before a handover stops anything. Nothing is written here;
     // the route write decides and records the address.
-    let alias_routes = resolve_gateway_service_alias_routes(repo_root, policy, true, None)?;
-    resolve_gateway_shared_service_alias_routes(repo_root, policy, true, &alias_routes)?;
+    resolve_gateway_alias_routes(repo_root, policy, true, None)?;
     Ok(conflicts)
 }
 
@@ -480,7 +501,7 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
         },
     )?;
     match outcome {
-        CollisionResolution::Routes(_) => Ok(recreated_any),
+        CollisionResolution::Routes => Ok(recreated_any),
         CollisionResolution::ExplicitDeferred | CollisionResolution::UnpublishedDeferred => {
             Ok(false)
         }
@@ -542,30 +563,17 @@ fn resolve_gateway_routes_unchecked(
             return Err(unpublished_route_error(policy, route));
         }
     };
-    let project_alias_routes =
-        resolve_gateway_service_alias_routes(repo_root, policy, true, Some(rows))?;
-    let shared_alias_routes = resolve_gateway_shared_service_alias_routes(
+    routes.extend(resolve_gateway_alias_routes(
         repo_root,
         policy,
         true,
-        &project_alias_routes,
-    )?;
-    routes.extend(project_alias_routes);
-    routes.extend(shared_alias_routes);
+        Some(rows),
+    )?);
     Ok(routes)
 }
 
 enum CollisionResolution {
-    Routes(
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "inspected by unit tests; bring-up only checks whether a service was recreated"
-            )
-        )]
-        Vec<RegisteredGatewayRoute>,
-    ),
+    Routes,
     ExplicitDeferred,
     UnpublishedDeferred,
 }
@@ -614,7 +622,7 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
             else {
                 continue;
             };
-            let Some(listener_command) = non_runtime_listener_for_port(target_port)? else {
+            let Some(listener_command) = non_runtime_listener_command(target_port) else {
                 continue;
             };
             match classify_host_listener_collision(
@@ -644,7 +652,7 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
 
         if ephemeral_collisions.is_empty() {
             recovery_tx.commit();
-            return Ok(CollisionResolution::Routes(routes));
+            return Ok(CollisionResolution::Routes);
         }
         if attempt == MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
             return Err(first_ephemeral_refusal.expect("at least one ephemeral collision"));
@@ -1040,9 +1048,7 @@ fn gateway_routes_readiness_detail(
         )));
     }
 
-    let project_alias_routes =
-        resolve_gateway_service_alias_routes(repo_root, policy, true, Some(rows))?;
-    for alias in &project_alias_routes {
+    for alias in &resolve_gateway_alias_routes(repo_root, policy, true, Some(rows))? {
         if alias.tcp_target.is_none() {
             return Ok(Some(format!(
                 "service `{}` has not published its declared TCP alias port for gateway domain `{}`",
@@ -1118,24 +1124,11 @@ fn gateway_routes_registered_against_rows(
         } => return Err(unpublished_route_error(policy, route)),
         GatewayRoutes::Unpublished { running: false, .. } => return Ok(false),
     };
-    let project_alias_routes =
-        resolve_gateway_service_alias_routes(repo_root, policy, false, Some(rows))?;
-    if project_alias_routes.len() != expected_project_alias_route_count(policy) {
+    let alias_routes = resolve_gateway_alias_routes(repo_root, policy, false, Some(rows))?;
+    if alias_routes.len() != declared_tcp_aliases(policy).len() {
         return Ok(false);
     }
-    let shared_alias_routes = resolve_gateway_shared_service_alias_routes(
-        repo_root,
-        policy,
-        false,
-        &project_alias_routes,
-    )?;
-    if shared_alias_routes.len()
-        != expected_shared_service_alias_route_count(policy, &project_alias_routes)
-    {
-        return Ok(false);
-    }
-    routes.extend(project_alias_routes);
-    routes.extend(shared_alias_routes);
+    routes.extend(alias_routes);
     let desired = load_desired_routes(&active_home(None)?)?;
     let checkout = repo_root.to_string_lossy();
     if desired.iter().any(|registered| {
@@ -1306,72 +1299,10 @@ fn colima_profile_is_running_but_unreachable(
     {
         return false;
     }
-    let probe_deadline = Instant::now() + Duration::from_secs(3);
-    let list_args = [OsString::from("list"), OsString::from("--json")];
-    let Ok(listed) = crate::runner::exec_command::run_command_capture_until(
-        repo_root,
-        OsStr::new("colima"),
-        &list_args,
-        None,
-        Some(probe_deadline),
-    ) else {
-        return false;
-    };
-    let listed_status = String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|row| {
-            row.get("name").and_then(serde_json::Value::as_str) == Some(policy.profile.as_str())
-        })
-        .and_then(|row| {
-            row.get("status")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        });
-    let status_args = [
-        OsString::from("status"),
-        OsString::from("--profile"),
-        OsString::from(policy.profile.as_str()),
-    ];
-    let status_succeeded = crate::runner::exec_command::run_command_capture_until(
-        repo_root,
-        OsStr::new("colima"),
-        &status_args,
-        None,
-        Some(Instant::now() + Duration::from_secs(3)),
-    )
-    .is_ok_and(|status| status.status.success());
-    let ssh_reachable = if listed_status
-        .as_deref()
-        .is_some_and(|status| status.eq_ignore_ascii_case("running"))
-        && status_succeeded
-    {
-        let args = [
-            OsString::from("ssh"),
-            OsString::from("--profile"),
-            OsString::from(policy.profile.as_str()),
-            OsString::from("--"),
-            OsString::from("true"),
-        ];
-        Some(
-            crate::runner::exec_command::run_command_capture_until(
-                repo_root,
-                OsStr::new("colima"),
-                &args,
-                None,
-                Some(Instant::now() + Duration::from_secs(3)),
-            )
-            .is_ok_and(|output| output.status.success()),
-        )
-    } else {
-        None
-    };
-    effigy_containers::colima::classify_colima_profile_state(
-        listed.status.success(),
-        listed_status.as_deref(),
-        status_succeeded,
-        ssh_reachable,
-    ) == effigy_containers::colima::ColimaProfileState::RunningUnreachable
+    crate::runner::exec_command::probe_colima_profile(repo_root, &policy.profile, || {
+        Some(Instant::now() + Duration::from_secs(3))
+    })
+    .is_ok_and(|state| state == effigy_containers::colima::ColimaProfileState::RunningUnreachable)
 }
 
 pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
@@ -1379,22 +1310,11 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
     policy: &EffectiveContainerPolicy,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
-    if project_base_domain(policy).is_none()
-        || (policy.service_aliases.is_empty() && policy.shared_services.is_empty())
-    {
+    if declared_tcp_aliases(policy).is_empty() {
         return Ok(Vec::new());
     }
     let rows = list_running_rows_with_colima_repair(repo_root, policy, deadline)?;
-    let mut project_alias_routes =
-        resolve_gateway_service_alias_routes(repo_root, policy, true, Some(&rows))?;
-    let shared_alias_routes = resolve_gateway_shared_service_alias_routes(
-        repo_root,
-        policy,
-        true,
-        &project_alias_routes,
-    )?;
-    project_alias_routes.extend(shared_alias_routes);
-    Ok(project_alias_routes)
+    resolve_gateway_alias_routes(repo_root, policy, true, Some(&rows))
 }
 
 /// Withdraw the environment's container routes, including domains it no
@@ -1412,38 +1332,25 @@ pub(in crate::runner) fn deregister_gateway_routes_for_container_verified(
     policy: &EffectiveContainerPolicy,
 ) -> Result<effigy_runtime::write::GatewayWithdrawalReport, RunnerError> {
     ContainerPhase::measure("gateway_withdraw", &policy.project_name, || {
-        withdraw_container_routes_verified(&active_home(None)?, policy)
+        withdraw_container_routes_verified(&active_home(None)?, &policy.repo_root, policy)
     })
 }
 
-fn declared_container_route_domains(policy: &EffectiveContainerPolicy) -> Vec<String> {
-    let mut domains = Vec::new();
-    let mut push = |domain: String| {
-        if !domains.iter().any(|existing: &String| existing == &domain) {
-            domains.push(domain);
-        }
-    };
-    for route in &policy.dns_routes {
-        push(route.domain.clone());
-    }
-    if let Some(base_domain) = project_base_domain(policy) {
-        for alias in &policy.service_aliases {
-            push(format!("{}.{}", alias.domain_label, base_domain));
-        }
-        for shared in &policy.shared_services {
-            push(format!("{}.{}", shared.domain_label, base_domain));
-        }
-    }
-    domains
-}
-
+/// Withdraw every route the environment owns, plus each declared domain it
+/// still holds live. Host listener supervisors settle their own generations,
+/// so listener domains are not named here.
 fn withdraw_container_routes_verified(
     home: &Path,
+    repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<effigy_runtime::write::GatewayWithdrawalReport, RunnerError> {
-    let checkout = policy.repo_root.to_string_lossy();
+    let checkout = repo_root.to_string_lossy();
     let environment = &policy.name;
-    let declared_domains = declared_container_route_domains(policy);
+    let declared_domains = declared_routes(policy)
+        .into_iter()
+        .filter(|route| !matches!(route.source, DeclaredRouteSource::Listener))
+        .map(|route| route.domain)
+        .collect::<Vec<_>>();
     let outcome = withdraw_routes_verified_sync_retaining(
         &active_paths(None)?,
         home,
@@ -1465,42 +1372,12 @@ fn withdraw_container_routes_verified(
             domains.push(live);
         }
     }
-    let live_status = match outcome.live_status {
-        LiveWithdrawalStatus::Withdrawn => {
-            effigy_runtime::write::GatewayLiveWithdrawalStatus::Withdrawn
-        }
-        LiveWithdrawalStatus::NonePresent => {
-            effigy_runtime::write::GatewayLiveWithdrawalStatus::NonePresent
-        }
-        LiveWithdrawalStatus::DaemonUnreachable => {
-            effigy_runtime::write::GatewayLiveWithdrawalStatus::DaemonUnreachable
-        }
-        LiveWithdrawalStatus::OwnerConflict => {
-            effigy_runtime::write::GatewayLiveWithdrawalStatus::OwnerConflict
-        }
-    };
     Ok(effigy_runtime::write::GatewayWithdrawalReport {
         domains,
-        live_status,
+        live_status: outcome.live_status,
         conflicts: outcome.conflicts,
         error: outcome.daemon_error,
     })
-}
-
-fn withdraw_container_routes(
-    home: &Path,
-    repo_root: &Path,
-    environment: &str,
-) -> Result<Vec<String>, RunnerError> {
-    let checkout = repo_root.to_string_lossy();
-    let removed = withdraw_routes_sync_retaining(
-        &active_paths(None)?,
-        home,
-        &checkout,
-        |route| ownership::owns(route, &checkout, environment),
-        |route| ownership::release(route, &checkout, environment),
-    )?;
-    Ok(removed.into_iter().map(|route| route.domain).collect())
 }
 
 fn reconcile_gateway_routes(
@@ -1510,7 +1387,7 @@ fn reconcile_gateway_routes(
     routes: &mut [RegisteredGatewayRoute],
 ) -> Result<(), RunnerError> {
     if routes.is_empty() {
-        withdraw_container_routes(home, repo_root, &policy.name)?;
+        withdraw_container_routes_verified(home, repo_root, policy)?;
         return Ok(());
     }
     let checkout = repo_root.to_string_lossy();
@@ -1629,91 +1506,61 @@ fn observe_gateway_routes<'a>(
     Ok(GatewayRoutes::Published(routes))
 }
 
-fn resolve_gateway_service_alias_routes(
+/// The TCP alias routes the policy declares, project aliases then shared
+/// services, each on the checkout's loopback address. An alias takes its
+/// upstream from the runtime rows; a shared service from its own binding.
+fn resolve_gateway_alias_routes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     allocate_if_missing: bool,
     runtime_rows: Option<&[RunningComposeContainer]>,
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
-    if policy.service_aliases.is_empty() {
+    let declared = declared_tcp_aliases(policy);
+    if declared.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(base_domain) = project_base_domain(policy) else {
-        return Ok(Vec::new());
-    };
     let Some(loopback_ip) = checkout_loopback_ip(repo_root, allocate_if_missing)? else {
         return Ok(Vec::new());
     };
-    let explicit_domains = policy
-        .dns_routes
-        .iter()
-        .map(|route| route.domain.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    Ok(policy
-        .service_aliases
-        .iter()
-        .filter(|alias| {
-            let domain = format!("{}.{}", alias.domain_label, base_domain);
-            !explicit_domains.contains(domain.as_str())
-        })
-        .map(|alias| {
-            let tcp_target = runtime_rows
-                .and_then(|rows| {
-                    runtime_host_port_for_service_alias(repo_root, policy, rows, &alias.service)
-                        .ok()
-                        .flatten()
-                })
-                .map(|port| format!("127.0.0.1:{port}"));
-            RegisteredGatewayRoute {
-                domain: format!("{}.{}", alias.domain_label, base_domain),
+    Ok(declared
+        .into_iter()
+        .filter_map(|route| {
+            let (container_port, tcp_target, service) = match route.source {
+                DeclaredRouteSource::ServiceAlias(alias) => {
+                    let tcp_target = runtime_rows
+                        .and_then(|rows| {
+                            runtime_host_port_for_service_alias(
+                                repo_root,
+                                policy,
+                                rows,
+                                &alias.service,
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .map(|port| format!("127.0.0.1:{port}"));
+                    (alias.container_port, tcp_target, alias.service.clone())
+                }
+                DeclaredRouteSource::SharedService(shared) => (
+                    shared.container_port,
+                    Some(format!("127.0.0.1:{}", shared.host_port)),
+                    shared.service_name.clone(),
+                ),
+                DeclaredRouteSource::Dns | DeclaredRouteSource::Listener => return None,
+            };
+            Some(RegisteredGatewayRoute {
+                domain: route.domain,
                 target: None,
                 dns_ip: Some(loopback_ip),
-                tcp_port: Some(alias.container_port),
+                tcp_port: Some(container_port),
                 tcp_target,
                 tls: false,
                 tls_exposure: None,
-                service: Some(alias.service.clone()),
+                service: Some(service),
                 external_target: false,
-            }
+            })
         })
         .collect())
-}
-
-fn resolve_gateway_shared_service_alias_routes(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    allocate_if_missing: bool,
-    project_alias_routes: &[RegisteredGatewayRoute],
-) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
-    if policy.shared_services.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(base_domain) = project_base_domain(policy) else {
-        return Ok(Vec::new());
-    };
-    let occupied_domains = occupied_service_alias_domains(policy, project_alias_routes);
-    let mut routes = Vec::new();
-    for shared in &policy.shared_services {
-        let domain = format!("{}.{}", shared.domain_label, base_domain);
-        if occupied_domains.contains(domain.as_str()) {
-            continue;
-        }
-        let Some(loopback_ip) = checkout_loopback_ip(repo_root, allocate_if_missing)? else {
-            continue;
-        };
-        routes.push(RegisteredGatewayRoute {
-            domain,
-            target: None,
-            dns_ip: Some(loopback_ip),
-            tcp_port: Some(shared.container_port),
-            tcp_target: Some(format!("127.0.0.1:{}", shared.host_port)),
-            tls: false,
-            tls_exposure: None,
-            service: Some(shared.service_name.clone()),
-            external_target: false,
-        });
-    }
-    Ok(routes)
 }
 
 fn runtime_host_port_for_route(
@@ -1835,6 +1682,12 @@ fn first_runtime_http_host_port(row: &RunningComposeContainer) -> Result<Option<
     Ok(first_binding)
 }
 
+/// The command of a host process other than the container runtime that
+/// listens on `port`.
+fn non_runtime_listener_command(port: u16) -> Option<String> {
+    effigy_containers::policy::ports::non_runtime_port_holder(port).map(|holder| holder.name)
+}
+
 fn route_host_target(route: &RegisteredGatewayRoute) -> Option<&str> {
     route.target.as_deref().or(route.tcp_target.as_deref())
 }
@@ -1872,7 +1725,7 @@ fn validate_gateway_routes_against_host_listeners(
         else {
             continue;
         };
-        let Some(listener_command) = non_runtime_listener_for_port(target_port)? else {
+        let Some(listener_command) = non_runtime_listener_command(target_port) else {
             continue;
         };
         return Err(host_listener_refusal(
@@ -1900,10 +1753,6 @@ fn parse_target_host_port(target: &str) -> Result<u16, RunnerError> {
     Ok(port)
 }
 
-fn project_base_domain(policy: &EffectiveContainerPolicy) -> Option<String> {
-    policy.dns_effective_base_domain()
-}
-
 /// The alias address this checkout's routes already answer with, or the
 /// lowest pool address no route references. The route table is the only
 /// record: nothing is written here, and the route write decides the address
@@ -1924,58 +1773,6 @@ fn checkout_loopback_ip(
     claim_address(&table, &project_path)
         .map(Some)
         .map_err(|error| gateway_loopback_error("allocation", error.to_string()))
-}
-
-fn occupied_service_alias_domains<'a>(
-    policy: &'a EffectiveContainerPolicy,
-    project_alias_routes: &'a [RegisteredGatewayRoute],
-) -> std::collections::BTreeSet<&'a str> {
-    let mut occupied = policy
-        .dns_routes
-        .iter()
-        .map(|route| route.domain.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    for route in project_alias_routes {
-        occupied.insert(route.domain.as_str());
-    }
-    occupied
-}
-
-fn expected_project_alias_route_count(policy: &EffectiveContainerPolicy) -> usize {
-    let explicit_domains = policy
-        .dns_routes
-        .iter()
-        .map(|route| route.domain.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let Some(base_domain) = project_base_domain(policy) else {
-        return 0;
-    };
-    policy
-        .service_aliases
-        .iter()
-        .filter(|alias| {
-            let domain = format!("{}.{}", alias.domain_label, base_domain);
-            !explicit_domains.contains(domain.as_str())
-        })
-        .count()
-}
-
-fn expected_shared_service_alias_route_count(
-    policy: &EffectiveContainerPolicy,
-    project_alias_routes: &[RegisteredGatewayRoute],
-) -> usize {
-    let Some(base_domain) = project_base_domain(policy) else {
-        return 0;
-    };
-    let occupied_domains = occupied_service_alias_domains(policy, project_alias_routes);
-    policy
-        .shared_services
-        .iter()
-        .filter(|shared| {
-            let domain = format!("{}.{}", shared.domain_label, base_domain);
-            !occupied_domains.contains(domain.as_str())
-        })
-        .count()
 }
 
 fn row_matches_policy_project(
@@ -2001,39 +1798,6 @@ fn row_matches_route_service(
 
 fn gateway_route_shape_error(detail: impl std::fmt::Display) -> RunnerError {
     RunnerError::gateway_route_shape("validation", detail.to_string())
-}
-
-fn non_runtime_listener_for_port(port: u16) -> Result<Option<String>, RunnerError> {
-    let output = Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-        .output();
-    let Ok(output) = output else {
-        return Ok(None);
-    };
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout
-        .lines()
-        .skip(1)
-        .filter(|line| !line.trim().is_empty())
-    {
-        let mut fields = line.split_whitespace();
-        let command = fields.next().unwrap_or_default().trim();
-        let pid = fields.next().and_then(|raw| raw.parse::<u32>().ok());
-        if command.is_empty() {
-            continue;
-        }
-        let full_command = pid
-            .and_then(effigy_process::process_command_line)
-            .unwrap_or_else(|| command.to_owned());
-        if !effigy_containers::policy::ports::listener_command_looks_runtime_managed(&full_command)
-        {
-            return Ok(Some(command.to_owned()));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
