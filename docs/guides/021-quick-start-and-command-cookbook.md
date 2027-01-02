@@ -292,7 +292,7 @@ Use `--plan` first when you want to confirm what will run before running it.
 
 ```sh
 effigy init
-effigy config --schema --minimal
+effigy config
 ```
 
 Use these to scaffold the baseline, then declare task commands explicitly.

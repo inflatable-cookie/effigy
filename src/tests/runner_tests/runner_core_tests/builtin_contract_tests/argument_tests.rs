@@ -24,10 +24,10 @@ fn run_manifest_task_builtin_argument_contract_matrix_is_stable() {
             &["tasks argument --resolve requires a value"],
         ),
         builtin_contract_error_case(
-            "builtin-arg-contract-config-missing-target",
+            "builtin-arg-contract-config-target-removed",
             "config",
             &["--schema", "--target"],
-            &["`--target` requires a value for built-in `config`"],
+            &["`--target` was removed for built-in `config`"],
         ),
         builtin_contract_error_case(
             "builtin-arg-contract-init-unknown",

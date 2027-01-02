@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    drifted_artifacts, project_manifest_schema, schema_of, write_artifacts, ALIASES_KEY,
-    REFERENCE_ARTIFACT_PATH, SCHEMA_ARTIFACT_PATH,
+    drifted_artifacts, project_manifest_schema, render_reference, schema_of, write_artifacts,
+    ALIASES_KEY, REFERENCE_ARTIFACT_PATH, SCHEMA_ARTIFACT_PATH,
 };
 use crate::config_sections::*;
 use crate::manifest_section::{ManifestIncludeDirective, ManifestSectionConfig};
@@ -41,6 +41,84 @@ fn the_manifest_schema_does_not_advertise_a_task_cache_field() {
         !properties.contains_key("cache"),
         "the schema must not advertise `cache` as a supported task field"
     );
+}
+
+fn reference_section<'a>(reference: &'a str, heading: &str) -> &'a str {
+    let (_, rest) = reference
+        .split_once(heading)
+        .unwrap_or_else(|| panic!("reference must contain section {heading}"));
+    rest.split("\n## ").next().unwrap_or(rest)
+}
+
+fn reference_variant<'a>(section: &'a str, tag: &str) -> &'a str {
+    let marker = format!("### `type = \"{tag}\"`");
+    let (_, rest) = section
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("section must contain {marker}"));
+    rest.split("\n### ").next().unwrap_or(rest)
+}
+
+#[test]
+fn the_generated_reference_describes_bundle_variants_and_their_required_fields() {
+    let reference = render_reference(&project_manifest_schema());
+    for (heading, description) in [
+        ("## BundleBase", "bundle.base"),
+        ("## CatalogSourceConfig", "catalog.sources.<name>"),
+    ] {
+        let section = reference_section(&reference, heading);
+        assert!(
+            section.contains(&format!("At `{description}`.")),
+            "{heading} names its path: {section}"
+        );
+
+        let path = reference_variant(section, "path");
+        assert!(
+            path.contains("| `dir` (required) | string | Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template. |"),
+            "{heading} path variant: {path}"
+        );
+        assert!(path.contains("Repo-local bundle directory; requires `dir`."));
+        assert!(!path.contains("| `url`"), "path variant has no url: {path}");
+
+        let git = reference_variant(section, "git");
+        assert!(
+            git.contains("| `url` (required) | string | Git URL of the bundle repository. |"),
+            "{heading} git variant: {git}"
+        );
+        assert!(git.contains("| `ref` | string |"));
+        assert!(git.contains("| `rev` | string |"));
+        assert!(!git.contains("| `dir`"), "git variant has no dir: {git}");
+
+        let oci = reference_variant(section, "oci");
+        assert!(
+            oci.contains("| `url` (required) | string | OCI artifact reference of the bundle. |"),
+            "{heading} oci variant: {oci}"
+        );
+        assert!(!oci.contains("| `ref`"), "oci variant has no ref: {oci}");
+        assert!(!oci.contains("| `rev`"), "oci variant has no rev: {oci}");
+        assert!(!oci.contains("| `dir`"), "oci variant has no dir: {oci}");
+    }
+
+    let catalog = reference_section(&reference, "## CatalogSourceConfig");
+    for tag in ["path", "git", "oci"] {
+        let variant = reference_variant(catalog, tag);
+        assert!(
+            variant.contains("| `update` | `\"auto\"` or `\"manual\"` | How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual. |"),
+            "catalog source {tag} variant keeps update description: {variant}"
+        );
+    }
+}
+
+#[test]
+fn the_generated_reference_has_no_empty_setting_descriptions() {
+    let reference = render_reference(&project_manifest_schema());
+    for line in reference.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
+        assert_eq!(cells.len(), 3, "unexpected reference row: {line}");
+        assert!(
+            !cells[2].is_empty(),
+            "reference row must describe the setting: {line}"
+        );
+    }
 }
 
 #[test]

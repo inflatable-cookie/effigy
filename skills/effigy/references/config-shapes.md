@@ -1,8 +1,9 @@
 # Config Shapes
 
 Realistic snippets for the config sections an agent is likely to author or
-modify. Not a full reference — see `docs/guides/025-command-reference-matrix.md`
-for the complete schema. For a new project, start from `project-setup.md`.
+modify. For the full generated settings reference run `effigy config`, and for
+the complete JSON Schema run `effigy config --schema`. For a new project, start
+from `project-setup.md`.
 
 Effigy splits config across:
 

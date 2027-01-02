@@ -318,22 +318,33 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaGroupTable {
+    /// Group lifecycle: `maintained` in the manifest or `temporary` in an explicit file.
     pub lifecycle: String,
+    /// Group name; required for temporary groups and matched against the selector.
     #[serde(default)]
     pub name: Option<String>,
+    /// Owning catalog alias; required for temporary groups.
     #[serde(default)]
     pub catalog: Option<String>,
+    /// Creation date (`YYYY-MM-DD`) for temporary groups.
     #[serde(default)]
     pub created: Option<String>,
+    /// Expiry date (`YYYY-MM-DD`) for temporary groups; expiry is advisory and never blocks selection.
     #[serde(default)]
     pub expires: Option<String>,
+    /// Concise work context the group covers.
     pub purpose: String,
+    /// Whether explicit caller scope is `required` or `advisory`.
     pub scope_policy: String,
+    /// Known inputs with no trustworthy member mapping, each with `input` and `reason`.
     #[serde(default)]
     pub coverage_gaps: Vec<ManifestQaCoverageGapTable>,
+    /// One or more concrete proof limits or gaps.
     pub proof_limits: Vec<String>,
+    /// Expected total group execution wall time in milliseconds; paired with `expectation_basis`.
     #[serde(default)]
     pub expected_wall_ms: Option<u64>,
+    /// Conditions behind `expected_wall_ms`; the pair must appear together or not at all.
     #[serde(default)]
     pub expectation_basis: Option<String>,
     /// Parsed only to reject it with the precise prerequisite diagnostic.
@@ -341,33 +352,46 @@ pub struct ManifestQaGroupTable {
     #[serde(default)]
     #[schemars(skip)]
     pub hard_timeout_ms: Option<u64>,
+    /// Ordered non-empty list of member definitions, each with its own `id` and `task`.
     pub members: Vec<ManifestQaMemberTable>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaCoverageGapTable {
+    /// Typed scope input token that has no trustworthy member mapping.
     pub input: String,
+    /// Why this input cannot be mapped to a member.
     pub reason: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaMemberTable {
+    /// Unique member id within the group, matching `[a-z][a-z0-9-]*`.
     pub id: String,
+    /// Proof role: `test`, `compile`, `docs`, `proof`, or `setup`.
     pub kind: String,
+    /// Task surface: `published` (the default; legacy `draft` translates to `published`).
     #[serde(default)]
     pub surface: Option<String>,
+    /// Optional effective-catalog alias pinning cross-catalog lookup.
     #[serde(default)]
     pub catalog: Option<String>,
+    /// Exact task selector within the member's catalog.
     pub task: String,
+    /// Fixed argument vector passed to the member task.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Non-empty list of typed scope tokens naming what the member exercises.
     pub targets: Vec<String>,
+    /// Scope patterns the member proves, or the exact shorthand `"targets"` to copy `targets`.
     #[serde(default)]
     pub covers: ManifestQaCovers,
+    /// Other member ids in the same group that accompany this member.
     #[serde(default)]
     pub companions: Vec<String>,
+    /// Non-empty list of what this member does not prove.
     pub limits: Vec<String>,
 }
 
@@ -713,6 +737,7 @@ pub struct ManifestQaSection {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawManifestQaSection {
+    /// Maintained QA groups keyed by group name.
     #[serde(default)]
     groups: BTreeMap<String, ManifestQaGroupTable>,
 }

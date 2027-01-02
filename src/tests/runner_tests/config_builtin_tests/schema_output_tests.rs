@@ -4,215 +4,47 @@ use crate::runner::tests::prelude::{
 };
 
 #[test]
-fn run_manifest_task_builtin_config_schema_prints_canonical_template() {
+fn run_manifest_task_builtin_config_schema_prints_generated_json_schema() {
     let root = workspace_with_empty_manifest("builtin-config-schema");
 
     let out = run_config_ok(root, &["--schema"]);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).expect("config --schema prints one JSON document");
+    assert_eq!(parsed["title"], "effigy.toml");
+    assert_eq!(
+        parsed["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(parsed["$defs"]["ManifestTask"].is_object());
+    assert!(parsed["properties"]["containers"].is_object());
     assert_output_contains_all(
+        &out,
+        &[
+            "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"",
+            "\"ManifestTask\": {",
+            "\"containers\": {",
+        ],
+    );
+    assert_output_excludes_all(
         &out,
         &[
             "Canonical strict-valid effigy.toml schema template",
-            "[manifest]",
-            "minimum_effigy_version = \"0.6.2\"",
-            "include = [",
-            "[containers]",
-            "[containers.web]",
-            "compose_file = \"infra/dev/docker-compose.yml\"",
-            "primary_service = \"app\"",
-            "[containers.web.host]",
-            "mounts = [\"./:/workspace\"]",
-            "[package_manager]",
-            "cargo_env_match = \"prefix-aware\"",
-            "exclude_catalogs = [\"legacy\"]",
-            "[test.suites.managed]",
-            "env = \"managed-test\"",
-            "teardown_policy = \"always\"",
-            "default = false",
-            "[test.runners]",
-            "concurrent = [",
-            "container_lifecycle = true",
-            "gateway = true",
-            "effigy dev --headless",
-            "EFFIGY_MANAGED_HEADLESS=1",
-            "effigy dev status|logs|stop",
-            "health_wait = true",
-            "health_wait_timeout_secs = 90",
-            "ready_message = \"http://projectname.test\"",
-            "role = \"shell\"",
-            "task = \"test vitest \\\"user service\\\"\"",
-            "run = [{ id = \"tests\", task = \"test vitest \\\"user service\\\"\" }, { id = \"report\", run = \"printf validate-ok\" }]",
-            "{ name = \"services\", role = \"lifecycle\", start = 1, tab = 1, shutdown_on_exit = true }",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_minimal_prints_starter_template() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-minimal");
-
-    let out = run_config_ok(root, &["--schema", "--minimal"]);
-    assert_output_contains_all(
-        &out,
-        &[
             "Minimal strict-valid effigy.toml starter",
             "[manifest]",
-            "minimum_effigy_version = \"0.6.2\"",
-            "[containers]",
-            "[containers.web]",
-            "[package_manager]",
-            "[test.runners]",
-            "[tasks]",
-        ],
-    );
-    assert_output_excludes_all(
-        &out,
-        &[
-            "concurrent = [",
-            "[docs_policy.sources]",
-            "strict-ready",
-            "docs/knowledge/contracts",
         ],
     );
 }
 
 #[test]
-fn run_manifest_task_builtin_config_schema_target_prints_selected_section() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target");
+fn run_manifest_task_builtin_config_schema_json_reports_schema_mode() {
+    let root = workspace_with_empty_manifest("builtin-config-schema-json");
 
-    let out = run_config_ok(root, &["--schema", "--target", "test"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(test target)",
-            "cargo_env_match = \"prefix-aware\"",
-            "[test.suites.managed]",
-            "setup = [{ run = \"cargo run -p app-db --bin migrate_test_db\" }]",
-            "[test.runners]",
-        ],
-    );
-    assert_output_excludes_all(&out, &["[tasks]"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_target_manifest_prints_composition_snippet() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target-manifest");
-
-    let out = run_config_ok(root, &["--schema", "--target", "manifest"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(manifest target)",
-            "[manifest]",
-            "minimum_effigy_version = \"0.6.2\"",
-            "\"effigy.tasks.toml\"",
-        ],
-    );
-    assert_output_excludes_all(&out, &["[tasks]"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_minimal_manifest_target_omits_docs_policy() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-minimal-target-manifest");
-
-    let out = run_config_ok(root, &["--schema", "--minimal", "--target", "manifest"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(manifest target)",
-            "[manifest]",
-            "minimum_effigy_version = \"0.6.2\"",
-        ],
-    );
-    assert_output_excludes_all(&out, &["[docs_policy.sources]", "docs/knowledge/contracts"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_target_bundle_prints_generic_bundle_section() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target-bundle");
-
-    let out = run_config_ok(root, &["--schema", "--target", "bundle"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(bundle target)",
-            "[bundle]",
-            "# Bundle base selects a local or git-hosted preset.",
-            "# base = { type = \"path\", dir = \"bundles/acme\" }",
-            "Local bundle directories contain `bundle.toml` metadata plus an `effigy.toml` defaults template under that `dir`.",
-            "All other keys are bundle-defined inputs.",
-            "Use `effigy bundle inspect` to inspect the active repo bundle source.",
-        ],
-    );
-    assert_output_excludes_all(&out, &["[tasks]"]);
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_target_tasks_includes_quoted_task_ref_examples() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target-tasks");
-
-    let out = run_config_ok(root, &["--schema", "--target", "tasks"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(tasks target)",
-            "[tasks]",
-            "task = \"test vitest \\\"user service\\\"\"",
-            "run = [{ id = \"tests\", task = \"test vitest \\\"user service\\\"\" }, { id = \"report\", run = \"printf validate-ok\" }]",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_target_scan_prints_god_files_section() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target-scan");
-
-    let out = run_config_ok(root, &["--schema", "--target", "scan"]);
-    assert_output_contains_all(
-        &out,
-        &[
-            "(scan target)",
-            "[scan.god_files]",
-            "warn = 1000",
-            "high = 1800",
-            "critical = 3000",
-            "doctor = true",
-            "respect_gitignore = true",
-            "[scan.duplicate_blocks]",
-            "warn = 20",
-            "high = 40",
-            "critical = 80",
-            "min_occurrences = 2",
-            "doctor = false",
-        ],
-    );
-    assert_output_excludes_all(
-        &out,
-        &[
-            "[scan.comment_ratio]",
-            "[scan.generated_assets]",
-            "[scan.generated_in_src]",
-            "[scan.attention_markers]",
-            "[scan.stale_suppressions]",
-            "[tasks]",
-        ],
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_config_schema_target_test_runner_prints_single_runner_snippet() {
-    let root = workspace_with_empty_manifest("builtin-config-schema-target-test-runner");
-
-    let out = run_config_ok(
-        root,
-        &["--schema", "--target", "test", "--runner", "nextest"],
-    );
-
-    assert_output_contains_all(
-        &out,
-        &[
-            "(test target, runner: cargo-nextest)",
-            "\"cargo-nextest\" = \"cargo nextest run\"",
-        ],
-    );
-    assert_output_excludes_all(&out, &["vitest = ", "\"cargo-test\" = \"cargo test\""]);
+    let out = run_config_ok(root, &["--schema", "--json"]);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).expect("config --schema --json prints one JSON envelope");
+    assert_eq!(parsed["schema"], "effigy.config.v1");
+    assert_eq!(parsed["mode"], "schema");
+    assert!(parsed["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("\"title\": \"effigy.toml\"")));
 }
