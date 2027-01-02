@@ -38,6 +38,11 @@ const UNLABELLED_KEPT: &str =
     "not labelled as this checkout's; `effigy container down` then `up` relabels it";
 const DATA_KEPT: &str = "named data volume (`com.effigy.persist=true`), kept by `--keep-data`";
 const REQUESTED_KEPT: &str = "kept by `--keep-data`";
+const EXCLUDED_KEPT: &str = "host-shared or external volume; not this checkout's to remove";
+const BORROWED_KEPT: &str = "borrowed by another environment through `data_from`";
+const SHARED_PROJECT_KEPT: &str = "its project is shared with another checkout";
+const OTHER_SCOPE_KEPT: &str = "labelled for a different runtime scope than `--scope` names";
+const UNSCOPED_KEPT: &str = "carries no runtime scope token, which `--worktree` requires";
 pub(super) const UNPROVEN_COMPACT_KEPT: &str =
     "compact volume carries no Effigy ownership label; ownership is unproven";
 
@@ -47,11 +52,36 @@ pub(super) const UNPROVEN_COMPACT_KEPT: &str =
 pub(super) struct CheckoutRenderInfo {
     pub projects: Vec<String>,
     /// Exact runtime volume names produced by this checkout's own Compose
-    /// render for each project (never host-shared, external, or borrowed).
+    /// render for each project (never host-shared or external). A volume one
+    /// environment borrows is listed under the environment that owns it.
     pub rendered_owned_volumes: BTreeMap<String, BTreeSet<String>>,
-    /// Host-shared, external, and borrowed volume names this checkout must
-    /// never claim.
+    /// Host-shared and external volume names this checkout must never claim.
     pub excluded_volumes: BTreeSet<String>,
+    /// Volume names an environment of this checkout mounts through `data_from`.
+    pub borrowed_volumes: BTreeSet<String>,
+}
+
+impl CheckoutRenderInfo {
+    /// Why retirement must leave this volume alone, if it must. With
+    /// `retire_borrowed` a borrowed volume goes too, but only when its own
+    /// project is one this checkout renders and that render owns the volume.
+    fn keep_reason(
+        &self,
+        name: &str,
+        project: Option<&str>,
+        retire_borrowed: bool,
+    ) -> Option<&'static str> {
+        if self.excluded_volumes.contains(name) {
+            return Some(EXCLUDED_KEPT);
+        }
+        let owned_here = || {
+            project
+                .and_then(|project| self.rendered_owned_volumes.get(project))
+                .is_some_and(|names| names.contains(name))
+        };
+        (self.borrowed_volumes.contains(name) && !(retire_borrowed && owned_here()))
+            .then_some(BORROWED_KEPT)
+    }
 }
 
 pub(super) fn run_container_retire(
@@ -77,7 +107,10 @@ pub(super) fn run_container_retire(
         if scope.is_none() {
             cleanup_retired_secrets(&checkout, None)?;
         }
-        let outcome = RetireOutcome::default();
+        let outcome = RetireOutcome {
+            kept: owned.kept,
+            ..RetireOutcome::default()
+        };
         return Ok(render_container_report(
             retire_report(Some(&checkout_label), &outcome),
             output_json,
@@ -115,7 +148,8 @@ pub(super) fn run_container_retire(
         };
         cleanup_retired_secrets(&checkout, scope.map(|_| &projects))?;
     }
-    outcome.kept.splice(0..0, kept.drain(..));
+    kept.extend(owned.kept);
+    outcome.kept.splice(0..0, kept);
     outcome.gateway = release_gateway(&checkout_label)?;
     finish(outcome, Some(&checkout_label), output_json)
 }
@@ -321,6 +355,7 @@ pub(super) fn run_container_retire_worktree(
         };
         let outcome = RetireOutcome {
             gateway,
+            kept: owned.kept,
             ..RetireOutcome::default()
         };
         return if outcome.gateway.routes.is_empty() {
@@ -389,7 +424,8 @@ pub(super) fn run_container_retire_worktree(
             );
         }
     }
-    outcome.kept.splice(0..0, kept.drain(..));
+    kept.extend(owned.kept);
+    outcome.kept.splice(0..0, kept);
     match release_gateway(&checkout_label) {
         Ok(gateway) => outcome.gateway = gateway,
         Err(error) => {
@@ -586,11 +622,13 @@ pub(super) struct Inventory {
     volume_labels: BTreeMap<OwnedResource, VolumeLabels>,
 }
 
-/// The resources this checkout owns, and every project name they name.
+/// The resources this checkout owns, every project name they name, and the
+/// volumes of this checkout that this form of retirement leaves in place.
 #[derive(Debug, Default)]
 pub(super) struct Owned {
     pub resources: Vec<OwnedResource>,
     pub projects: BTreeSet<String>,
+    pub kept: Vec<KeptResource>,
 }
 
 impl Inventory {
@@ -731,11 +769,14 @@ impl Inventory {
     ///
     /// `render_info` carries the checkout's own Compose project names, its
     /// rendered checkout-owned volume names (including compact `efv-` caches),
-    /// and its excluded (host-shared, external, borrowed) volume names.
+    /// and its excluded (host-shared, external) and borrowed volume names.
+    /// A volume labelled for this checkout that is not claimed is in `kept`.
     /// When `require_scope_token` is true (used by `--worktree`), only
     /// containers and volumes require a non-empty `com.effigy.scope` token
     /// (current or older generation at this path). Volumes with only Compose
-    /// labels must name a project scoped to one of those tokens.
+    /// labels must name a project scoped to one of those tokens. That form
+    /// removes the whole checkout's stacks, so it also claims a volume one
+    /// environment borrows from another environment of this checkout.
     pub(super) fn owned_by(
         &self,
         checkout: &str,
@@ -754,32 +795,32 @@ impl Inventory {
             if require_scope_token {
                 scopes.extend(entry.scope_token().map(str::to_owned));
             }
-            if entry.resource.kind == ResourceKind::Volume
-                && (render_info.excluded_volumes.contains(&entry.resource.name)
-                    || entry
-                        .project
-                        .as_deref()
-                        .is_some_and(|project| shared.contains(project)))
-            {
-                continue;
-            }
-            if let Some(scope) = scope {
-                // A network carries no scope label; it is owned through the
-                // project its labelled containers and volumes name.
-                if matches!(
-                    entry.resource.kind,
-                    ResourceKind::Container | ResourceKind::Volume
-                ) && entry.scope.as_deref().map(str::trim) != Some(scope.trim())
-                {
-                    continue;
+            let is_volume = entry.resource.kind == ResourceKind::Volume;
+            let project = entry.project.as_deref();
+            let volume_reason = if !is_volume {
+                None
+            } else if project.is_some_and(|project| shared.contains(project)) {
+                Some(SHARED_PROJECT_KEPT)
+            } else {
+                render_info.keep_reason(&entry.resource.name, project, require_scope_token)
+            };
+            // A network carries no scope label; it is owned through the
+            // project its labelled containers and volumes name.
+            let scope_reason = if entry.resource.kind == ResourceKind::Network {
+                None
+            } else if let Some(scope) = scope {
+                (entry.scope.as_deref().map(str::trim) != Some(scope.trim()))
+                    .then_some(OTHER_SCOPE_KEPT)
+            } else {
+                (require_scope_token && entry.scope_token().is_none()).then_some(UNSCOPED_KEPT)
+            };
+            if let Some(reason) = volume_reason.or(scope_reason) {
+                if is_volume {
+                    owned.kept.push(KeptResource {
+                        resource: entry.resource.clone(),
+                        reason,
+                    });
                 }
-            } else if require_scope_token
-                && matches!(
-                    entry.resource.kind,
-                    ResourceKind::Container | ResourceKind::Volume
-                )
-                && entry.scope_token().is_none()
-            {
                 continue;
             }
             if let Some(project) = &entry.project {
@@ -807,8 +848,9 @@ impl Inventory {
     /// Volumes whose only label is their Compose project, claimed either by
     /// the `<project>-<volume>` / `<project>_<volume>` name Compose gave them
     /// or by an exact match against this checkout's own rendered volume names
-    /// (which covers compact `efv-<hash>` caches). Host-shared, external,
-    /// borrowed, and shared-project volumes are never claimed.
+    /// (which covers compact `efv-<hash>` caches). Host-shared, external and
+    /// shared-project volumes are never claimed; a borrowed one is claimed
+    /// only with `scopes` (`--worktree`), and is otherwise reported as kept.
     fn claim_named_volumes(
         &self,
         owned: &mut Owned,
@@ -820,7 +862,6 @@ impl Inventory {
         for (project, resource) in &self.by_project {
             if shared_projects.contains(project)
                 || !owned.projects.contains(project)
-                || render_info.excluded_volumes.contains(&resource.name)
                 || scopes.is_some_and(|scopes| {
                     !self.volume_labels.get(resource).is_some_and(|labels| {
                         labels.compose_project.as_deref() == Some(project)
@@ -836,8 +877,15 @@ impl Inventory {
                 .rendered_owned_volumes
                 .get(project)
                 .is_some_and(|names| names.contains(&resource.name));
-            if by_name || by_render {
-                owned.resources.push(resource.clone());
+            if !by_name && !by_render {
+                continue;
+            }
+            match render_info.keep_reason(&resource.name, Some(project), scopes.is_some()) {
+                Some(reason) => owned.kept.push(KeptResource {
+                    resource: resource.clone(),
+                    reason,
+                }),
+                None => owned.resources.push(resource.clone()),
             }
         }
     }
@@ -1077,6 +1125,7 @@ pub(super) fn checkout_render_info(checkout: &Path) -> CheckoutRenderInfo {
                             .or_default()
                             .extend(ownership.owned);
                         info.excluded_volumes.extend(ownership.excluded);
+                        info.borrowed_volumes.extend(ownership.borrowed);
                     }
                     Err(error) => {
                         eprintln!(
@@ -1085,7 +1134,7 @@ pub(super) fn checkout_render_info(checkout: &Path) -> CheckoutRenderInfo {
                         );
                         info.excluded_volumes
                             .extend(policy.host_shared_volumes().map(str::to_owned));
-                        info.excluded_volumes
+                        info.borrowed_volumes
                             .extend(policy.borrowed_volumes.iter().map(|v| v.name.clone()));
                     }
                 }
@@ -1541,8 +1590,8 @@ mod tests {
             excluded_volumes: BTreeSet::from([
                 "efv-host-shared".to_owned(),
                 "external-vol".to_owned(),
-                "borrowed-db".to_owned(),
             ]),
+            borrowed_volumes: BTreeSet::from(["borrowed-db".to_owned()]),
         };
         let owned = inventory.owned_by("/w/one", None, &render_info, false);
         let volumes = owned
@@ -1552,6 +1601,134 @@ mod tests {
             .map(|resource| resource.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(volumes, vec!["efv-owned-cache"]);
+    }
+
+    /// `--worktree` takes a borrowed volume only when its own labels name this
+    /// checkout and a project whose render owns it; everything else stays and
+    /// is named.
+    #[test]
+    fn worktree_claims_a_borrowed_volume_only_from_its_owner_in_the_same_checkout() {
+        const STACK: &str = "app-stack-wt-aaaaaaaaaaaa";
+        let token = "a".repeat(32);
+        let volume = |checkout: &str, scope: &str, project: &str, name: &str| {
+            let mut entry = labelled(checkout, scope, project, name);
+            entry.resource.kind = ResourceKind::Volume;
+            entry
+        };
+        let inventory = Inventory {
+            labelled: vec![
+                volume("/w/wt", &token, STACK, "stack-db"),
+                volume("/w/wt", &token, STACK, "host-shared"),
+                volume("/w/wt", &token, STACK, "external"),
+                volume("/w/wt", "", STACK, "no-token"),
+                // Borrowed, but no environment here renders it as its own.
+                volume("/w/wt", &token, STACK, "ownerless"),
+                // The label names another project than the render that owns it.
+                volume("/w/wt", &token, "app-other", "mislabelled"),
+                volume("/w/wt", &token, "app-shared", "shared-db"),
+                volume("/w/primary", &token, "app-shared", "primary-shared-db"),
+                volume("/w/primary", "", "app-primary", "primary-db"),
+                // An older worktree's stack at the same path.
+                volume("/w/wt", "old", "app-stack-wt-old", "old-db"),
+            ],
+            ..Inventory::default()
+        };
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let render_info = CheckoutRenderInfo {
+            projects: vec![STACK.to_owned(), "app-shared".to_owned()],
+            rendered_owned_volumes: BTreeMap::from([
+                (
+                    STACK.to_owned(),
+                    names(&[
+                        "stack-db",
+                        "host-shared",
+                        "external",
+                        "no-token",
+                        "mislabelled",
+                        "primary-db",
+                    ]),
+                ),
+                ("app-shared".to_owned(), names(&["shared-db"])),
+            ]),
+            excluded_volumes: names(&["host-shared", "external"]),
+            borrowed_volumes: inventory
+                .labelled
+                .iter()
+                .map(|entry| entry.resource.name.clone())
+                .filter(|name| name != "old-db")
+                .collect(),
+        };
+
+        let owned = inventory.owned_by("/w/wt", None, &render_info, true);
+        let claimed = owned
+            .resources
+            .iter()
+            .map(|resource| resource.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(claimed, vec!["old-db", "stack-db"]);
+        let kept = owned
+            .kept
+            .iter()
+            .map(|kept| (kept.resource.name.as_str(), kept.reason))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            vec![
+                ("host-shared", EXCLUDED_KEPT),
+                ("external", EXCLUDED_KEPT),
+                ("no-token", UNSCOPED_KEPT),
+                ("ownerless", BORROWED_KEPT),
+                ("mislabelled", BORROWED_KEPT),
+                ("shared-db", SHARED_PROJECT_KEPT),
+            ]
+        );
+
+        // Plain retirement never takes a borrowed volume, whoever owns it.
+        let plain = inventory.owned_by("/w/wt", None, &render_info, false);
+        assert_eq!(plain.resources.len(), 1, "{plain:?}");
+        assert_eq!(plain.resources[0].name, "old-db");
+    }
+
+    /// `nerdctl compose` can leave the owner's volume with only its project
+    /// label; the same rule decides it.
+    #[test]
+    fn a_borrowed_compose_only_volume_goes_with_worktree_and_is_kept_by_plain_retire() {
+        let project = "app-stack-wt-aaaaaaaaaaaa";
+        let name = "app-stack-wt-aaaaaaaaaaaa-db-data";
+        let entry = project_volume(project, name);
+        let inventory = Inventory {
+            labelled: vec![labelled("/w/wt", &"a".repeat(32), project, "db-1")],
+            volume_labels: BTreeMap::from([(
+                entry.1.clone(),
+                VolumeLabels {
+                    compose_project: Some(project.to_owned()),
+                    explicitly_disposable: false,
+                },
+            )]),
+            by_project: vec![entry],
+            ..Inventory::default()
+        };
+        let render_info = CheckoutRenderInfo {
+            projects: vec![project.to_owned()],
+            rendered_owned_volumes: BTreeMap::from([(
+                project.to_owned(),
+                BTreeSet::from([name.to_owned()]),
+            )]),
+            borrowed_volumes: BTreeSet::from([name.to_owned()]),
+            ..CheckoutRenderInfo::default()
+        };
+        let worktree = inventory.owned_by("/w/wt", None, &render_info, true);
+        assert!(worktree.kept.is_empty(), "{worktree:?}");
+        assert!(worktree.resources.iter().any(|found| found.name == name));
+        let plain = inventory.owned_by("/w/wt", None, &render_info, false);
+        assert!(!plain.resources.iter().any(|found| found.name == name));
+        assert_eq!(plain.kept.len(), 1);
+        assert_eq!(plain.kept[0].reason, BORROWED_KEPT);
     }
 
     #[test]

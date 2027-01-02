@@ -187,12 +187,14 @@ pub(super) fn admit_compose_volume_up(
 }
 
 /// Volume names produced by one container policy's Compose render, split
-/// between checkout-owned volumes and volumes checkout retirement must never
-/// claim (host-shared, external, or borrowed).
+/// between checkout-owned volumes, volumes checkout retirement must never
+/// claim (host-shared or external), and volumes another environment owns.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RenderedVolumeOwnership {
     pub owned: BTreeSet<String>,
     pub excluded: BTreeSet<String>,
+    /// Volumes this environment mounts from its `data_from` owner.
+    pub borrowed: BTreeSet<String>,
 }
 
 /// Resolve the exact runtime volume names this policy's own Compose render
@@ -228,9 +230,9 @@ pub fn rendered_volume_ownership(
             .extend(render.shared_named_volumes.iter().cloned());
     }
     result
-        .excluded
+        .borrowed
         .extend(policy.borrowed_volumes.iter().map(|v| v.name.clone()));
-    result.excluded.extend(
+    result.borrowed.extend(
         borrowed_workspace_data
             .iter()
             .map(|name| (*name).to_owned()),
@@ -259,12 +261,10 @@ pub fn rendered_volume_ownership(
                 "volume `{key}` has an unresolved Compose name `{name}`"
             )));
         }
-        let borrowed = policy
-            .borrowed_volumes
-            .iter()
-            .any(|volume| volume.name == name)
-            || borrowed_workspace_data.contains(name.as_str());
-        if external || policy.is_host_shared_volume(&name) || borrowed {
+        if result.borrowed.contains(&name) {
+            continue;
+        }
+        if external || policy.is_host_shared_volume(&name) {
             result.excluded.insert(name);
         } else {
             result.owned.insert(name);
@@ -3128,8 +3128,13 @@ volumes:
             ownership.excluded.contains("corp-external-vol"),
             "{ownership:?}"
         );
+        assert_eq!(
+            ownership.borrowed,
+            BTreeSet::from(["owner-db-data".to_owned()]),
+            "{ownership:?}"
+        );
         assert!(
-            ownership.excluded.contains("owner-db-data"),
+            !ownership.excluded.contains("owner-db-data"),
             "{ownership:?}"
         );
     }

@@ -1540,7 +1540,7 @@ pub fn retire_report(
     if let Some(checkout) = checkout {
         lines.push(format!("checkout: {checkout}"));
     }
-    if ok && outcome.removed.is_empty() {
+    if ok && outcome.removed.is_empty() && outcome.kept.is_empty() {
         lines.push("[ok] no owned runtime resource is left".to_owned());
     }
     for removed in &outcome.removed {
@@ -1551,14 +1551,7 @@ pub fn retire_report(
             removed.profile
         ));
     }
-    for kept in &outcome.kept {
-        lines.push(format!(
-            "kept {} {}: {}",
-            kept.resource.kind.label(),
-            kept.resource.name,
-            kept.reason
-        ));
-    }
+    lines.extend(outcome.kept.iter().map(kept_line));
     if outcome.anonymous_volumes_kept_for_unscoped_containers {
         lines.push(
             "kept anonymous container volumes for containers with no runtime scope token"
@@ -1616,6 +1609,7 @@ pub fn worktree_retire_report(
         }
         crate::WorktreeRetireOutcome::NothingToRetire => {
             lines.push(format!("[ok] nothing to retire: {reason}"));
+            lines.extend(outcome.kept.iter().map(kept_line));
             report.success_text = lines.join("\n");
         }
         crate::WorktreeRetireOutcome::Incomplete => {
@@ -1629,6 +1623,15 @@ pub fn worktree_retire_report(
         crate::WorktreeRetireOutcome::Retired => {}
     }
     report
+}
+
+fn kept_line(kept: &crate::KeptResource) -> String {
+    format!(
+        "kept {} {}: {}",
+        kept.resource.kind.label(),
+        kept.resource.name,
+        kept.reason
+    )
 }
 
 fn resource_json(resource: &crate::OwnedResource) -> JsonValue {
@@ -1700,8 +1703,11 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod retire_tests {
-    use super::retire_report;
-    use crate::{FailedResource, KeptResource, OwnedResource, ResourceKind, RetireOutcome};
+    use super::{retire_report, worktree_retire_report};
+    use crate::{
+        FailedResource, KeptResource, OwnedResource, ResourceKind, RetireOutcome,
+        WorktreeRetireOutcome,
+    };
 
     fn resource(kind: ResourceKind, name: &str) -> OwnedResource {
         OwnedResource {
@@ -1745,6 +1751,26 @@ mod retire_tests {
         assert!(report.success_text.contains("removed container web-1"));
         assert!(report.success_text.contains("kept volume db-data"));
         assert!(report.success_text.contains("volume stuck is still there"));
+    }
+
+    #[test]
+    fn a_run_that_only_keeps_volumes_names_them() {
+        let mut outcome = RetireOutcome::default();
+        outcome.kept.push(KeptResource {
+            resource: resource(ResourceKind::Volume, "db-data"),
+            reason: "borrowed",
+        });
+        let plain = retire_report(Some("/w/one"), &outcome);
+        let worktree = worktree_retire_report(
+            Some("/w/one"),
+            &outcome,
+            WorktreeRetireOutcome::NothingToRetire,
+            "nothing removed",
+        );
+        for text in [plain.success_text, worktree.success_text] {
+            assert!(text.contains("kept volume db-data: borrowed"), "{text}");
+            assert!(!text.contains("is left"), "{text}");
+        }
     }
 
     #[test]
