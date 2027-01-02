@@ -442,7 +442,9 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
         )
         .expect("write child vitest bin");
-        let (plan, _) = detect_vitest(&child);
-        assert!(plan.is_none(), "parent package.json must not satisfy child");
+        assert!(
+            crate::testing::detect_test_runner(&child).is_none(),
+            "parent package.json must not satisfy child"
+        );
     }
 }
