@@ -7,7 +7,12 @@
 //! [`integration/`]. This entry file owns shared helpers used by more
 //! than one of those modules.
 
+use effigy_catalog::assembly::ServiceDeclaration;
 use effigy_catalog::fragment::CatalogResolver;
+
+#[path = "integration/builder.rs"]
+mod builder;
+pub(crate) use builder::svc;
 
 #[path = "integration/fragments.rs"]
 mod fragments;

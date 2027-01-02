@@ -1,8 +1,6 @@
-use std::collections::HashMap;
+use effigy_catalog::assembly::ComposeAssembler;
 
-use effigy_catalog::assembly::{ComposeAssembler, ServiceDeclaration};
-
-use super::{bundled_resolver, validate_compose_structure, validate_service};
+use super::{bundled_resolver, svc, validate_compose_structure, validate_service};
 
 // --- workspace-rust-bun fragment ──────────────────────────────────────
 
@@ -100,14 +98,7 @@ fn workspace_rust_bun_assembles_with_defaults() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "workspace".to_string(),
-        catalog: "workspace-rust-bun".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("workspace", "workspace-rust-bun", "", None, None)];
 
     let result = assembler
         .assemble(&services, "example-dev", ".", ".effigy-catalog", 1000, 1000)
@@ -175,29 +166,16 @@ fn workspace_rust_bun_publishes_host_ports_when_requested() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "workspace".to_string(),
-        catalog: "workspace-rust-bun".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "host_ports".to_string(),
-                toml::Value::Array(vec![
-                    toml::Value::String("41001:41001".to_string()),
-                    toml::Value::String("41002:41002".to_string()),
-                    toml::Value::String("41003:41003".to_string()),
-                ]),
-            );
-            p.insert(
-                "working_subdir".to_string(),
-                toml::Value::String("workspace-app-reference".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "workspace",
+        "workspace-rust-bun",
+        r#"
+host_ports = ["41001:41001", "41002:41002", "41003:41003"]
+working_subdir = "workspace-app-reference"
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -236,21 +214,13 @@ fn workspace_rust_bun_passes_chromium_browser_runtime_build_arg() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "workspace".to_string(),
-        catalog: "workspace-rust-bun".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "browser_runtime".to_string(),
-                toml::Value::String("chromium".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "workspace",
+        "workspace-rust-bun",
+        r#"browser_runtime = "chromium""#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(&services, "example-dev", ".", ".effigy-catalog", 1000, 1000)
@@ -283,21 +253,13 @@ fn workspace_rust_bun_forwards_unknown_browser_runtime_to_build() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "workspace".to_string(),
-        catalog: "workspace-rust-bun".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "browser_runtime".to_string(),
-                toml::Value::String("chrome".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "workspace",
+        "workspace-rust-bun",
+        r#"browser_runtime = "chrome""#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(&services, "example-dev", ".", ".effigy-catalog", 1000, 1000)
@@ -322,29 +284,16 @@ fn workspace_rust_bun_emits_named_volumes_for_subproject_dirs() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "workspace".to_string(),
-        catalog: "workspace-rust-bun".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "working_subdir".to_string(),
-                toml::Value::String("workspace-app-reference".to_string()),
-            );
-            p.insert(
-                "isolated_dirs".to_string(),
-                toml::Value::Array(vec![
-                    toml::Value::String("acme-api/target".to_string()),
-                    toml::Value::String("acme-client/node_modules".to_string()),
-                    toml::Value::String("acme-ui/node_modules".to_string()),
-                ]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "workspace",
+        "workspace-rust-bun",
+        r#"
+working_subdir = "workspace-app-reference"
+isolated_dirs = ["acme-api/target", "acme-client/node_modules", "acme-ui/node_modules"]
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -409,79 +358,29 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "workspace".to_string(),
-            catalog: "workspace-rust-bun".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "working_subdir".to_string(),
-                    toml::Value::String("workspace-app-reference".to_string()),
-                );
-                p.insert(
-                    "host_ports".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("41001:41001".to_string()),
-                        toml::Value::String("41002:41002".to_string()),
-                        toml::Value::String("41003:41003".to_string()),
-                    ]),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "postgres".to_string(),
-            catalog: "postgres".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("acme".to_string()),
-                );
-                p.insert(
-                    "password".to_string(),
-                    toml::Value::String("postgres".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "dbgate".to_string(),
-            catalog: "dbgate".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("acme".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "mailpit".to_string(),
-            catalog: "mailpit".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "silo".to_string(),
-            catalog: "silo".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc(
+            "workspace",
+            "workspace-rust-bun",
+            r#"
+working_subdir = "workspace-app-reference"
+host_ports = ["41001:41001", "41002:41002", "41003:41003"]
+"#,
+            None,
+            None,
+        ),
+        svc(
+            "postgres",
+            "postgres",
+            r#"
+database = "acme"
+password = "postgres"
+"#,
+            None,
+            None,
+        ),
+        svc("dbgate", "dbgate", r#"database = "acme""#, None, None),
+        svc("mailpit", "mailpit", "", None, None),
+        svc("silo", "silo", "", None, None),
     ];
 
     let result = assembler
@@ -583,119 +482,45 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
 
     // Simulate a real PHP client project with the full service stack.
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("8.3".to_string()),
-                );
-                p.insert(
-                    "extensions".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("pdo_mysql".to_string()),
-                        toml::Value::String("gd".to_string()),
-                        toml::Value::String("redis".to_string()),
-                        toml::Value::String("memcached".to_string()),
-                        toml::Value::String("intl".to_string()),
-                        toml::Value::String("exif".to_string()),
-                        toml::Value::String("zip".to_string()),
-                        toml::Value::String("bcmath".to_string()),
-                    ]),
-                );
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String(".".to_string()),
-                );
-                p.insert(
-                    "node_version".to_string(),
-                    toml::Value::String("20".to_string()),
-                );
-                p.insert(
-                    "isolated_dirs".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("vendor".to_string()),
-                        toml::Value::String("node_modules".to_string()),
-                    ]),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "web".to_string(),
-            catalog: "nginx".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String(".".to_string()),
-                );
-                p.insert(
-                    "rewrite_all_to".to_string(),
-                    toml::Value::String("/vendor/genesis.php".to_string()),
-                );
-                p.insert(
-                    "asset_fallback".to_string(),
-                    toml::Value::String(String::new()),
-                );
-                p.insert(
-                    "error_page_404".to_string(),
-                    toml::Value::String("/vendor/genesis.php".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("10.11".to_string()),
-                );
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("client_app".to_string()),
-                );
-                p.insert(
-                    "password".to_string(),
-                    toml::Value::String("localdev".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "sessions".to_string(),
-            catalog: "memcached".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert("memory".to_string(), toml::Value::Integer(128));
-                p
-            },
-            variant: None,
-            config: None,
-        },
+        svc(
+            "app",
+            "php-fpm",
+            r#"
+version = "8.3"
+extensions = ["pdo_mysql", "gd", "redis", "memcached", "intl", "exif", "zip", "bcmath"]
+document_root = "."
+node_version = "20"
+isolated_dirs = ["vendor", "node_modules"]
+"#,
+            None,
+            None,
+        ),
+        svc(
+            "web",
+            "nginx",
+            r#"
+document_root = "."
+rewrite_all_to = "/vendor/genesis.php"
+asset_fallback = ""
+error_page_404 = "/vendor/genesis.php"
+"#,
+            None,
+            None,
+        ),
+        svc(
+            "db",
+            "mariadb",
+            r#"
+version = "10.11"
+database = "client_app"
+databases = ["clientdb", "clientdb_test"]
+password = "localdev"
+"#,
+            None,
+            None,
+        ),
+        svc("cache", "redis", "", None, None),
+        svc("sessions", "memcached", r#"memory = 128"#, None, None),
     ];
 
     // 1. Assemble.
@@ -712,28 +537,77 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
 
     let compose_content = &assembly.compose_yaml;
     let doc = validate_compose_structure(compose_content);
+
+    // 2. Validate each service exists and has expected properties.
     let app = validate_service(&doc, "app");
+    assert!(app.get("build").is_some(), "app missing 'build'");
+    assert!(app.get("volumes").is_some(), "app missing 'volumes'");
+    assert!(
+        app.get("working_dir").is_some(),
+        "app missing 'working_dir'"
+    );
+    assert!(
+        app.get("environment").is_some(),
+        "app missing 'environment'"
+    );
     let app_volumes = app.get("volumes").unwrap().as_sequence().unwrap();
     let app_volume_strings: Vec<&str> = app_volumes
         .iter()
         .filter_map(|value| value.as_str())
         .collect();
     assert!(
-        app_volume_strings
-            .iter()
-            .any(|value| value.ends_with(":/var/www/html")),
+        app_volume_strings.contains(&".:/var/www/html"),
         "php app should mount the repo at the workspace working dir"
     );
+
+    // PHP extensions should be in the build args.
+    let build_args = app.get("build").unwrap().get("args").unwrap();
+    let ext_val = build_args.get("EXTENSIONS").unwrap().as_str().unwrap();
+    assert!(
+        ext_val.contains("pdo_mysql gd redis"),
+        "extensions should keep the requested order: {ext_val}"
+    );
+    for ext in &[
+        "pdo_mysql",
+        "gd",
+        "redis",
+        "memcached",
+        "intl",
+        "exif",
+        "zip",
+        "bcmath",
+    ] {
+        assert!(
+            ext_val.contains(ext),
+            "extensions should include {ext}: {ext_val}"
+        );
+    }
+
+    // Node.js build arg should be present.
+    let node_val = build_args.get("NODE_VERSION").unwrap().as_str().unwrap();
+    assert_eq!(node_val, "20");
+
+    // PHP should depend on mariadb (via depends_on).
+    assert!(
+        app.get("depends_on").is_some(),
+        "app should have depends_on for mariadb"
+    );
+    let depends = app.get("depends_on").unwrap();
+    assert!(
+        depends.get("db").is_some(),
+        "app should depend on 'db' service"
+    );
+
     let web = validate_service(&doc, "web");
+    assert!(web.get("image").is_some(), "web missing 'image'");
+    assert!(web.get("ports").is_some(), "web missing 'ports'");
     let web_volumes = web.get("volumes").unwrap().as_sequence().unwrap();
     let web_volume_strings: Vec<&str> = web_volumes
         .iter()
         .filter_map(|value| value.as_str())
         .collect();
     assert!(
-        web_volume_strings
-            .iter()
-            .any(|value| value.ends_with(":/var/www/html:ro")),
+        web_volume_strings.contains(&".:/var/www/html:ro"),
         "nginx should mount the repo read-only at the workspace working dir"
     );
     assert!(
@@ -748,13 +622,98 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
         "nginx should mirror the php app node_modules volume read-only: {web_volume_strings:?}"
     );
 
+    let db = validate_service(&doc, "db");
+    assert!(db.get("image").is_some(), "db missing 'image'");
+    let db_image = db.get("image").unwrap().as_str().unwrap();
+    assert!(db_image.contains("mariadb"), "db image should be mariadb");
+    assert!(
+        db_image.contains("10.11"),
+        "db image should use version 10.11"
+    );
+    let db_env = db.get("environment").unwrap();
+    assert_eq!(
+        db_env.get("MYSQL_DATABASE").unwrap().as_str().unwrap(),
+        "client_app"
+    );
+    assert_eq!(
+        db_env.get("MYSQL_ROOT_PASSWORD").unwrap().as_str().unwrap(),
+        "localdev"
+    );
+    let db_volumes = db.get("volumes").unwrap().as_sequence().unwrap();
+    let db_volume_strings: Vec<&str> = db_volumes
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(
+        db_volume_strings
+            .contains(&"./.effigy/runtime/compose/db.conf:/docker-entrypoint-initdb.d/10-extra-databases.sql:ro"),
+        "mariadb should mount an init script for extra databases: {db_volume_strings:?}"
+    );
+    assert!(
+        db.get("healthcheck").is_some(),
+        "MariaDB should have a healthcheck"
+    );
+
+    let cache = validate_service(&doc, "cache");
+    let cache_image = cache.get("image").unwrap().as_str().unwrap();
+    assert!(cache_image.contains("redis"));
+
+    let sessions = validate_service(&doc, "sessions");
+    let sessions_cmd = sessions.get("command").unwrap();
+    // Memcached command should include the memory flag.
+    let cmd_str = format!("{sessions_cmd:?}");
+    assert!(cmd_str.contains("128"), "memcached should use 128MB memory");
+
+    // The PHP service keeps its Composer paths and secret runtime tmpfs.
+    assert!(
+        compose_content.contains("COMPOSER_HOME: /home/dev/.config/composer"),
+        "missing composer home environment:\n{compose_content}"
+    );
+    assert!(
+        compose_content.contains("COMPOSER_CACHE_DIR: /home/dev/.cache/composer"),
+        "missing composer cache environment:\n{compose_content}"
+    );
+    assert!(
+        compose_content.contains("tmpfs:") && compose_content.contains("- /run/effigy/secrets"),
+        "missing php secret tmpfs mount:\n{compose_content}"
+    );
+
+    // 3. Validate persistent database and cache storage uses named volumes so
+    // each image owns filesystem permissions inside the runtime.
+    assert!(
+        compose_content.contains("client-project-db-data:/var/lib/mysql"),
+        "should have a named mariadb data volume:\n{compose_content}"
+    );
+    assert!(
+        compose_content.contains("client-project-cache-data:/data"),
+        "should have a named Redis data volume:\n{compose_content}"
+    );
+    let volumes = doc
+        .get("volumes")
+        .and_then(|value| value.as_mapping())
+        .expect("volumes");
+    assert!(
+        volumes
+            .keys()
+            .any(|k| { k.as_str().map(|s| s.contains("db-data")).unwrap_or(false) }),
+        "mariadb should emit a named data volume"
+    );
+
     // 4. Verify all 5 services are present.
-    for svc in &["app", "web", "db", "cache", "sessions"] {
-        validate_service(&doc, svc);
+    for name in &["app", "web", "db", "cache", "sessions"] {
+        validate_service(&doc, name);
     }
 
     // 5. Verify Dockerfile was written.
+    assert!(
+        assembly.dockerfiles.contains_key("app"),
+        "should have Dockerfile for php-fpm"
+    );
     let dockerfile_content = &assembly.dockerfiles["app"];
+    assert!(
+        dockerfile_content.contains("PHP_VERSION"),
+        "Dockerfile should reference PHP_VERSION"
+    );
     assert!(
         dockerfile_content.contains("install-php-extensions"),
         "Dockerfile should use install-php-extensions"
@@ -785,8 +744,28 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
         dockerfile_content.contains("id -gn dev"),
         "Dockerfile should derive the php-fpm group from the dev user's primary group"
     );
+    assert!(
+        dockerfile_content.contains("opcache.enable = 1"),
+        "Dockerfile should explicitly enable opcache for php-fpm:\n{dockerfile_content}"
+    );
+    assert!(
+        dockerfile_content.contains("realpath_cache_size = 4096K"),
+        "Dockerfile should explicitly tune PHP realpath cache for php-fpm:\n{dockerfile_content}"
+    );
+    assert!(
+        dockerfile_content.contains("short_open_tag = Off"),
+        "Dockerfile should explicitly disable short_open_tag for php-fpm:\n{dockerfile_content}"
+    );
+    assert!(
+        dockerfile_content.contains("opcache.revalidate_freq = 1"),
+        "Dockerfile should explicitly tune opcache revalidation for dev:\n{dockerfile_content}"
+    );
 
-    // 6. Verify nginx config was written.
+    // 6. Verify nginx and mariadb config files were written.
+    assert!(
+        assembly.config_files.contains_key("web.conf"),
+        "should have nginx config"
+    );
     let config_content = &assembly.config_files["web.conf"];
     assert!(
         config_content.contains("fastcgi_pass"),
@@ -800,56 +779,29 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
         config_content.contains("gzip on"),
         "nginx config should enable gzip"
     );
-
-    // 7. Verify the compose YAML has correct service configurations.
-    let app = validate_service(&doc, "app");
-
-    // PHP build args should include all extensions.
-    let build_args = app.get("build").unwrap().get("args").unwrap();
-    let ext_val = build_args.get("EXTENSIONS").unwrap().as_str().unwrap();
-    for ext in &[
-        "pdo_mysql",
-        "gd",
-        "redis",
-        "memcached",
-        "intl",
-        "exif",
-        "zip",
-        "bcmath",
-    ] {
-        assert!(
-            ext_val.contains(ext),
-            "extensions should include {ext}: {ext_val}"
-        );
-    }
-
-    // Node.js build arg should be present.
-    let node_val = build_args.get("NODE_VERSION").unwrap().as_str().unwrap();
-    assert_eq!(node_val, "20");
-
-    // MariaDB should have correct env vars.
-    let db = validate_service(&doc, "db");
-    let db_env = db.get("environment").unwrap();
-    assert_eq!(
-        db_env.get("MYSQL_DATABASE").unwrap().as_str().unwrap(),
-        "client_app"
-    );
-    assert_eq!(
-        db_env.get("MYSQL_ROOT_PASSWORD").unwrap().as_str().unwrap(),
-        "localdev"
-    );
-
-    // MariaDB should have a healthcheck.
     assert!(
-        db.get("healthcheck").is_some(),
-        "MariaDB should have a healthcheck"
+        assembly.config_files.contains_key("db.conf"),
+        "should have mariadb init config"
+    );
+    assert!(
+        assembly.config_files["db.conf"].contains("clientdb"),
+        "mariadb init config should create the configured database"
+    );
+    assert!(
+        assembly.config_files["db.conf"].contains("clientdb_test"),
+        "mariadb init config should create the extra database"
     );
 
+    // 7. Validate volume metadata.
     assert_eq!(assembly.volumes.len(), 5);
     assert!(assembly
         .volumes
         .iter()
         .any(|volume| volume.name == "client-project-db-data" && volume.persist));
+    assert!(assembly
+        .volumes
+        .iter()
+        .any(|volume| volume.name == "client-project-cache-data" && volume.persist));
     assert!(assembly
         .volumes
         .iter()

@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-
-use effigy_catalog::assembly::{ComposeAssembler, ServiceDeclaration};
+use effigy_catalog::assembly::ComposeAssembler;
 use effigy_catalog::fragment::{CatalogResolver, FragmentSource};
 
-use super::{bundled_resolver, validate_compose_structure, validate_service};
+use super::{bundled_resolver, svc, validate_compose_structure, validate_service};
 
 // --- Batch 5: Override precedence and inspection ---
 
@@ -118,342 +116,14 @@ fn extract_nonexistent_fragment_fails() {
 // --- Batch 6: End-to-end compose output and eject ---
 
 #[test]
-fn assembled_yaml_is_structurally_valid_compose() {
-    let resolver = bundled_resolver();
-    let assembler = ComposeAssembler::new(resolver);
-
-    let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("8.2".to_string()),
-                );
-                p.insert(
-                    "extensions".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("pdo_mysql".to_string()),
-                        toml::Value::String("gd".to_string()),
-                        toml::Value::String("redis".to_string()),
-                        toml::Value::String("memcached".to_string()),
-                        toml::Value::String("intl".to_string()),
-                    ]),
-                );
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String(".".to_string()),
-                );
-                p.insert(
-                    "isolated_dirs".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("vendor".to_string()),
-                        toml::Value::String("node_modules".to_string()),
-                    ]),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "web".to_string(),
-            catalog: "nginx".to_string(),
-            params: HashMap::new(),
-            variant: Some("laravel".to_string()),
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("10.11".to_string()),
-                );
-                p.insert(
-                    "databases".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("clientdb".to_string()),
-                        toml::Value::String("clientdb_test".to_string()),
-                    ]),
-                );
-                p.insert(
-                    "password".to_string(),
-                    toml::Value::String("devpass".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "sessions".to_string(),
-            catalog: "memcached".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert("memory".to_string(), toml::Value::Integer(128));
-                p
-            },
-            variant: None,
-            config: None,
-        },
-    ];
-
-    let result = assembler
-        .assemble(
-            &services,
-            "client-project",
-            ".",
-            ".effigy-catalog",
-            1000,
-            1000,
-        )
-        .unwrap();
-
-    // 1. Validate the YAML parses and has correct structure.
-    let doc = validate_compose_structure(&result.compose_yaml);
-
-    // 2. Validate each service exists and has expected properties.
-    let app = validate_service(&doc, "app");
-    assert!(app.get("build").is_some(), "app missing 'build'");
-    assert!(app.get("volumes").is_some(), "app missing 'volumes'");
-    assert!(
-        app.get("working_dir").is_some(),
-        "app missing 'working_dir'"
-    );
-    assert!(
-        app.get("environment").is_some(),
-        "app missing 'environment'"
-    );
-    let app_volumes = app.get("volumes").unwrap().as_sequence().unwrap();
-    let app_volume_strings: Vec<&str> = app_volumes
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect();
-    assert!(
-        app_volume_strings.contains(&".:/var/www/html"),
-        "app should mount the repo at the workspace working dir"
-    );
-
-    // PHP extensions should be in the build args.
-    let build_args = app.get("build").unwrap().get("args").unwrap();
-    let ext_val = build_args.get("EXTENSIONS").unwrap().as_str().unwrap();
-    assert!(ext_val.contains("pdo_mysql"));
-    assert!(ext_val.contains("gd"));
-    assert!(ext_val.contains("redis"));
-    assert!(ext_val.contains("memcached"));
-    assert!(ext_val.contains("intl"));
-
-    // PHP should depend on mariadb (via depends_on).
-    assert!(
-        app.get("depends_on").is_some(),
-        "app should have depends_on for mariadb"
-    );
-    let depends = app.get("depends_on").unwrap();
-    assert!(
-        depends.get("db").is_some(),
-        "app should depend on 'db' service"
-    );
-
-    let web = validate_service(&doc, "web");
-    assert!(web.get("image").is_some(), "web missing 'image'");
-    assert!(web.get("ports").is_some(), "web missing 'ports'");
-    let web_volumes = web.get("volumes").unwrap().as_sequence().unwrap();
-    let web_volume_strings: Vec<&str> = web_volumes
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect();
-    assert!(
-        web_volume_strings.contains(&".:/var/www/html:ro"),
-        "web should mount the repo read-only at the workspace working dir"
-    );
-    assert!(
-        web_volume_strings
-            .contains(&"client-project-app-var-www-html-vendor:/var/www/html/vendor:ro"),
-        "web should mirror php-fpm isolated vendor volume read-only so front controllers inside vendor stay visible: {web_volume_strings:?}"
-    );
-    assert!(
-        web_volume_strings.contains(
-            &"client-project-app-var-www-html-node-modules:/var/www/html/node_modules:ro"
-        ),
-        "web should mirror php-fpm isolated node_modules volume read-only: {web_volume_strings:?}"
-    );
-
-    let db = validate_service(&doc, "db");
-    assert!(db.get("image").is_some(), "db missing 'image'");
-    let db_image = db.get("image").unwrap().as_str().unwrap();
-    assert!(db_image.contains("mariadb"), "db image should be mariadb");
-    assert!(
-        db_image.contains("10.11"),
-        "db image should use version 10.11"
-    );
-
-    let db_env = db.get("environment").unwrap();
-    assert_eq!(
-        db_env.get("MYSQL_DATABASE").unwrap().as_str().unwrap(),
-        "clientdb"
-    );
-    let db_volumes = db.get("volumes").unwrap().as_sequence().unwrap();
-    let db_volume_strings: Vec<&str> = db_volumes
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect();
-    assert!(
-        db_volume_strings
-            .contains(&"./.effigy/runtime/compose/db.conf:/docker-entrypoint-initdb.d/10-extra-databases.sql:ro"),
-        "mariadb should mount an init script for extra databases: {db_volume_strings:?}"
-    );
-
-    let cache = validate_service(&doc, "cache");
-    let cache_image = cache.get("image").unwrap().as_str().unwrap();
-    assert!(cache_image.contains("redis"));
-
-    let sessions = validate_service(&doc, "sessions");
-    let sessions_cmd = sessions.get("command").unwrap();
-    // Memcached command should include the memory flag.
-    let cmd_str = format!("{sessions_cmd:?}");
-    assert!(cmd_str.contains("128"), "memcached should use 128MB memory");
-
-    // 3. Validate persistent database storage uses a named volume so the
-    // database image owns filesystem permissions inside the runtime.
-    assert!(
-        result
-            .compose_yaml
-            .contains("client-project-db-data:/var/lib/mysql"),
-        "should have a named mariadb data volume:\n{}",
-        result.compose_yaml
-    );
-    let volumes = doc
-        .get("volumes")
-        .and_then(|value| value.as_mapping())
-        .expect("volumes");
-    assert!(
-        volumes
-            .keys()
-            .any(|k| { k.as_str().map(|s| s.contains("db-data")).unwrap_or(false) }),
-        "mariadb should emit a named data volume"
-    );
-
-    // 4. Validate artifacts.
-    assert!(
-        result.dockerfiles.contains_key("app"),
-        "should have Dockerfile for php-fpm"
-    );
-    assert!(
-        result.dockerfiles["app"].contains("PHP_VERSION"),
-        "Dockerfile should reference PHP_VERSION"
-    );
-    assert!(
-        result.dockerfiles["app"].contains("user = dev"),
-        "Dockerfile should reconfigure php-fpm workers onto the dev user"
-    );
-    assert!(
-        result.dockerfiles["app"].contains("id -gn dev"),
-        "Dockerfile should derive the php-fpm group from the dev user's primary group"
-    );
-    assert!(
-        result.dockerfiles["app"].contains("opcache.enable = 1"),
-        "Dockerfile should explicitly enable opcache for php-fpm:\n{}",
-        result.dockerfiles["app"]
-    );
-    assert!(
-        result.dockerfiles["app"].contains("realpath_cache_size = 4096K"),
-        "Dockerfile should explicitly tune PHP realpath cache for php-fpm:\n{}",
-        result.dockerfiles["app"]
-    );
-    assert!(
-        result.dockerfiles["app"].contains("short_open_tag = Off"),
-        "Dockerfile should explicitly disable short_open_tag for php-fpm:\n{}",
-        result.dockerfiles["app"]
-    );
-    assert!(
-        result.dockerfiles["app"].contains("opcache.revalidate_freq = 1"),
-        "Dockerfile should explicitly tune opcache revalidation for dev:\n{}",
-        result.dockerfiles["app"]
-    );
-
-    assert!(
-        result.config_files.contains_key("web.conf"),
-        "should have nginx config"
-    );
-    assert!(
-        result.config_files["web.conf"].contains("fastcgi_pass"),
-        "nginx config should have fastcgi_pass"
-    );
-    assert!(
-        result.config_files.contains_key("db.conf"),
-        "should have mariadb init config"
-    );
-    assert!(
-        result.config_files["db.conf"].contains("clientdb_test"),
-        "mariadb init config should create the extra database"
-    );
-
-    // 5. Validate volume metadata.
-    assert_eq!(result.volumes.len(), 5);
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "client-project-db-data" && volume.persist));
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "client-project-app-pnpm-store" && !volume.persist));
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "client-project-app-var-www-html-vendor" && !volume.persist));
-    assert!(result.volumes.iter().any(|volume| volume.name
-        == "client-project-app-var-www-html-node-modules"
-        && !volume.persist));
-}
-
-#[test]
 fn php_with_both_mariadb_and_redis_produces_valid_depends_on() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc("app", "php-fpm", "", None, None),
+        svc("db", "mariadb", "", None, None),
+        svc("cache", "redis", "", None, None),
     ];
 
     let result = assembler
@@ -474,33 +144,17 @@ fn rust_postgres_stack_assembles_correctly() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "postgres".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert("version".to_string(), toml::Value::String("16".to_string()));
-                p.insert(
-                    "databases".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("myapp".to_string()),
-                        toml::Value::String("myapp_test".to_string()),
-                    ]),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc(
+            "db",
+            "postgres",
+            r#"
+version = "16"
+databases = ["myapp", "myapp_test"]
+"#,
+            None,
+            None,
+        ),
+        svc("cache", "redis", "", None, None),
     ];
 
     let result = assembler
@@ -556,22 +210,8 @@ fn duplicate_service_names_rejected() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "postgres".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc("db", "mariadb", "", None, None),
+        svc("db", "postgres", "", None, None),
     ];
 
     let result = assembler.assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000);
@@ -600,14 +240,7 @@ fn single_redis_service_assembles_with_persistent_data_volume() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "cache".to_string(),
-        catalog: "redis".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("cache", "redis", "", None, None)];
 
     let result = assembler
         .assemble(&services, "minimal", ".", ".effigy-catalog", 1000, 1000)

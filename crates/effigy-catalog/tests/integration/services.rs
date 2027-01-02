@@ -1,11 +1,10 @@
-use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use effigy_catalog::assembly::{ComposeAssembler, ServiceDeclaration};
+use effigy_catalog::assembly::ComposeAssembler;
 
-use super::{bundled_resolver, validate_compose_structure, validate_service};
+use super::{bundled_resolver, svc, validate_compose_structure, validate_service};
 
 // --- Config file templating ───────────────────────────────────────────
 
@@ -16,22 +15,8 @@ fn nginx_config_resolves_php_service_name() {
 
     // Name the PHP service "php" instead of the conventional "app".
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "php".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "web".to_string(),
-            catalog: "nginx".to_string(),
-            params: HashMap::new(),
-            variant: Some("default".to_string()),
-            config: None,
-        },
+        svc("php", "php-fpm", "", None, None),
+        svc("web", "nginx", "", Some("default"), None),
     ];
 
     let result = assembler
@@ -56,36 +41,14 @@ fn nginx_config_resolves_document_root() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String("web".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "web".to_string(),
-            catalog: "nginx".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String("web".to_string()),
-                );
-                p
-            },
-            variant: Some("default".to_string()),
-            config: None,
-        },
+        svc("app", "php-fpm", r#"document_root = "web""#, None, None),
+        svc(
+            "web",
+            "nginx",
+            r#"document_root = "web""#,
+            Some("default"),
+            None,
+        ),
     ];
 
     let result = assembler
@@ -111,33 +74,18 @@ fn nginx_supports_genesis_rewrite_params_without_variant() {
     // The genesis params are nginx-side, so the config renders without a
     // variant and without a php-fpm service (default.conf falls back to
     // `app` for the fastcgi upstream when none exists).
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "web".to_string(),
-        catalog: "nginx".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "document_root".to_string(),
-                toml::Value::String(".".to_string()),
-            );
-            p.insert(
-                "rewrite_all_to".to_string(),
-                toml::Value::String("/vendor/genesis.php".to_string()),
-            );
-            p.insert(
-                "asset_fallback".to_string(),
-                toml::Value::String("/vendor/genesis.php".to_string()),
-            );
-            p.insert(
-                "error_page_404".to_string(),
-                toml::Value::String("/vendor/genesis.php".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "web",
+        "nginx",
+        r#"
+document_root = "."
+rewrite_all_to = "/vendor/genesis.php"
+asset_fallback = "/vendor/genesis.php"
+error_page_404 = "/vendor/genesis.php"
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -172,14 +120,7 @@ fn nginx_healthcheck_survives_compose_interpolation_and_treats_http_responses_as
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "web".to_string(),
-        catalog: "nginx".to_string(),
-        params: HashMap::new(),
-        variant: Some("default".to_string()),
-        config: None,
-    }];
+    let services = vec![svc("web", "nginx", "", Some("default"), None)];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -343,30 +284,17 @@ fn node_fragment_assembles_with_modules_volume() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "node".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "command".to_string(),
-                    toml::Value::String("npm run dev".to_string()),
-                );
-                p.insert("port".to_string(), toml::Value::Integer(5173));
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "postgres".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc(
+            "app",
+            "node",
+            r#"
+command = "npm run dev"
+port = 5173
+"#,
+            None,
+            None,
+        ),
+        svc("db", "postgres", "", None, None),
     ];
 
     let result = assembler
@@ -416,14 +344,7 @@ fn mailpit_fragment_assembles() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "mail".to_string(),
-        catalog: "mailpit".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("mail", "mailpit", "", None, None)];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -449,22 +370,8 @@ fn phpmyadmin_fragment_assembles() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "dbadmin".to_string(),
-            catalog: "phpmyadmin".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc("db", "mariadb", "", None, None),
+        svc("dbadmin", "phpmyadmin", "", None, None),
     ];
 
     let result = assembler
@@ -529,29 +436,14 @@ fn phpmyadmin_propagates_the_mariadb_root_password_both_ways() {
 
     let services = |password: &str| {
         vec![
-            ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "mariadb".to_string(),
-                params: {
-                    let mut p = HashMap::new();
-                    p.insert(
-                        "password".to_string(),
-                        toml::Value::String(password.to_string()),
-                    );
-                    p
-                },
-                variant: None,
-                config: None,
-            },
-            ServiceDeclaration {
-                shm_size: None,
-                name: "dbadmin".to_string(),
-                catalog: "phpmyadmin".to_string(),
-                params: HashMap::new(),
-                variant: None,
-                config: None,
-            },
+            svc(
+                "db",
+                "mariadb",
+                &format!("password = {password:?}"),
+                None,
+                None,
+            ),
+            svc("dbadmin", "phpmyadmin", "", None, None),
         ]
     };
 
@@ -660,14 +552,7 @@ fn every_catalog_healthcheck_names_only_tools_its_image_ships() {
 #[test]
 fn mariadb_assembles_with_an_init_process_that_reaps_health_check_children() {
     let assembler = ComposeAssembler::new(bundled_resolver());
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "db".to_string(),
-        catalog: "mariadb".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("db", "mariadb", "", None, None)];
     let result = assembler
         .assemble(&services, "init-check", ".", ".effigy-catalog", 1000, 1000)
         .unwrap();
@@ -683,14 +568,9 @@ fn mariadb_assembles_with_an_init_process_that_reaps_health_check_children() {
 
 fn assembled_shm_size(catalog: &str, shm_size: Option<&str>) -> Option<String> {
     let assembler = ComposeAssembler::new(bundled_resolver());
-    let services = vec![ServiceDeclaration {
-        shm_size: shm_size.map(str::to_owned),
-        name: "db".to_string(),
-        catalog: catalog.to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let mut service = svc("db", catalog, "", None, None);
+    service.shm_size = shm_size.map(str::to_owned);
+    let services = vec![service];
     let result = assembler
         .assemble(&services, "shm-check", ".", ".effigy-catalog", 1000, 1000)
         .unwrap();
@@ -1028,33 +908,17 @@ fn pgweb_fragment_assembles_for_postgres() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "postgres".to_string(),
-            catalog: "postgres".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("acme".to_string()),
-                );
-                p.insert(
-                    "password".to_string(),
-                    toml::Value::String("postgres".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "pgweb".to_string(),
-            catalog: "pgweb".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc(
+            "postgres",
+            "postgres",
+            r#"
+database = "acme"
+password = "postgres"
+"#,
+            None,
+            None,
+        ),
+        svc("pgweb", "pgweb", "", None, None),
     ];
 
     let result = assembler
@@ -1091,44 +955,26 @@ fn dbgate_fragment_assembles_for_postgres() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "postgres".to_string(),
-            catalog: "postgres".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("acme".to_string()),
-                );
-                p.insert(
-                    "password".to_string(),
-                    toml::Value::String("postgres".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "dbgate".to_string(),
-            catalog: "dbgate".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "database".to_string(),
-                    toml::Value::String("acme".to_string()),
-                );
-                p.insert(
-                    "connection_label".to_string(),
-                    toml::Value::String("Acme dev".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
+        svc(
+            "postgres",
+            "postgres",
+            r#"
+database = "acme"
+password = "postgres"
+"#,
+            None,
+            None,
+        ),
+        svc(
+            "dbgate",
+            "dbgate",
+            r#"
+database = "acme"
+connection_label = "Acme dev"
+"#,
+            None,
+            None,
+        ),
     ];
 
     let result = assembler
@@ -1199,22 +1045,16 @@ fn dbgate_fragment_emits_login_env_when_credentials_are_set() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "dbgate".to_string(),
-        catalog: "dbgate".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert("login".to_string(), toml::Value::String("dev".to_string()));
-            p.insert(
-                "password".to_string(),
-                toml::Value::String("from-the-vault".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "dbgate",
+        "dbgate",
+        r#"
+login = "dev"
+password = "from-the-vault"
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -1237,14 +1077,7 @@ fn silo_fragment_assembles_object_storage_with_volume() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "storage".to_string(),
-        catalog: "silo".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("storage", "silo", "", None, None)];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -1312,21 +1145,13 @@ fn elasticsearch_fragment_assembles_with_resource_limits() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "search".to_string(),
-        catalog: "elasticsearch".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "version".to_string(),
-                toml::Value::String("8.15.0".to_string()),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "search",
+        "elasticsearch",
+        r#"version = "8.15.0""#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -1361,89 +1186,25 @@ fn full_stack_with_all_services() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "web".to_string(),
-            catalog: "nginx".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "document_root".to_string(),
-                    toml::Value::String(".".to_string()),
-                );
-                p.insert(
-                    "rewrite_all_to".to_string(),
-                    toml::Value::String("/vendor/genesis.php".to_string()),
-                );
-                p.insert(
-                    "asset_fallback".to_string(),
-                    toml::Value::String(String::new()),
-                );
-                p.insert(
-                    "error_page_404".to_string(),
-                    toml::Value::String("/vendor/genesis.php".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "sessions".to_string(),
-            catalog: "memcached".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "mail".to_string(),
-            catalog: "mailpit".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "storage".to_string(),
-            catalog: "silo".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "search".to_string(),
-            catalog: "elasticsearch".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
+        svc("app", "php-fpm", "", None, None),
+        svc(
+            "web",
+            "nginx",
+            r#"
+document_root = "."
+rewrite_all_to = "/vendor/genesis.php"
+asset_fallback = ""
+error_page_404 = "/vendor/genesis.php"
+"#,
+            None,
+            None,
+        ),
+        svc("db", "mariadb", "", None, None),
+        svc("cache", "redis", "", None, None),
+        svc("sessions", "memcached", "", None, None),
+        svc("mail", "mailpit", "", None, None),
+        svc("storage", "silo", "", None, None),
+        svc("search", "elasticsearch", "", None, None),
     ];
 
     let result = assembler

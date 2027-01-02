@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-
-use effigy_catalog::assembly::{ComposeAssembler, ServiceDeclaration};
+use effigy_catalog::assembly::ComposeAssembler;
 use effigy_catalog::fragment::{CatalogResolver, FragmentSource};
 
-use super::bundled_resolver;
+use super::{bundled_resolver, svc};
 
 #[test]
 fn list_bundled_fragments() {
@@ -139,176 +137,17 @@ fn resolve_mariadb_with_volumes() {
 }
 
 #[test]
-fn assemble_php_mariadb_redis_stack() {
-    let resolver = bundled_resolver();
-    let assembler = ComposeAssembler::new(resolver);
-
-    let services = vec![
-        ServiceDeclaration {
-            shm_size: None,
-            name: "app".to_string(),
-            catalog: "php-fpm".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("8.3".to_string()),
-                );
-                p.insert(
-                    "extensions".to_string(),
-                    toml::Value::Array(vec![
-                        toml::Value::String("pdo_mysql".to_string()),
-                        toml::Value::String("gd".to_string()),
-                        toml::Value::String("redis".to_string()),
-                    ]),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "db".to_string(),
-            catalog: "mariadb".to_string(),
-            params: {
-                let mut p = HashMap::new();
-                p.insert(
-                    "version".to_string(),
-                    toml::Value::String("10.11".to_string()),
-                );
-                p
-            },
-            variant: None,
-            config: None,
-        },
-        ServiceDeclaration {
-            shm_size: None,
-            name: "cache".to_string(),
-            catalog: "redis".to_string(),
-            params: HashMap::new(),
-            variant: None,
-            config: None,
-        },
-    ];
-
-    let result = assembler
-        .assemble(
-            &services,
-            "test-project",
-            ".",
-            ".effigy-catalog",
-            1000,
-            1000,
-        )
-        .unwrap();
-
-    // Compose YAML should contain all three services.
-    assert!(
-        result.compose_yaml.contains("app:"),
-        "missing app service:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result.compose_yaml.contains("db:"),
-        "missing db service:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result.compose_yaml.contains("cache:"),
-        "missing cache service:\n{}",
-        result.compose_yaml
-    );
-
-    // PHP service should reference extensions.
-    assert!(
-        result.compose_yaml.contains("pdo_mysql gd redis"),
-        "missing extensions:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result
-            .compose_yaml
-            .contains("COMPOSER_HOME: /home/dev/.config/composer"),
-        "missing composer home environment:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result
-            .compose_yaml
-            .contains("COMPOSER_CACHE_DIR: /home/dev/.cache/composer"),
-        "missing composer cache environment:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result.compose_yaml.contains("tmpfs:")
-            && result.compose_yaml.contains("- /run/effigy/secrets"),
-        "missing php secret tmpfs mount:\n{}",
-        result.compose_yaml
-    );
-
-    // PHP service should depend on MariaDB.
-    assert!(
-        result.compose_yaml.contains("depends_on"),
-        "missing depends_on:\n{}",
-        result.compose_yaml
-    );
-
-    // MariaDB should use a named data volume owned inside the runtime.
-    assert!(
-        result
-            .compose_yaml
-            .contains("test-project-db-data:/var/lib/mysql"),
-        "missing named MariaDB data volume:\n{}",
-        result.compose_yaml
-    );
-    assert!(
-        result
-            .compose_yaml
-            .contains("test-project-cache-data:/data"),
-        "missing named Redis data volume:\n{}",
-        result.compose_yaml
-    );
-
-    // Should have a Dockerfile for php-fpm.
-    assert!(result.dockerfiles.contains_key("app"));
-    assert!(result.dockerfiles["app"].contains("PHP_VERSION"));
-
-    assert_eq!(result.volumes.len(), 3);
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "test-project-db-data" && volume.persist));
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "test-project-cache-data" && volume.persist));
-    assert!(result
-        .volumes
-        .iter()
-        .any(|volume| volume.name == "test-project-app-pnpm-store" && !volume.persist));
-}
-
-#[test]
 fn php_fpm_installs_configured_composer_global_packages() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "app".to_string(),
-        catalog: "php-fpm".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "composer_global_packages".to_string(),
-                toml::Value::Array(vec![toml::Value::String("phpunit/phpunit".to_string())]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "app",
+        "php-fpm",
+        r#"composer_global_packages = ["phpunit/phpunit"]"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -344,25 +183,16 @@ fn php_fpm_supports_node_globals_and_pnpm_tooling() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "app".to_string(),
-        catalog: "php-fpm".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "node_version".to_string(),
-                toml::Value::String("20".to_string()),
-            );
-            p.insert(
-                "node_global_packages".to_string(),
-                toml::Value::Array(vec![toml::Value::String("eclint".to_string())]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "app",
+        "php-fpm",
+        r#"
+node_version = "20"
+node_global_packages = ["eclint"]
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -448,57 +278,21 @@ fn php_fpm_supports_explicit_php_app_style_service_params() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "app".to_string(),
-        catalog: "php-fpm".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "version".to_string(),
-                toml::Value::String("8.4".to_string()),
-            );
-            p.insert(
-                "document_root".to_string(),
-                toml::Value::String(".".to_string()),
-            );
-            p.insert(
-                "node_version".to_string(),
-                toml::Value::String("20".to_string()),
-            );
-            p.insert(
-                "node_global_packages".to_string(),
-                toml::Value::Array(vec![toml::Value::String("eclint".to_string())]),
-            );
-            p.insert(
-                "composer_global_packages".to_string(),
-                toml::Value::Array(vec![toml::Value::String("acme/effigy".to_string())]),
-            );
-            p.insert(
-                "isolated_dirs".to_string(),
-                toml::Value::Array(vec![
-                    toml::Value::String("vendor".to_string()),
-                    toml::Value::String("node_modules".to_string()),
-                ]),
-            );
-            p.insert(
-                "extensions".to_string(),
-                toml::Value::Array(vec![
-                    toml::Value::String("pdo_mysql".to_string()),
-                    toml::Value::String("intl".to_string()),
-                    toml::Value::String("exif".to_string()),
-                    toml::Value::String("zip".to_string()),
-                    toml::Value::String("gd".to_string()),
-                    toml::Value::String("redis".to_string()),
-                    toml::Value::String("memcached".to_string()),
-                    toml::Value::String("opcache".to_string()),
-                ]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "app",
+        "php-fpm",
+        r#"
+version = "8.4"
+document_root = "."
+node_version = "20"
+node_global_packages = ["eclint"]
+composer_global_packages = ["acme/effigy"]
+isolated_dirs = ["vendor", "node_modules"]
+extensions = ["pdo_mysql", "intl", "exif", "zip", "gd", "redis", "memcached", "opcache"]
+"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -578,21 +372,13 @@ fn php_fpm_publishes_host_ports_when_requested() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "app".to_string(),
-        catalog: "php-fpm".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "host_ports".to_string(),
-                toml::Value::Array(vec![toml::Value::String("8938:8938".to_string())]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc(
+        "app",
+        "php-fpm",
+        r#"host_ports = ["8938:8938"]"#,
+        None,
+        None,
+    )];
 
     let result = assembler
         .assemble(
@@ -681,14 +467,7 @@ fn missing_required_param_error() {
     .expect("compose fragment");
     let resolver = CatalogResolver::new(Some(project.path().to_path_buf()));
     let assembler = ComposeAssembler::new(resolver);
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "keyed".to_string(),
-        catalog: "needs-key".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    }];
+    let services = vec![svc("keyed", "needs-key", "", None, None)];
 
     let error = assembler
         .assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000)
@@ -710,14 +489,7 @@ fn invalid_variant_error() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
-    let services = vec![ServiceDeclaration {
-        shm_size: None,
-        name: "web".to_string(),
-        catalog: "nginx".to_string(),
-        params: HashMap::new(),
-        variant: Some("nonexistent-variant".to_string()),
-        config: None,
-    }];
+    let services = vec![svc("web", "nginx", "", Some("nonexistent-variant"), None)];
 
     let result = assembler.assemble(&services, "test", ".", ".effigy-catalog", 1000, 1000);
     assert!(result.is_err());
