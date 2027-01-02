@@ -16,7 +16,6 @@ Built-in Tasks
 - container : Operate manifest-defined local container environments
 - contracts : Validate JSON contracts and print selection sets
 - defer : Run the configured `[defer]` fallback explicitly instead of relying on selector miss routing
-- deps : Inspect dependency state, manage machine-local links, and author committed Bun pins
 - help : Show general help (same as --help)
 - doctor : Built-in remedial health checks for environment, manifests, and task references
 - docs : Run documentation checks and related QA surfaces

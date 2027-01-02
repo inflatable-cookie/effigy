@@ -90,7 +90,6 @@ Pick the first Effigy command that matches the job.
 | Find runnable selectors | You need repo tasks or QA surfaces | `effigy tasks` (task `description` in text and `--json`) |
 | Inspect test shape | You need to know what `effigy test` will actually do | `effigy test --plan` |
 | Diagnose routing or repo health | Selector resolution is unclear, or health/drift is the task | `effigy doctor` |
-| Inspect local dependency links | Cargo/Bun desired state, drift, or lock/peer hygiene is the task | `effigy --json deps status` |
 | Run installed skill tasks | A skill owns task code but the current repo owns runtime effects | `effigy skill tasks --path <SKILL>` |
 | Inspect a selector without running it | You need resolved task, catalog, and command shape | `effigy --plan <selector>` or `effigy --json --plan <selector>` |
 | Execute work | A task or built-in already covers the operation | `effigy <selector>` |
@@ -136,7 +135,6 @@ Full built-in lookup: `references/built-in-surfaces.md`.
 | Bring local dev up | `effigy container up` then `effigy dev` |
 | Inspect work validation selectors | `effigy tasks` or `effigy test --plan` |
 | Repo health scan | `effigy doctor --verbose` |
-| Local dependency link health | `effigy --json deps status` |
 | Run an installed skill task | `effigy skill run [--path <SKILL>] <SKILL>/<TASK>` |
 | Set up a project | Follow `references/project-setup.md` (write `effigy.toml` from the project's real commands) |
 | Preview a starter manifest | `effigy init --dry-run` |
@@ -302,13 +300,6 @@ Note: `docs/knowledge/deployment-data-workflows.md`.
 deployment belongs in each project's own scripts, which a project can wire
 under `[tasks.deploy]` or any other task selector.
 
-**Local dependencies** — use `effigy deps link <cargo|bun> <PATH>` for
-ephemeral machine-local state. Use `effigy deps pin bun <PATH>` for a committed
-root-consumer override, then run `bun install` separately; reverse it with
-`unpin` plus another operator-run install. Status and doctor are read-only;
-never restore linked locks through Git.
-Guide: `docs/guides/077-local-dependency-linking.md`.
-
 **Release** — never mutate without explicit human instruction.
 Sequence: `references/release-protocol.md`.
 
@@ -327,7 +318,6 @@ Sequence: `references/release-protocol.md`.
 | Quick start | `docs/guides/021-quick-start-and-command-cookbook.md` |
 | Command reference | `docs/guides/025-command-reference-matrix.md` |
 | Managed task sessions | `docs/guides/012-dev-process-manager-tui.md` |
-| Local dependency linking | `docs/guides/077-local-dependency-linking.md` |
 | Distribution evidence | `docs/guides/062-distribution-system-guide.md` |
 | Containers / dev | `docs/guides/063-container-system-guide.md` |
 | Release | `docs/guides/051-release-orchestration.md` |

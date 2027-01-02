@@ -27,10 +27,6 @@ const NOT_A_COMMAND_FORM: &[(&str, &str)] = &[
         "effigy help sample",
         "`<group>` and `<command>` stand for one of the names the sentence lists, and no list value is a help topic's own name",
     ),
-    (
-        "effigy deps sample bun sample",
-        "two bare positional `{}` arguments (an operation and a library) that carry no placeholder name, so their value kind is unknowable",
-    ),
 ];
 
 /// Top-level words this grammar refuses outright.

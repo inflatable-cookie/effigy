@@ -279,13 +279,6 @@ pub const GENERAL_HELP_ENTRIES: &[GeneralHelpEntry] = &[
     },
     GeneralHelpEntry {
         group: HelpGroup::Admin,
-        command: "effigy deps",
-        description: "Inspect dependency state, manage machine-local links, and author committed Bun pins",
-        deferred_builtin: Some("deps"),
-        help_argument: Some("deps"),
-    },
-    GeneralHelpEntry {
-        group: HelpGroup::Admin,
         command: "effigy secrets",
         description: "Inspect declarations and manage the local encrypted secrets vault",
         deferred_builtin: Some("secrets"),

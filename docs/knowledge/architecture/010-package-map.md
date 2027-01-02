@@ -63,7 +63,7 @@ this map. Dependencies point down through these layers:
 
 - **0 Foundation:** core, catalog, changelog, data, env, exec, json-schema,
   process, runtime-plan and state. These have no internal dependencies.
-- **1 Primitives:** ui, context, deps, kernel, test-support, tui, cli and
+- **1 Primitives:** ui, context, kernel, test-support, tui, cli and
   secrets. The only same-layer edges are kernel, cli and tui to ui, and
   secrets and test-support to kernel.
 - **2 Manifest:** manifest, routing, scan, bootstrap and docs-policy. The
@@ -159,7 +159,6 @@ loader.
 | `effigy-docs-policy` | docs checks and policy validation helpers; recursive walks skip generated `target/` and `node_modules/` at entry ([030](030-docs-check-source-traversal.md)) |
 | `effigy-doctor` | doctor findings and diagnostics model |
 | `effigy-env` | env-schema integration and env contract helpers |
-| `effigy-deps` | machine-local dependency-link identities, Cargo/Bun inventory, Cargo and Bun planning/application/verification, observed status, and atomic desired-state stores |
 | `effigy-scan` | repository scans used by doctor/policy surfaces |
 | `effigy-core` | shared low-level primitives: build info, shell helpers, runtime-dir helpers (implicit `.effigy` / overlay ignore uses `$GIT_COMMON_DIR/info/exclude`, never `.gitignore`) |
 
@@ -316,7 +315,6 @@ Current retained small-crate rationale:
 | `effigy-exec` | Keep. Owns pure container-exec routing, cwd mapping, and alias logic without runtime side effects. |
 | `effigy-routing` | Keep. Explicit catalog membership, selector routing, and catalog lookup order stay independent from CLI and runner orchestration. |
 | `effigy-runtime-plan` | Keep. Pure activation request/plan/report model; small by design because side effects stay in runtime adapters. |
-| `effigy-deps` | Keep. Shared dependency-link state and report owner consumed by command and doctor surfaces without importing either shell. |
 | `effigy-process` | Keep. Host process primitives are reused across runner surfaces without importing container/runtime crates. |
 | `effigy-ui` | Keep. Renderer abstraction and output primitives keep domain crates out of top-level CLI rendering details. |
 | `effigy-tui` | Keep. Thin TUI-only composition boundary; intentionally tiny because the managed-run terminal and projection modules stay behind one crate-local seam. |

@@ -13,7 +13,7 @@ direction, not separate binaries.
 ```text
  façade    CLI parsing · help · one output owner (Outcome → text or JSON)
  engines   task engine · run supervisor · environment reconciler · gateway
-           delivery (release, state, deploy) · vault · deps · graph · bundles
+           delivery (release, state, deploy) · vault · graph · bundles
  adapters  compose backends · Colima · Docker · macOS platform (launchd,
            resolver, lo0) · mkcert
  kernel    effigy-kernel: identity · context · gate · store · run · custody

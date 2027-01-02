@@ -124,7 +124,6 @@ fn explain_row_value<'a>(rows: &'a [(String, String)], key: &str) -> &'a str {
 }
 
 mod core;
-mod dependency_health;
 mod duplicate_blocks;
 mod explain;
 mod god_files;

@@ -8,7 +8,6 @@ Current technical authority for Effigy.
 | Package Map | [010-package-map.md](010-package-map.md) |
 | Multiprocess TUI Config Contract | [011-multiprocess-tui-config-contract.md](011-multiprocess-tui-config-contract.md) |
 | Container infrastructure design | [020-container-infrastructure-design.md](020-container-infrastructure-design.md) |
-| Local Dependency Linking Architecture | [023-local-dependency-linking-architecture.md](023-local-dependency-linking-architecture.md) |
 | External Skill Task Execution | [025-external-skill-task-execution.md](025-external-skill-task-execution.md) |
 | Feature Placement And Command Surface Architecture | [026-feature-placement-and-command-surface.md](026-feature-placement-and-command-surface.md) |
 | Task Visibility And Grouping | [028-published-and-draft-task-surfaces.md](028-published-and-draft-task-surfaces.md) |

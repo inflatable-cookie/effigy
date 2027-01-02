@@ -82,13 +82,10 @@ effigy test cargo-nextest -- --test-threads=1
 Use built-in test planning when you want one entrypoint for mixed stacks and
 predictable suite selection.
 
-Keep focused Rust runs read-only. A focused run against a checkout whose
-sibling crates are source-linked resolves through `Cargo.lock`, and a plain
-Cargo invocation may rewrite that file as a side effect of collecting
-evidence:
+Keep focused Rust runs read-only so validation leaves `Cargo.lock` alone.
 
 ```sh
-effigy test:focused -p effigy-deps --lib -E 'test(cargo_unlink::tests::)'
+effigy test:focused -p effigy-cli --lib -E 'test(help)'
 effigy test -p app-api --locked
 ```
 
@@ -100,7 +97,6 @@ when `--locked` refuses, the error names what the resolver wanted to change.
 Deep dive:
 - [`013-testing-orchestration.md`](013-testing-orchestration.md)
 - [`048-built-in-test-suite-lifecycle-and-env.md`](048-built-in-test-suite-lifecycle-and-env.md)
-- [`077-local-dependency-linking.md`](077-local-dependency-linking.md)
 
 ### Repo scans
 
@@ -436,7 +432,6 @@ A `Cargo.lock` diff for a bounded dependency task should be explainable line by
 line: the named crates' version and checksum, and nothing else.
 
 Deep dive:
-- [`077-local-dependency-linking.md`](077-local-dependency-linking.md)
 - [`013-testing-orchestration.md`](013-testing-orchestration.md)
 
 ## Expected Outcome

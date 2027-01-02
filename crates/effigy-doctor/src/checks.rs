@@ -25,16 +25,12 @@ pub(super) fn run_structural_checks(
     deadline: Option<Instant>,
 ) -> bool {
     let context = DoctorCheckContext::new(resolved_root, manifest, ports, deadline);
-    let structural_complete = executor::run_registered_checks(
+    executor::run_registered_checks(
         definitions::structural_check_definitions(),
         &context,
         state,
         progress,
-    );
-    if !structural_complete {
-        return false;
-    }
-    crate::dependency_health::run_dependency_health_check(resolved_root, state, deadline)
+    )
 }
 
 pub(super) fn record_deep_checks_skipped(state: &mut DoctorState) {
