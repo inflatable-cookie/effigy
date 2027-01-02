@@ -1953,6 +1953,163 @@ fn refusal_accounting_boundary_observations_describe_no_attempt() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn bounded_shell_reports_unresponsive_colima_profile_repair_advice() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let raw_stderr = "error retrieving current runtime: empty value";
+    for (stage, expected_command) in [
+        ("status", "colima status"),
+        ("ps", "runtime ps"),
+        ("list", "list owned service"),
+    ] {
+        let fixture =
+            effigy_test_support::Fixture::workspace("effigy-bounded-unresponsive-").unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let bin = root.join("bin");
+        let home = root.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            repo.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine:3.20\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("effigy.toml"),
+            "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"effigy\"\ncompose_file = \"docker-compose.yml\"\nproject_name = \"demo-web\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+        )
+        .unwrap();
+        crate::runner::test_support::migrate_declared_compose_files(&repo);
+        let fake_colima = bin.join("colima");
+        let script = format!(
+            "#!/bin/sh\n\
+case \"$*\" in\n\
+  status*)\n\
+    if [ \"{stage}\" = \"status\" ]; then\n\
+      printf '{raw_stderr}\\n' >&2\n\
+      exit 1\n\
+    fi\n\
+    printf 'INFO[0000] colima is running\\n'\n\
+    exit 0\n\
+    ;;\n\
+  *\"-- ps --format\"*)\n\
+    if [ \"{stage}\" = \"ps\" ]; then\n\
+      printf '{raw_stderr}\\n' >&2\n\
+      exit 1\n\
+    fi\n\
+    printf 'demo-app\\tUp 1 minute\\t\\tdemo-web\\t%s\\tapp\\tfalse\\n' '{}'\n\
+    exit 0\n\
+    ;;\n\
+  *\"-- ps \"*)\n\
+    if [ \"{stage}\" = \"list\" ]; then\n\
+      printf '{raw_stderr}\\n' >&2\n\
+      exit 1\n\
+    fi\n\
+    exit 0\n\
+    ;;\n\
+  *)\n\
+    printf '{raw_stderr}\\n' >&2\n\
+    exit 1\n\
+    ;;\n\
+esac\n",
+            repo.display()
+        );
+        fs::write(&fake_colima, script).unwrap();
+        fs::set_permissions(&fake_colima, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _lock = lock_test();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = EnvGuard::set_many(&[
+            ("PATH", Some(path)),
+            ("HOME", Some(home.display().to_string())),
+            (
+                "EFFIGY_TEST_CONTAINERS_HOME",
+                Some(home.join(".effigy").display().to_string()),
+            ),
+            ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
+            ("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None),
+        ]);
+
+        let error = run_container(ContainerArgs {
+            subcommand: ContainerSubcommand::Shell {
+                name: Some("web".to_owned()),
+                service: Some("app".to_owned()),
+                command: Some("true".to_owned()),
+                bounded: Some(limits(30_000, 1024, 1024)),
+            },
+            repo_override: Some(repo),
+            output_json: true,
+        })
+        .expect_err("unresponsive colima must fail bounded shell");
+
+        let details = failure_details(&error);
+        assert_eq!(
+            details["failure"], "runtime_discovery_failed",
+            "stage {stage}: {details}"
+        );
+        assert_eq!(
+            details["phase"], "runtime_discovery",
+            "stage {stage}: {details}"
+        );
+        assert!(
+            details.get("stdout").is_none() && details.get("stderr").is_none(),
+            "bounded discovery refusal must not attach raw stream fields: {details}"
+        );
+
+        let message = error.to_string();
+        assert!(
+            message.contains("stopped responding"),
+            "stage {stage}: {message}"
+        );
+        assert!(
+            message.contains(expected_command),
+            "stage {stage}: {message}"
+        );
+        assert!(
+            message.contains("effigy container profile repair"),
+            "stage {stage}: {message}"
+        );
+        assert!(
+            message.contains("keep its data"),
+            "stage {stage}: {message}"
+        );
+        assert!(
+            message.contains("interrupts every project using the profile"),
+            "stage {stage}: {message}"
+        );
+        assert!(message.contains(raw_stderr), "stage {stage}: {message}");
+        let lowered = message.to_ascii_lowercase();
+        for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+            assert!(
+                !lowered.contains(forbidden),
+                "stage {stage}: must not mention `{forbidden}`: {message}"
+            );
+        }
+        let human = error.human_error();
+        assert!(
+            human
+                .next_action_text()
+                .is_some_and(|next| next.contains("effigy container profile repair")),
+            "stage {stage}: {human:?}"
+        );
+        assert!(
+            human
+                .evidence_lines()
+                .iter()
+                .any(|line| line.contains(raw_stderr)),
+            "stage {stage}: {human:?}"
+        );
+    }
+}
+
 /// In-container re-entry for the bounded surface: under the handoff marker
 /// the command runs locally through the caller's bounded budget instead of
 /// probing a host runtime. Refusal shims for every host runtime binary fail

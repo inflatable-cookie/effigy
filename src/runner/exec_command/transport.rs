@@ -20,7 +20,9 @@ use super::bounded::{run_command_capture_allow_failure_with_stdin, run_command_c
 use crate::runner::container_command::data_credentials::{
     wrap_credential_bootstrap, DataCredentialFile,
 };
-use crate::runner::container_command::{bounded_failure_error, bounded_phase_error};
+use crate::runner::container_command::{
+    bounded_failure_error, bounded_phase_error, bounded_runtime_phase_error,
+};
 use crate::runner::container_runtime_prep::OWNED_EXEC_VERIFICATION_TIMEOUT;
 use crate::runner::error::RunnerError;
 use crate::runner::exec_command::{BoundedCommandBudget, BoundedCommandPhase};
@@ -65,6 +67,23 @@ pub(in crate::runner) fn runtime_backend_is_running_bounded(
                 bounded_failure_error(policy, &policy.primary_service, budget, failure)
             })?;
         if !capture.status.success() {
+            let stdout = String::from_utf8_lossy(&capture.stdout);
+            let stderr = String::from_utf8_lossy(&capture.stderr);
+            if crate::runner::error::is_colima_runtime_unresponsive(&format!("{stdout}\n{stderr}"))
+            {
+                return Err(bounded_runtime_phase_error(
+                    policy,
+                    &policy.primary_service,
+                    budget,
+                    BoundedCommandPhase::RuntimeDiscovery,
+                    "runtime_discovery_failed",
+                    "colima status",
+                    &stdout,
+                    &stderr,
+                    "bounded container command could not inspect Colima runtime status",
+                    capture.status.code(),
+                ));
+            }
             return Ok(false);
         }
         return Ok(effigy_containers::colima::parse_colima_running(
