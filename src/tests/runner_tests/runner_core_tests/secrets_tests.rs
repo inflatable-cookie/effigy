@@ -2,25 +2,191 @@ use crate::runner::run_command;
 use crate::runner::tests::prelude::{
     parse_json_output_with_schema_version, temp_workspace, write_root_manifest, EnvGuard,
 };
+use crate::runner::RunnerError;
 use effigy_cli::{Command, SecretsArgs, SecretsExportFormat, SecretsSubcommand};
 use effigy_secrets::{
     local_dev_unlock_key_path, LocalDevUnlockKey, VaultEnvelope, VaultPlaintextPayload,
 };
 use std::fs;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+// ---- Shared setup -----------------------------------------------------------
+//
+// None of these helpers touches the passphrase environment: every test holds
+// its own `secret_test_env*` guard, so a command that stops asking for a
+// passphrase still fails the test that says it needs one.
+
+/// Runs one `effigy secrets` subcommand against `root`.
+fn secrets(
+    root: &Path,
+    subcommand: SecretsSubcommand,
+    output_json: bool,
+) -> Result<String, RunnerError> {
+    run_command(Command::Secrets(SecretsArgs {
+        subcommand,
+        repo_override: Some(root.to_path_buf()),
+        output_json,
+    }))
+}
+
+fn secrets_ok(root: &Path, subcommand: SecretsSubcommand, output_json: bool) -> String {
+    let label = format!("{subcommand:?}");
+    secrets(root, subcommand, output_json)
+        .unwrap_or_else(|error| panic!("secrets {label} should succeed: {error}"))
+}
+
+fn secrets_err(root: &Path, subcommand: SecretsSubcommand, output_json: bool) -> String {
+    let label = format!("{subcommand:?}");
+    match secrets(root, subcommand, output_json) {
+        Ok(out) => panic!("secrets {label} should fail, printed: {out}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn init(if_missing: bool) -> SecretsSubcommand {
+    SecretsSubcommand::Init { if_missing }
+}
+
+fn name_of(name: &str) -> String {
+    name.to_owned()
+}
+
+fn set_database_url() -> SecretsSubcommand {
+    SecretsSubcommand::Set {
+        name: name_of("database_url"),
+    }
+}
+
+fn get_database_url() -> SecretsSubcommand {
+    SecretsSubcommand::Get {
+        name: name_of("database_url"),
+    }
+}
+
+/// Creates the vault, then stores the value the caller's environment supplies
+/// for `database_url`.
+fn init_and_set(root: &Path) {
+    secrets_ok(root, init(false), false);
+    secrets_ok(root, set_database_url(), false);
+}
+
+/// The one export destination every export test uses.
+const EXPORT_DESTINATION: &str = ".effigy/runtime/secrets/local.env";
+
+fn export_local_env(root: &Path, output_json: bool) -> Result<String, RunnerError> {
+    secrets(
+        root,
+        SecretsSubcommand::Export {
+            format: SecretsExportFormat::Env,
+            output: PathBuf::from(EXPORT_DESTINATION),
+            yes: true,
+        },
+        output_json,
+    )
+}
+
+fn vault_path(root: &Path) -> PathBuf {
+    root.join(".effigy/secrets/local.vault")
+}
+
+fn read_test_vault(path: &Path) -> VaultEnvelope {
+    effigy_secrets::storage::read_envelope(path).expect("read vault")
+}
+
+/// The value stored under `name`, read straight from the vault file with
+/// `passphrase` and not through any command.
+fn stored_value(root: &Path, passphrase: &str, name: &str) -> Option<String> {
+    read_test_vault(&vault_path(root))
+        .decrypt_with_passphrase(passphrase)
+        .expect("decrypt")
+        .records
+        .get(name)
+        .map(|record| record.value.expose().to_owned())
+}
+
+/// The one vault manifest: `vault_extra` adds lines to `[secrets.vault]` and
+/// `rest` declares the keys (and anything else the test needs).
+fn vault_manifest(vault_extra: &str, rest: &str) -> String {
+    format!(
+        "[secrets]\nbackend = \"effigy-vault\"\n\n[secrets.vault]\npath = \".effigy/secrets/local.vault\"\n{vault_extra}\n{rest}"
+    )
+}
+
+const REQUIRED_DATABASE_URL: &str = r#"
+[secrets.keys.database_url]
+required = true
+targets = ["tasks", "containers"]
+description = "Postgres connection string"
+"#;
+
+fn declared_secrets_manifest() -> String {
+    vault_manifest("", REQUIRED_DATABASE_URL)
+}
+
+/// A root that declares the standard vault and key.
+fn declared_root(name: &str) -> PathBuf {
+    let root = temp_workspace(name);
+    write_root_manifest(&root, &declared_secrets_manifest());
+    root
+}
+
+/// Writes a vault file that does not parse.
+fn write_corrupt_vault(root: &Path, contents: &str) {
+    let vault_path = vault_path(root);
+    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault dir");
+    fs::write(&vault_path, contents).expect("write corrupt vault");
+}
+
+fn secret_test_env(passphrase: &str, value: Option<&str>) -> EnvGuard {
+    secret_test_env_with_new_passphrase(passphrase, value, None)
+}
+
+fn secret_test_env_with_new_passphrase(
+    passphrase: &str,
+    value: Option<&str>,
+    new_passphrase: Option<&str>,
+) -> EnvGuard {
+    EnvGuard::set_many(&[
+        (
+            "EFFIGY_TEST_SECRETS_PASSPHRASE",
+            Some(passphrase.to_owned()),
+        ),
+        ("EFFIGY_TEST_SECRETS_VALUE", value.map(str::to_owned)),
+        (
+            "EFFIGY_TEST_SECRETS_NEW_PASSPHRASE",
+            new_passphrase.map(str::to_owned),
+        ),
+    ])
+}
+
+fn secret_test_env_clear() -> EnvGuard {
+    // The guard holds the test lock, so no other test can cache a passphrase
+    // between this clear and the caller's reads.
+    let guard = EnvGuard::set_many(&[
+        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
+        ("EFFIGY_SECRET_PASSPHRASE", None),
+        ("EFFIGY_TEST_SECRETS_VALUE", None),
+        ("EFFIGY_TEST_SECRETS_NEW_PASSPHRASE", None),
+    ]);
+    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    guard
+}
+
 /// Seeds `path` at mode 0644 so an export into it starts from a destination
 /// that is readable beyond its owner.
 #[cfg(unix)]
-fn seed_export_destination(path: &std::path::Path, contents: &str) {
+fn seed_export_destination(path: &Path, contents: &str) {
     fs::create_dir_all(path.parent().expect("destination parent")).expect("mkdir");
     fs::write(path, contents).expect("seed destination contents");
     fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("seed destination mode");
 }
 
-fn destination_mode(path: &std::path::Path) -> u32 {
+#[cfg(unix)]
+fn destination_mode(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("destination exists")
         .permissions()
@@ -28,17 +194,14 @@ fn destination_mode(path: &std::path::Path) -> u32 {
         & 0o777
 }
 
+// ---- Declarations, init and doctor -------------------------------------------
+
 #[test]
 fn secrets_doctor_json_treats_missing_section_as_ok() {
     let root = temp_workspace("secrets-doctor-missing");
     write_root_manifest(&root, "[tasks.dev]\nrun = \"printf ok\"\n");
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("doctor should succeed");
+    let out = secrets_ok(&root, SecretsSubcommand::Doctor, true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["ok"].as_bool(), Some(true));
@@ -52,15 +215,9 @@ fn secrets_doctor_json_treats_missing_section_as_ok() {
 
 #[test]
 fn secrets_list_json_reports_declarations_without_values() {
-    let root = temp_workspace("secrets-list-json");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-list-json");
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::List,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("list should succeed");
+    let out = secrets_ok(&root, SecretsSubcommand::List, true);
 
     assert!(
         !out.contains("postgres://secret-value"),
@@ -88,15 +245,9 @@ fn secrets_list_json_reports_declarations_without_values() {
 
 #[test]
 fn secrets_list_text_reports_names_not_values() {
-    let root = temp_workspace("secrets-list-text");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-list-text");
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::List,
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("list should succeed");
+    let out = secrets_ok(&root, SecretsSubcommand::List, false);
 
     assert!(out.contains("[secrets] declarations"));
     assert!(out.contains("- database_url: required; targets=tasks,containers"));
@@ -114,35 +265,22 @@ backend = "effigy-vault"
 "#,
     );
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("doctor should fail on blockers");
+    let error = secrets_err(&root, SecretsSubcommand::Doctor, false);
 
-    assert!(error
-        .to_string()
-        .contains("`[secrets]` selects `effigy-vault` but `[secrets.vault]` is missing"));
+    assert!(error.contains("`[secrets]` selects `effigy-vault` but `[secrets.vault]` is missing"));
 }
 
 #[test]
 fn secrets_init_creates_empty_encrypted_vault() {
-    let root = temp_workspace("secrets-init");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-init");
     let _env = secret_test_env("vault-passphrase", None);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("init should succeed");
+    let out = secrets_ok(&root, init(false), true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("init"));
     assert_eq!(parsed["changed"].as_bool(), Some(true));
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let vault_path = vault_path(&root);
     assert!(vault_path.exists());
     let envelope = read_test_vault(&vault_path);
     let decrypted = envelope
@@ -159,21 +297,15 @@ fn secrets_init_creates_empty_encrypted_vault() {
         .records
         .is_empty());
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(local_dev_unlock_key_path(&vault_path))
-            .expect("local-dev key metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert_eq!(
+        destination_mode(&local_dev_unlock_key_path(&vault_path)),
+        0o600
+    );
 }
 
 #[test]
 fn secrets_init_non_tty_refusal_names_public_passphrase_environment_variable() {
-    let root = temp_workspace("secrets-init-non-tty-refusal");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-init-non-tty-refusal");
     let _env = EnvGuard::set_many(&[
         ("EFFIGY_MANAGED_PANE", None),
         ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
@@ -186,20 +318,15 @@ fn secrets_init_non_tty_refusal_names_public_passphrase_environment_variable() {
         "this test exercises the non-TTY refusal"
     );
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("secrets init needs a passphrase when no vault exists");
-    let message = error.to_string();
+    let message = secrets_err(&root, init(false), false);
+
     assert!(message.contains("EFFIGY_SECRET_PASSPHRASE"), "{message}");
     assert!(
         !message.contains("EFFIGY_TEST_SECRETS_PASSPHRASE"),
         "{message}"
     );
     assert!(
-        !root.join(".effigy/secrets/local.vault").exists(),
+        !vault_path(&root).exists(),
         "refusal must not create a vault"
     );
     crate::runner::secret_session::forget_session_passphrase_for_tests();
@@ -216,27 +343,14 @@ fn secrets_init_runs_configured_generate_task_when_present() {
     .expect("write generator script");
     write_root_manifest(
         &root,
-        r#"
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-generate = { rhai = "scripts/generate-dev-secrets.rhai", run_in = "host" }
-
-[secrets.keys.database_url]
-required = false
-targets = ["rhai"]
-"#,
+        &vault_manifest(
+            r#"generate = { rhai = "scripts/generate-dev-secrets.rhai", run_in = "host" }"#,
+            "[secrets.keys.database_url]\nrequired = false\ntargets = [\"rhai\"]\n",
+        ),
     );
     let _env = secret_test_env("vault-passphrase", None);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("init should succeed");
+    let out = secrets_ok(&root, init(false), true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("init"));
@@ -244,27 +358,16 @@ targets = ["rhai"]
         parsed["summary"].as_str(),
         Some("generated local vault via configured task")
     );
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    let decrypted = envelope
-        .decrypt_with_passphrase("vault-passphrase")
-        .expect("decrypt");
     assert_eq!(
-        decrypted
-            .records
-            .get("database_url")
-            .expect("record")
-            .value
-            .expose(),
-        "postgres://secret-value"
+        stored_value(&root, "vault-passphrase", "database_url").as_deref(),
+        Some("postgres://secret-value")
     );
+    let vault_path = vault_path(&root);
     let local_dev_key = LocalDevUnlockKey::from_bytes(
-        fs::read(local_dev_unlock_key_path(
-            &root.join(".effigy/secrets/local.vault"),
-        ))
-        .expect("read local-dev key"),
+        fs::read(local_dev_unlock_key_path(&vault_path)).expect("read local-dev key"),
     )
     .expect("parse local-dev key");
-    let local_dev = envelope
+    let local_dev = read_test_vault(&vault_path)
         .decrypt_with_local_dev_key(&local_dev_key)
         .expect("decrypt generated local-dev payload");
     assert_eq!(
@@ -278,33 +381,18 @@ targets = ["rhai"]
     );
 }
 
-fn run_secrets_init(
-    root: &std::path::Path,
-    if_missing: bool,
-    output_json: bool,
-) -> Result<String, String> {
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing },
-        repo_override: Some(root.to_path_buf()),
-        output_json,
-    }))
-    .map_err(|error| error.to_string())
-}
-
 /// Without `--if-missing`, a missing vault is created as before.
 #[test]
 fn secrets_init_if_missing_creates_a_missing_vault() {
-    let root = temp_workspace("secrets-init-if-missing-missing");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-init-if-missing-missing");
     let _env = secret_test_env("vault-passphrase", None);
 
-    let out = run_secrets_init(&root, true, true).expect("if-missing should create the vault");
+    let out = secrets_ok(&root, init(true), true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("init"));
     assert_eq!(parsed["changed"].as_bool(), Some(true));
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    assert!(envelope
+    assert!(read_test_vault(&vault_path(&root))
         .decrypt_with_passphrase("vault-passphrase")
         .expect("decrypt")
         .records
@@ -315,22 +403,21 @@ fn secrets_init_if_missing_creates_a_missing_vault() {
 /// modify, re-key or unlock it, and says so in text and `--json`.
 #[test]
 fn secrets_init_if_missing_is_a_no_op_for_an_existing_valid_vault() {
-    let root = temp_workspace("secrets-init-if-missing-noop");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let root = declared_root("secrets-init-if-missing-noop");
+    let vault_path = vault_path(&root);
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+        secrets_ok(&root, init(false), false);
     }
     // No passphrase is available here on a non-TTY test: any attempt to open
     // the vault would fail, so a success proves the no-op never unlocks it.
     let _env = secret_test_env_clear();
     let before = fs::read(&vault_path).expect("read the vault before the rerun");
 
-    let text = run_secrets_init(&root, true, false).expect("if-missing should be a no-op");
+    let text = secrets_ok(&root, init(true), false);
     assert!(text.contains("status: vault already initialized"), "{text}");
 
-    let json = run_secrets_init(&root, true, true).expect("if-missing --json should be a no-op");
+    let json = secrets_ok(&root, init(true), true);
     let parsed = parse_json_output_with_schema_version(&json, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("init"));
     assert_eq!(parsed["changed"].as_bool(), Some(false));
@@ -349,17 +436,17 @@ fn secrets_init_if_missing_is_a_no_op_for_an_existing_valid_vault() {
 /// Bare `secrets init` keeps its fail-closed refusal.
 #[test]
 fn secrets_init_still_refuses_an_existing_vault_without_if_missing() {
-    let root = temp_workspace("secrets-init-existing-refusal");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let root = declared_root("secrets-init-existing-refusal");
+    let vault_path = vault_path(&root);
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+        secrets_ok(&root, init(false), false);
     }
     let _env = secret_test_env_clear();
     let before = fs::read(&vault_path).expect("read the vault before the rerun");
 
-    let error = run_secrets_init(&root, false, false).expect_err("bare init must refuse");
+    let error = secrets_err(&root, init(false), false);
+
     assert!(error.contains("secrets vault already exists at"), "{error}");
     assert_eq!(
         fs::read(&vault_path).expect("read the vault after the refusal"),
@@ -370,17 +457,15 @@ fn secrets_init_still_refuses_an_existing_vault_without_if_missing() {
 /// A broken vault is never mistaken for a cleanly initialized one.
 #[test]
 fn secrets_init_if_missing_refuses_a_corrupt_existing_vault() {
-    let root = temp_workspace("secrets-init-if-missing-corrupt");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
-    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault dir");
-    fs::write(&vault_path, "{ not a vault").expect("write corrupt vault");
+    let root = declared_root("secrets-init-if-missing-corrupt");
+    write_corrupt_vault(&root, "{ not a vault");
     let _env = secret_test_env_clear();
 
-    let error = run_secrets_init(&root, true, false).expect_err("a corrupt vault must fail closed");
+    let error = secrets_err(&root, init(true), false);
+
     assert!(error.contains("is not valid"), "{error}");
     assert_eq!(
-        fs::read_to_string(&vault_path).expect("read the corrupt vault"),
+        fs::read_to_string(vault_path(&root)).expect("read the corrupt vault"),
         "{ not a vault"
     );
 }
@@ -405,17 +490,16 @@ fn generation_hook_env() -> EnvGuard {
 /// no-op contract as any other caller, not the bare-init shortcut.
 #[test]
 fn secrets_init_if_missing_in_a_generation_hook_is_a_no_op_for_a_valid_vault() {
-    let root = temp_workspace("secrets-init-if-missing-hook-noop");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let root = declared_root("secrets-init-if-missing-hook-noop");
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+        secrets_ok(&root, init(false), false);
     }
     let _env = generation_hook_env();
-    let before = fs::read(&vault_path).expect("read the vault before the rerun");
+    let before = fs::read(vault_path(&root)).expect("read the vault before the rerun");
 
-    let json = run_secrets_init(&root, true, true).expect("the hook rerun should be a no-op");
+    let json = secrets_ok(&root, init(true), true);
+
     let parsed = parse_json_output_with_schema_version(&json, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("init"));
     assert_eq!(parsed["changed"].as_bool(), Some(false));
@@ -424,7 +508,7 @@ fn secrets_init_if_missing_in_a_generation_hook_is_a_no_op_for_a_valid_vault() {
         Some("vault already initialized")
     );
     assert_eq!(
-        fs::read(&vault_path).expect("read the vault after the rerun"),
+        fs::read(vault_path(&root)).expect("read the vault after the rerun"),
         before
     );
 }
@@ -433,33 +517,29 @@ fn secrets_init_if_missing_in_a_generation_hook_is_a_no_op_for_a_valid_vault() {
 /// reported as initialized just because the reentrancy flag is set.
 #[test]
 fn secrets_init_if_missing_in_a_generation_hook_still_refuses_a_corrupt_vault() {
-    let root = temp_workspace("secrets-init-if-missing-hook-corrupt");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
-    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault dir");
-    fs::write(&vault_path, "{ not a vault").expect("write corrupt vault");
+    let root = declared_root("secrets-init-if-missing-hook-corrupt");
+    write_corrupt_vault(&root, "{ not a vault");
     let _env = generation_hook_env();
 
-    let error = run_secrets_init(&root, true, false).expect_err("a corrupt vault must fail closed");
+    let error = secrets_err(&root, init(true), false);
+
     assert!(error.contains("is not valid"), "{error}");
     assert_eq!(
-        fs::read_to_string(&vault_path).expect("read the corrupt vault"),
+        fs::read_to_string(vault_path(&root)).expect("read the corrupt vault"),
         "{ not a vault"
     );
 }
+
+// ---- Import, set, get and unset ----------------------------------------------
 
 #[test]
 fn secrets_import_creates_vault_from_dot_env_and_normalizes_keys() {
     let root = temp_workspace("secrets-import-create");
     write_root_manifest(
         &root,
-        r#"
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-
+        &vault_manifest(
+            "",
+            r#"
 [secrets.keys.openai_api_key]
 required = false
 targets = ["containers"]
@@ -468,6 +548,7 @@ targets = ["containers"]
 required = false
 targets = ["containers"]
 "#,
+        ),
     );
     fs::write(
         root.join(".env"),
@@ -476,14 +557,13 @@ targets = ["containers"]
     .expect("write env");
     let _env = secret_test_env("vault-passphrase", None);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Import {
-            input: std::path::PathBuf::from(".env"),
+    let out = secrets_ok(
+        &root,
+        SecretsSubcommand::Import {
+            input: PathBuf::from(".env"),
         },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("import should succeed");
+        true,
+    );
 
     assert!(!out.contains("openai-secret"));
     assert!(!out.contains("mailchimp-secret"));
@@ -494,154 +574,74 @@ targets = ["containers"]
     assert_eq!(parsed["changed"].as_bool(), Some(true));
     assert_eq!(parsed["imported"].as_array().expect("imported").len(), 2);
     assert_eq!(parsed["skipped_undeclared"][0].as_str(), Some("ENV_MODE"));
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    let decrypted = envelope
-        .decrypt_with_passphrase("vault-passphrase")
-        .expect("decrypt");
     assert_eq!(
-        decrypted
-            .records
-            .get("openai_api_key")
-            .expect("openai_api_key")
-            .value
-            .expose(),
-        "openai-secret"
+        stored_value(&root, "vault-passphrase", "openai_api_key").as_deref(),
+        Some("openai-secret")
     );
     assert_eq!(
-        decrypted
-            .records
-            .get("mailchimp_api_key")
-            .expect("mailchimp_api_key")
-            .value
-            .expose(),
-        "mailchimp-secret"
+        stored_value(&root, "vault-passphrase", "mailchimp_api_key").as_deref(),
+        Some("mailchimp-secret")
     );
 }
 
 #[test]
 fn secrets_import_does_not_create_vault_when_no_declared_keys_match() {
-    let root = temp_workspace("secrets-import-no-match");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-import-no-match");
     fs::write(root.join(".env"), "ENV_MODE='development'\n").expect("write env");
     let _env = secret_test_env("vault-passphrase", None);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Import {
-            input: std::path::PathBuf::from(".env"),
+    let out = secrets_ok(
+        &root,
+        SecretsSubcommand::Import {
+            input: PathBuf::from(".env"),
         },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("import should succeed");
+        true,
+    );
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("import"));
     assert_eq!(parsed["changed"].as_bool(), Some(false));
     assert_eq!(parsed["created_vault"].as_bool(), Some(false));
     assert_eq!(parsed["imported"].as_array().expect("imported").len(), 0);
-    assert!(!root.join(".effigy/secrets/local.vault").exists());
+    assert!(!vault_path(&root).exists());
 }
 
 #[test]
 fn secrets_set_stores_declared_secret_without_printing_value() {
-    let root = temp_workspace("secrets-set");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-set");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
+    secrets_ok(&root, init(false), false);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("set should succeed");
+    let out = secrets_ok(&root, set_database_url(), true);
 
     assert!(!out.contains("postgres://secret-value"));
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("set"));
     assert_eq!(parsed["name"].as_str(), Some("database_url"));
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    let decrypted = envelope
-        .decrypt_with_passphrase("vault-passphrase")
-        .expect("decrypt");
     assert_eq!(
-        decrypted
-            .records
-            .get("database_url")
-            .expect("record")
-            .value
-            .expose(),
-        "postgres://secret-value"
+        stored_value(&root, "vault-passphrase", "database_url").as_deref(),
+        Some("postgres://secret-value")
     );
 }
 
 #[test]
 fn secrets_get_prints_one_declared_secret_value() {
-    let root = temp_workspace("secrets-get");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-get");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Get {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("get should succeed");
+    let out = secrets_ok(&root, get_database_url(), false);
 
     assert_eq!(out, "postgres://secret-value");
 }
 
 #[test]
 fn secrets_get_json_returns_one_declared_secret_value() {
-    let root = temp_workspace("secrets-get-json");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-get-json");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Get {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("get should succeed");
+    let out = secrets_ok(&root, get_database_url(), true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("get"));
@@ -651,114 +651,69 @@ fn secrets_get_json_returns_one_declared_secret_value() {
 
 #[test]
 fn secrets_get_rejects_missing_stored_value() {
-    let root = temp_workspace("secrets-get-missing-value");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-get-missing-value");
     let _env = secret_test_env("vault-passphrase", None);
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
+    secrets_ok(&root, init(false), false);
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Get {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("get should fail");
+    let error = secrets_err(&root, get_database_url(), false);
 
-    assert!(error
-        .to_string()
-        .contains("secret `database_url` is not stored"));
+    assert!(error.contains("secret `database_url` is not stored"));
 }
 
 #[test]
 fn secrets_unset_removes_declared_secret() {
-    let root = temp_workspace("secrets-unset");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-unset");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Unset {
-            name: "database_url".to_owned(),
+    let out = secrets_ok(
+        &root,
+        SecretsSubcommand::Unset {
+            name: name_of("database_url"),
         },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("unset should succeed");
+        true,
+    );
 
     assert!(!out.contains("postgres://secret-value"));
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("unset"));
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    let decrypted = envelope
-        .decrypt_with_passphrase("vault-passphrase")
-        .expect("decrypt");
-    assert!(!decrypted.records.contains_key("database_url"));
+    assert_eq!(
+        stored_value(&root, "vault-passphrase", "database_url"),
+        None
+    );
 }
 
 #[test]
 fn secrets_set_rejects_undeclared_secret() {
-    let root = temp_workspace("secrets-set-undeclared");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-set-undeclared");
     let _env = secret_test_env("vault-passphrase", Some("secret-value"));
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "missing".to_owned(),
+    let error = secrets_err(
+        &root,
+        SecretsSubcommand::Set {
+            name: name_of("missing"),
         },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("set should fail");
+        false,
+    );
 
-    assert!(error
-        .to_string()
-        .contains("secret `missing` is not declared under `[secrets.keys]`"));
+    assert!(error.contains("secret `missing` is not declared under `[secrets.keys]`"));
 }
+
+// ---- Locked vaults and doctor -------------------------------------------------
 
 #[test]
 fn secrets_doctor_reports_locked_vault_without_passphrase() {
-    let root = temp_workspace("secrets-doctor-locked");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-doctor-locked");
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init { if_missing: false },
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("init should succeed");
+        secrets_ok(&root, init(false), false);
     }
     // A vault no factor can open: no passphrase in this invocation, and no
     // local-dev key for a dev session to read it through.
-    let vault_path = root.join(".effigy/secrets/local.vault");
-    fs::remove_file(local_dev_unlock_key_path(&vault_path)).expect("remove local-dev key");
+    fs::remove_file(local_dev_unlock_key_path(&vault_path(&root))).expect("remove local-dev key");
     let _env = secret_test_env_clear();
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("locked doctor should warn but succeed");
+    let out = secrets_ok(&root, SecretsSubcommand::Doctor, true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert!(parsed["vault"].get("identity").is_none());
@@ -782,22 +737,13 @@ fn locked_vault_with_dev_session_generate_hook_stays_locked() {
     let root = temp_workspace("secrets-locked-dev-generate");
     write_root_manifest(
         &root,
-        r#"
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-generate = { rhai = "generate.rhai", run_in = "host" }
-
-[secrets.keys.database_url]
-required = true
-targets = ["tasks", "rhai"]
-
-[tasks.dev]
-run = "printf %s \"$DATABASE_URL\""
-secrets = "required"
-"#,
+        &format!(
+            "{}\n[tasks.dev]\nrun = \"printf %s \\\"$DATABASE_URL\\\"\"\nsecrets = \"required\"\n",
+            vault_manifest(
+                r#"generate = { rhai = "generate.rhai", run_in = "host" }"#,
+                "[secrets.keys.database_url]\nrequired = true\ntargets = [\"tasks\", \"rhai\"]\n",
+            )
+        ),
     );
     fs::write(
         root.join("generate.rhai"),
@@ -805,23 +751,13 @@ secrets = "required"
     )
     .expect("write generate script");
 
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let vault_path = vault_path(&root);
     let key_path = local_dev_unlock_key_path(&vault_path);
     let credential_path = local_unlock_credential_path(&vault_path);
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init { if_missing: false },
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("init should succeed");
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Lock,
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("lock should succeed");
+        secrets_ok(&root, init(false), false);
+        secrets_ok(&root, SecretsSubcommand::Lock, false);
     }
     assert!(!key_path.exists());
     assert!(!credential_path.exists());
@@ -868,47 +804,21 @@ secrets = "required"
     );
     assert!(updated.decrypt_with_local_dev_key(&key).is_err());
 
-    let _cleared = clear_session_secret_env();
-    let get_err = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Get {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("secrets get must still require passphrase");
-    assert!(get_err.to_string().contains("interactive TTY"), "{get_err}");
+    let _cleared = secret_test_env_clear();
+    let get_err = secrets_err(&root, get_database_url(), false);
+    assert!(get_err.contains("interactive TTY"), "{get_err}");
 }
 
 #[test]
 fn secrets_doctor_reports_the_local_dev_key_and_the_keys_it_can_read() {
-    let root = temp_workspace("secrets-doctor-local-dev-key");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-doctor-local-dev-key");
     {
         let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init { if_missing: false },
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("init should succeed");
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Set {
-                name: "database_url".to_owned(),
-            },
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("set should succeed");
+        init_and_set(&root);
     }
     let _env = secret_test_env_clear();
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("doctor should read the vault through the local-dev key");
+    let out = secrets_ok(&root, SecretsSubcommand::Doctor, true);
 
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["vault_state"]["status"].as_str(), Some("unlocked"));
@@ -927,80 +837,44 @@ fn secrets_doctor_reports_the_local_dev_key_and_the_keys_it_can_read() {
 #[cfg(unix)]
 #[test]
 fn secrets_doctor_blocks_unsafe_local_dev_key_permissions() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = temp_workspace("secrets-doctor-local-dev-key-permissions");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-doctor-local-dev-key-permissions");
     let _env = secret_test_env("vault-passphrase", None);
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    let key_path = local_dev_unlock_key_path(&root.join(".effigy/secrets/local.vault"));
+    secrets_ok(&root, init(false), false);
+    let key_path = local_dev_unlock_key_path(&vault_path(&root));
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))
         .expect("loosen local-dev key permissions");
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("doctor should block unsafe local-dev key permissions");
+    let error = secrets_err(&root, SecretsSubcommand::Doctor, false);
 
-    assert!(error
-        .to_string()
-        .contains("local-dev unlock key permissions are unsafe"));
+    assert!(error.contains("local-dev unlock key permissions are unsafe"));
 }
 
 #[test]
 fn secrets_doctor_blocks_missing_required_when_unlocked() {
-    let root = temp_workspace("secrets-doctor-missing-required");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-doctor-missing-required");
     let _env = secret_test_env("vault-passphrase", None);
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
+    secrets_ok(&root, init(false), false);
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect_err("doctor should block missing required");
+    let rendered = secrets_err(&root, SecretsSubcommand::Doctor, true);
 
-    let rendered = error.to_string();
     assert!(rendered.contains("required secret `database_url` is missing from the vault"));
     assert!(!rendered.contains("vault-passphrase"));
 }
 
 #[test]
 fn secrets_doctor_blocks_corrupt_vault() {
-    let root = temp_workspace("secrets-doctor-corrupt");
-    write_root_manifest(&root, declared_secrets_manifest());
-    let vault_path = root.join(".effigy/secrets/local.vault");
-    fs::create_dir_all(vault_path.parent().expect("parent")).expect("mkdir");
-    fs::write(&vault_path, "not-json").expect("write corrupt");
+    let root = declared_root("secrets-doctor-corrupt");
+    write_corrupt_vault(&root, "not-json");
     let _env = secret_test_env("vault-passphrase", None);
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("doctor should block corrupt vault");
+    let error = secrets_err(&root, SecretsSubcommand::Doctor, false);
 
-    assert!(error.to_string().contains("failed to parse secrets vault"));
+    assert!(error.contains("failed to parse secrets vault"));
 }
 
 #[test]
 fn secrets_doctor_blocks_undeclared_stored_values() {
-    let root = temp_workspace("secrets-doctor-undeclared");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-doctor-undeclared");
     let _env = secret_test_env("vault-passphrase", None);
     let mut payload = VaultPlaintextPayload::empty();
     payload.records.insert(
@@ -1010,160 +884,88 @@ fn secrets_doctor_blocks_undeclared_stored_values() {
     let envelope = payload
         .encrypt_with_passphrase("vault-passphrase")
         .expect("encrypt");
-    let vault_path = root.join(".effigy/secrets/local.vault");
     effigy_test_support::write_private_fixture(
-        &vault_path,
+        &vault_path(&root),
         envelope.to_json_pretty().expect("json").as_bytes(),
     )
     .expect("write vault");
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Doctor,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect_err("doctor should block undeclared stored value");
+    let rendered = secrets_err(&root, SecretsSubcommand::Doctor, true);
 
-    let rendered = error.to_string();
     assert!(rendered.contains("stored secret `orphan` is not declared under `[secrets.keys]`"));
     assert!(!rendered.contains("hidden"));
 }
 
+// ---- Export --------------------------------------------------------------------
+
 #[test]
 fn secrets_export_writes_env_file_without_printing_values() {
-    let root = temp_workspace("secrets-export-env");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-env");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
-            format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-            yes: true,
-        },
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("export should succeed");
+    let out = export_local_env(&root, true).expect("export should succeed");
 
     assert!(!out.contains("postgres://secret-value"));
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
     assert_eq!(parsed["action"].as_str(), Some("export"));
     assert_eq!(parsed["format"].as_str(), Some("env"));
     assert_eq!(parsed["keys_exported"][0].as_str(), Some("DATABASE_URL"));
-    let exported =
-        fs::read_to_string(root.join(".effigy/runtime/secrets/local.env")).expect("read export");
+    let exported = fs::read_to_string(root.join(EXPORT_DESTINATION)).expect("read export");
     assert_eq!(exported, "DATABASE_URL=postgres://secret-value\n");
 }
 
 #[test]
 fn secrets_export_requires_yes_and_refuses_repo_root_env() {
-    let root = temp_workspace("secrets-export-guardrails");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-guardrails");
 
-    let missing_yes = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
+    let missing_yes = secrets_err(
+        &root,
+        SecretsSubcommand::Export {
             format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
+            output: PathBuf::from(EXPORT_DESTINATION),
             yes: false,
         },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("missing yes should fail");
-    assert!(missing_yes.to_string().contains("requires `--yes`"));
+        false,
+    );
+    assert!(missing_yes.contains("requires `--yes`"));
 
-    let root_env = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
+    let root_env = secrets_err(
+        &root,
+        SecretsSubcommand::Export {
             format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".env"),
+            output: PathBuf::from(".env"),
             yes: true,
         },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("repo root .env should fail");
-    assert!(root_env
-        .to_string()
-        .contains("refuses to write repo-root `.env`"));
+        false,
+    );
+    assert!(root_env.contains("refuses to write repo-root `.env`"));
 }
 
 #[test]
 fn secrets_export_blocks_missing_required_before_writing() {
-    let root = temp_workspace("secrets-export-missing-required");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-missing-required");
     let _env = secret_test_env("vault-passphrase", None);
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
+    secrets_ok(&root, init(false), false);
 
-    let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
-            format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-            yes: true,
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect_err("missing required should fail");
+    let error = export_local_env(&root, false).expect_err("missing required should fail");
 
     assert!(error
         .to_string()
         .contains("required secret(s) missing from the vault"));
-    assert!(!root.join(".effigy/runtime/secrets/local.env").exists());
+    assert!(!root.join(EXPORT_DESTINATION).exists());
 }
 
 #[test]
 #[cfg(unix)]
 fn secrets_export_fresh_file_mode_is_owner_only() {
-    let root = temp_workspace("secrets-export-fresh-mode");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-fresh-mode");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
-            format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-            yes: true,
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("export should succeed");
+    export_local_env(&root, false).expect("export should succeed");
 
-    let output = root.join(".effigy/runtime/secrets/local.env");
+    let output = root.join(EXPORT_DESTINATION);
     assert_eq!(destination_mode(&output), 0o600);
     assert_eq!(
         fs::read_to_string(&output).expect("read export"),
@@ -1174,36 +976,13 @@ fn secrets_export_fresh_file_mode_is_owner_only() {
 #[test]
 #[cfg(unix)]
 fn secrets_export_existing_destination_replaces_contents_and_secures_mode() {
-    let root = temp_workspace("secrets-export-existing-mode");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-existing-mode");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
-    let output = root.join(".effigy/runtime/secrets/local.env");
+    init_and_set(&root);
+    let output = root.join(EXPORT_DESTINATION);
     seed_export_destination(&output, "stale=contents\n");
 
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Export {
-            format: SecretsExportFormat::Env,
-            output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-            yes: true,
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("export should succeed");
+    export_local_env(&root, false).expect("export should succeed");
 
     assert_eq!(destination_mode(&output), 0o600);
     assert_eq!(
@@ -1219,24 +998,10 @@ fn secrets_export_existing_destination_replaces_contents_and_secures_mode() {
 #[test]
 #[cfg(all(unix, feature = "fault-injection"))]
 fn secrets_export_existing_destination_secures_mode_before_first_write() {
-    let root = temp_workspace("secrets-export-write-fault-mode");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-write-fault-mode");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
-    let output = root.join(".effigy/runtime/secrets/local.env");
+    init_and_set(&root);
+    let output = root.join(EXPORT_DESTINATION);
     seed_export_destination(&output, "stale=contents\n");
 
     let error = effigy_kernel::fault_injection::with_hook(
@@ -1247,17 +1012,7 @@ fn secrets_export_existing_destination_secures_mode_before_first_write() {
                 Ok(())
             }
         },
-        || {
-            run_command(Command::Secrets(SecretsArgs {
-                subcommand: SecretsSubcommand::Export {
-                    format: SecretsExportFormat::Env,
-                    output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-                    yes: true,
-                },
-                repo_override: Some(root.clone()),
-                output_json: false,
-            }))
-        },
+        || export_local_env(&root, false),
     )
     .expect_err("injected write failure should fail the export");
 
@@ -1283,24 +1038,10 @@ fn secrets_export_existing_destination_secures_mode_before_first_write() {
 #[test]
 #[cfg(all(unix, feature = "fault-injection"))]
 fn secrets_export_securing_failure_refuses_before_secret_bytes() {
-    let root = temp_workspace("secrets-export-secure-fault");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-secure-fault");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
-    let output = root.join(".effigy/runtime/secrets/local.env");
+    init_and_set(&root);
+    let output = root.join(EXPORT_DESTINATION);
     seed_export_destination(&output, "stale=contents\n");
 
     let error = effigy_kernel::fault_injection::with_hook(
@@ -1311,17 +1052,7 @@ fn secrets_export_securing_failure_refuses_before_secret_bytes() {
                 Ok(())
             }
         },
-        || {
-            run_command(Command::Secrets(SecretsArgs {
-                subcommand: SecretsSubcommand::Export {
-                    format: SecretsExportFormat::Env,
-                    output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-                    yes: true,
-                },
-                repo_override: Some(root.clone()),
-                output_json: false,
-            }))
-        },
+        || export_local_env(&root, false),
     )
     .expect_err("injected securing failure should fail the export");
 
@@ -1344,24 +1075,10 @@ fn secrets_export_securing_failure_refuses_before_secret_bytes() {
 #[test]
 #[cfg(all(unix, feature = "fault-injection"))]
 fn secrets_export_permissions_apply_to_opened_object_not_substituted_path() {
-    let root = temp_workspace("secrets-export-path-replacement");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-export-path-replacement");
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
-    let output = root.join(".effigy/runtime/secrets/local.env");
+    init_and_set(&root);
+    let output = root.join(EXPORT_DESTINATION);
     let alias = root.join(".effigy/runtime/secrets/local.env.alias");
     let replacement = root.join(".effigy/runtime/secrets/replacement.env");
     seed_export_destination(&output, "stale=contents\n");
@@ -1379,17 +1096,7 @@ fn secrets_export_permissions_apply_to_opened_object_not_substituted_path() {
                 Ok(())
             }
         },
-        || {
-            run_command(Command::Secrets(SecretsArgs {
-                subcommand: SecretsSubcommand::Export {
-                    format: SecretsExportFormat::Env,
-                    output: std::path::PathBuf::from(".effigy/runtime/secrets/local.env"),
-                    yes: true,
-                },
-                repo_override: Some(root.clone()),
-                output_json: false,
-            }))
-        },
+        || export_local_env(&root, false),
     )
     .expect("export should succeed");
 
@@ -1415,34 +1122,15 @@ fn secrets_export_permissions_apply_to_opened_object_not_substituted_path() {
 
 #[test]
 fn secrets_change_passphrase_reencrypts_existing_vault() {
-    let root = temp_workspace("secrets-change-passphrase");
-    write_root_manifest(&root, declared_secrets_manifest());
+    let root = declared_root("secrets-change-passphrase");
     let _env = secret_test_env_with_new_passphrase(
         "old-vault-passphrase",
         Some("postgres://secret-value"),
         Some("new-vault-passphrase"),
     );
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init { if_missing: false },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("init should succeed");
-    run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Set {
-            name: "database_url".to_owned(),
-        },
-        repo_override: Some(root.clone()),
-        output_json: false,
-    }))
-    .expect("set should succeed");
+    init_and_set(&root);
 
-    let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::ChangePassphrase,
-        repo_override: Some(root.clone()),
-        output_json: true,
-    }))
-    .expect("change-passphrase should succeed");
+    let out = secrets_ok(&root, SecretsSubcommand::ChangePassphrase, true);
 
     assert!(!out.contains("postgres://secret-value"));
     let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
@@ -1450,77 +1138,13 @@ fn secrets_change_passphrase_reencrypts_existing_vault() {
     assert_eq!(parsed["changed"].as_bool(), Some(true));
     assert_eq!(parsed["records_preserved"].as_u64(), Some(1));
 
-    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
-    assert!(envelope
+    assert!(read_test_vault(&vault_path(&root))
         .decrypt_with_passphrase("old-vault-passphrase")
         .is_err());
-    let decrypted = envelope
-        .decrypt_with_passphrase("new-vault-passphrase")
-        .expect("decrypt with new passphrase");
     assert_eq!(
-        decrypted
-            .records
-            .get("database_url")
-            .expect("record")
-            .value
-            .expose(),
-        "postgres://secret-value"
+        stored_value(&root, "new-vault-passphrase", "database_url").as_deref(),
+        Some("postgres://secret-value")
     );
-}
-
-fn secret_test_env(passphrase: &str, value: Option<&str>) -> EnvGuard {
-    secret_test_env_with_new_passphrase(passphrase, value, None)
-}
-
-fn secret_test_env_with_new_passphrase(
-    passphrase: &str,
-    value: Option<&str>,
-    new_passphrase: Option<&str>,
-) -> EnvGuard {
-    EnvGuard::set_many(&[
-        (
-            "EFFIGY_TEST_SECRETS_PASSPHRASE",
-            Some(passphrase.to_owned()),
-        ),
-        ("EFFIGY_TEST_SECRETS_VALUE", value.map(str::to_owned)),
-        (
-            "EFFIGY_TEST_SECRETS_NEW_PASSPHRASE",
-            new_passphrase.map(str::to_owned),
-        ),
-    ])
-}
-
-fn secret_test_env_clear() -> EnvGuard {
-    // The guard holds the test lock, so no other test can cache a passphrase
-    // between this clear and the caller's reads.
-    let guard = EnvGuard::set_many(&[
-        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
-        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
-        ("EFFIGY_SECRET_PASSPHRASE", None),
-        ("EFFIGY_TEST_SECRETS_VALUE", None),
-        ("EFFIGY_TEST_SECRETS_NEW_PASSPHRASE", None),
-    ]);
-    crate::runner::secret_session::forget_session_passphrase_for_tests();
-    guard
-}
-
-fn read_test_vault(path: &std::path::Path) -> VaultEnvelope {
-    effigy_secrets::storage::read_envelope(path).expect("read vault")
-}
-
-fn declared_secrets_manifest() -> &'static str {
-    r#"
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-
-[secrets.keys.database_url]
-required = true
-targets = ["tasks", "containers"]
-description = "Postgres connection string"
-"#
 }
 
 // ---- A managed session's vault access (032, Q-007) --------------------------
@@ -1537,7 +1161,7 @@ use crate::runner::secret_session::{session_passphrase, session_secret_passphras
 use effigy_secrets::{local_unlock_credential_path, SecretValue, VaultSecretRecord};
 
 fn write_session_vault(
-    root: &std::path::Path,
+    root: &Path,
     passphrase: &str,
     with_local_dev_key: bool,
     records: &[(&str, &str)],
@@ -1549,18 +1173,15 @@ fn write_session_vault(
             VaultSecretRecord::new(SecretValue::new(*value)),
         );
     }
-    let vault_path = root.join(".effigy/secrets/local.vault");
+    let vault_path = vault_path(root);
     fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault parent");
     let envelope = if with_local_dev_key {
         let local_dev_key = LocalDevUnlockKey::generate().expect("generate local-dev key");
         let key_path = local_dev_unlock_key_path(&vault_path);
         fs::write(&key_path, local_dev_key.expose()).expect("write local-dev key");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-                .expect("secure local-dev key");
-        }
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+            .expect("secure local-dev key");
         payload
             .encrypt_with_passphrase_and_local_dev_key(passphrase, &local_dev_key)
             .expect("encrypt vault with local-dev key")
@@ -1579,47 +1200,56 @@ fn write_session_vault(
     .expect("write vault");
 }
 
-fn session_secrets_manifest() -> &'static str {
-    r#"
-[tasks.dev]
-run = "printf dev"
-
-[tasks.probe]
-run = "printf probe"
-secrets = "required"
-
-[secrets]
-backend = "effigy-vault"
-
-[secrets.vault]
-path = ".effigy/secrets/local.vault"
-
-[secrets.keys.database_url]
-required = true
-targets = ["tasks"]
-"#
+/// A root whose manifest declares a session (`dev`), a task that needs the
+/// secret, and the vault.
+fn session_root(name: &str) -> PathBuf {
+    let root = temp_workspace(name);
+    write_root_manifest(
+        &root,
+        &format!(
+            "[tasks.dev]\nrun = \"printf dev\"\n\n[tasks.probe]\nrun = \"printf probe\"\nsecrets = \"required\"\n\n{}",
+            vault_manifest(
+                "",
+                "[secrets.keys.database_url]\nrequired = true\ntargets = [\"tasks\"]\n"
+            )
+        ),
+    );
+    root
 }
 
-fn clear_session_secret_env() -> EnvGuard {
+/// The environment of a caller that supplies the passphrase on the public name.
+fn supplied_passphrase_env() -> EnvGuard {
     let guard = EnvGuard::set_many(&[
+        (
+            session_secret_passphrase_env(),
+            Some("vault-passphrase".to_owned()),
+        ),
         ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
         ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
-        (session_secret_passphrase_env(), None),
-        ("EFFIGY_TEST_SECRETS_VALUE", None),
-        ("EFFIGY_TEST_SECRETS_NEW_PASSPHRASE", None),
     ]);
     crate::runner::secret_session::forget_session_passphrase_for_tests();
     guard
+}
+
+/// The bytes a session's one-shot descriptor grant hands its children.
+fn take_grant_frame() -> Vec<u8> {
+    use std::io::Read;
+    let grant =
+        crate::runner::secret_session::take_child_grant().expect("a session with access grants it");
+    let mut frame = Vec::new();
+    std::fs::File::from(grant.into_reader())
+        .read_to_end(&mut frame)
+        .expect("read the grant frame");
+    frame
 }
 
 /// With no terminal and no source the session refuses before it starts
 /// anything, and the refusal names what is locked and what to run next.
 #[test]
 fn managed_session_refuses_a_locked_vault_without_a_terminal() {
-    let root = temp_workspace("session-secrets-refusal");
-    write_root_manifest(&root, session_secrets_manifest());
+    let root = session_root("session-secrets-refusal");
     write_session_vault(&root, "vault-passphrase", false, &[]);
-    let _env = clear_session_secret_env();
+    let _env = secret_test_env_clear();
 
     let error = resolve_managed_session_secret_access(&root, "dev", "default")
         .expect_err("a locked vault with no terminal must refuse");
@@ -1637,7 +1267,7 @@ fn managed_session_refuses_a_locked_vault_without_a_terminal() {
     );
     // Nothing was written and nothing was started: a refusal is not an
     // implicit `secrets unlock`.
-    assert!(!local_unlock_credential_path(&root.join(".effigy/secrets/local.vault")).exists());
+    assert!(!local_unlock_credential_path(&vault_path(&root)).exists());
     assert!(session_passphrase().is_none());
 }
 
@@ -1645,23 +1275,14 @@ fn managed_session_refuses_a_locked_vault_without_a_terminal() {
 /// the session starts receives it on the internal route, not the public name.
 #[test]
 fn managed_session_shares_a_caller_supplied_passphrase_with_children() {
-    let root = temp_workspace("session-secrets-caller");
-    write_root_manifest(&root, session_secrets_manifest());
+    let root = session_root("session-secrets-caller");
     write_session_vault(
         &root,
         "vault-passphrase",
         false,
         &[("database_url", "postgres://secret-value")],
     );
-    let _env = EnvGuard::set_many(&[
-        (
-            session_secret_passphrase_env(),
-            Some("vault-passphrase".to_owned()),
-        ),
-        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
-        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
-    ]);
-    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    let _env = supplied_passphrase_env();
 
     resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the caller supplied the passphrase");
@@ -1675,18 +1296,7 @@ fn managed_session_shares_a_caller_supplied_passphrase_with_children() {
 
     // The session's own children receive that access through the one-shot
     // descriptor grant, not an environment variable (effigy#338).
-    let grant =
-        crate::runner::secret_session::take_child_grant().expect("a session with access grants it");
-    let reader = std::fs::File::from(grant.into_reader());
-    let frame = {
-        use std::io::Read;
-        let mut frame = Vec::new();
-        let mut reader = reader;
-        reader
-            .read_to_end(&mut frame)
-            .expect("read the grant frame");
-        frame
-    };
+    let frame = take_grant_frame();
     assert!(
         frame.ends_with(b"vault-passphrase"),
         "the grant carries the session's passphrase"
@@ -1697,7 +1307,7 @@ fn managed_session_shares_a_caller_supplied_passphrase_with_children() {
             .any(|window| window == session_secret_passphrase_env().as_bytes()),
         "the public source name never reaches a child"
     );
-    assert!(!local_unlock_credential_path(&root.join(".effigy/secrets/local.vault")).exists());
+    assert!(!local_unlock_credential_path(&vault_path(&root)).exists());
 
     crate::runner::secret_session::forget_session_passphrase_for_tests();
 }
@@ -1706,21 +1316,14 @@ fn managed_session_shares_a_caller_supplied_passphrase_with_children() {
 /// does for a task today, and the session then shares what it read.
 #[test]
 fn managed_session_uses_a_sealed_credential_without_a_terminal() {
-    let root = temp_workspace("session-secrets-sealed");
-    write_root_manifest(&root, session_secrets_manifest());
+    let root = session_root("session-secrets-sealed");
     write_session_vault(&root, "vault-passphrase", false, &[]);
     {
         let _env = secret_test_env("vault-passphrase", None);
-        run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Unlock,
-            repo_override: Some(root.clone()),
-            output_json: false,
-        }))
-        .expect("unlock should seal a command credential");
+        secrets_ok(&root, SecretsSubcommand::Unlock, false);
     }
-    let _env = clear_session_secret_env();
-    let vault_path = root.join(".effigy/secrets/local.vault");
-    assert!(local_unlock_credential_path(&vault_path).exists());
+    let _env = secret_test_env_clear();
+    assert!(local_unlock_credential_path(&vault_path(&root)).exists());
 
     resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the sealed credential answers");
@@ -1736,22 +1339,21 @@ fn managed_session_uses_a_sealed_credential_without_a_terminal() {
 /// children's: a session that is not `dev` still asks once.
 #[test]
 fn managed_session_with_only_the_local_dev_key_still_asks_once() {
-    let root = temp_workspace("session-secrets-local-dev");
-    write_root_manifest(&root, session_secrets_manifest());
+    let root = session_root("session-secrets-local-dev");
     write_session_vault(
         &root,
         "vault-passphrase",
         true,
         &[("database_url", "postgres://secret-value")],
     );
-    let _env = clear_session_secret_env();
+    let _env = secret_test_env_clear();
 
     let error = resolve_managed_session_secret_access(&root, "serve", "default")
         .expect_err("the local-dev key does not answer a non-dev session");
     let message = error.to_string();
     assert!(message.contains("managed task `serve`"), "{message}");
     assert!(message.contains("effigy secrets unlock"), "{message}");
-    assert!(!local_unlock_credential_path(&root.join(".effigy/secrets/local.vault")).exists());
+    assert!(!local_unlock_credential_path(&vault_path(&root)).exists());
 }
 
 /// A session that declares no built-in vault has nothing locked to resolve.
@@ -1759,7 +1361,7 @@ fn managed_session_with_only_the_local_dev_key_still_asks_once() {
 fn managed_session_without_a_declared_vault_asks_nothing() {
     let root = temp_workspace("session-secrets-undeclared");
     write_root_manifest(&root, "[tasks.dev]\nrun = \"printf dev\"\n");
-    let _env = clear_session_secret_env();
+    let _env = secret_test_env_clear();
 
     resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("nothing is declared, so nothing is asked");
@@ -1771,32 +1373,14 @@ fn managed_session_without_a_declared_vault_asks_nothing() {
 /// work uses.
 #[test]
 fn managed_session_child_grant_carries_the_local_dev_marker() {
-    let root = temp_workspace("session-secrets-marker");
-    write_root_manifest(&root, session_secrets_manifest());
+    let root = session_root("session-secrets-marker");
     write_session_vault(&root, "vault-passphrase", false, &[]);
-    let _env = EnvGuard::set_many(&[
-        (
-            session_secret_passphrase_env(),
-            Some("vault-passphrase".to_owned()),
-        ),
-        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
-    ]);
-    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    let _env = supplied_passphrase_env();
     let local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
 
     resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the caller supplied the passphrase");
-    let grant =
-        crate::runner::secret_session::take_child_grant().expect("a session with access grants it");
-    let frame = {
-        use std::io::Read;
-        let mut frame = Vec::new();
-        let mut reader = std::fs::File::from(grant.into_reader());
-        reader
-            .read_to_end(&mut frame)
-            .expect("read the grant frame");
-        frame
-    };
+    let frame = take_grant_frame();
     assert_eq!(
         frame[9] & 1,
         1,

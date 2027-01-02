@@ -24,6 +24,7 @@ use crate::runner::gateway_client::{
     paths::{active_home, set_test_gateway_home},
 };
 use crate::runner::tests::prelude::*;
+use crate::runner::RunnerError;
 
 /// One manifest for every checkout: a declared apex, one HTTP route and the
 /// catalog `postgres` backing service. The task keeps the canonical declared
@@ -311,6 +312,103 @@ fn native_alias_addresses(test_name: &str) -> Option<Vec<Ipv4Addr>> {
     panic!("{test_name}: {detection}");
 }
 
+/// A private gateway, a primary checkout and one linked worktree of it,
+/// `run` with the primary, the worktree and the worktree's effective alias.
+fn in_scoped_checkout(name: &str, run: impl FnOnce(&Path, &Path, &str)) {
+    with_private_gateway(name, || {
+        let primary = primary_checkout(name);
+        let checkout = linked_worktree(&primary, "worktree-one");
+        let alias = effective_alias(&checkout, "postgres");
+        run(&primary, &checkout, &alias)
+    });
+}
+
+/// The shared manifest plus `extra`.
+fn write_fixture_manifest(checkout: &Path, extra: &str) {
+    fs::write(checkout.join("effigy.toml"), format!("{MANIFEST}\n{extra}"))
+        .expect("write the fixture manifest");
+}
+
+/// What a command recorded, without its trailing newline.
+fn recorded(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{} was not recorded: {error}", path.display()))
+        .trim()
+        .to_owned()
+}
+
+/// The caller's own `DATABASE_URL`: the declared canonical alias, which no
+/// route answers for a scoped checkout.
+fn inherited_url() -> EnvGuard {
+    EnvGuard::set_many(&[(
+        "DATABASE_URL",
+        Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
+    )])
+}
+
+/// A step that sets the URL on its own, leaving the command's environment alone.
+const SEED_OTHER_URL: &str = r#"{ id = "seed", run = "sh -lc 'echo $DATABASE_URL > /dev/null'", env = { DATABASE_URL = "postgres://other.example/db" } }"#;
+
+/// The host surfaces that deliver an environment to a command.
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    HostTask,
+    ManagedSession,
+    Suite,
+}
+
+const SURFACES: [Surface; 3] = [Surface::HostTask, Surface::ManagedSession, Surface::Suite];
+
+impl Surface {
+    /// Where this surface's command records what it received.
+    fn out(self, checkout: &Path) -> PathBuf {
+        checkout.join(format!("{self:?}.txt"))
+    }
+
+    /// The command: `printf`s the `DATABASE_URL` it received into `out`,
+    /// after `prefix`.
+    fn record_url(self, checkout: &Path, prefix: &str) -> String {
+        format!(
+            "{prefix}printf %s $DATABASE_URL > {}",
+            self.out(checkout).display()
+        )
+    }
+
+    /// Manifest lines for a surface whose command is `body`. `env` is the
+    /// command's own environment; `setup` is a step that runs first on the
+    /// session entry or the suite.
+    fn manifest(self, body: &str, env: Option<&str>, setup: Option<&str>) -> String {
+        let command = format!("run = \"sh -lc '{body}'\"\n");
+        let env = env.map_or(String::new(), |env| format!("env = {{ {env} }}\n"));
+        match self {
+            Surface::HostTask => {
+                assert!(setup.is_none(), "a host task has no setup step");
+                format!("[tasks.probe]\nrun_in = \"host\"\n{command}{env}\n")
+            }
+            Surface::ManagedSession => {
+                let setup = setup.map_or(String::new(), |step| format!(", setup = [{step}]"));
+                format!(
+                    "[tasks.record]\nrun_in = \"host\"\n{command}{env}\n\
+                     [tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  \
+                     {{ name = \"record\", task = \"record\", run_in = \"host\", start = 1{setup} }},\n]\n\n"
+                )
+            }
+            Surface::Suite => {
+                let setup = setup.map_or(String::new(), |step| format!("setup = [{step}]\n"));
+                format!("[test.suites.unit]\n{command}{env}{setup}\n")
+            }
+        }
+    }
+
+    fn run(self, checkout: &Path) -> Result<String, RunnerError> {
+        match self {
+            Surface::HostTask => run_task(checkout, "probe", &[]),
+            Surface::ManagedSession => run_task(checkout, "dev", &["--headless"]),
+            Surface::Suite => run_task(checkout, "test", &["unit"]),
+        }
+    }
+}
+
 #[test]
 fn each_scoped_host_task_reaches_only_its_own_declared_database_alias() {
     with_private_gateway("scoped-host-alias", || {
@@ -362,11 +460,6 @@ fn each_scoped_host_task_reaches_only_its_own_declared_database_alias() {
     });
 }
 
-/// The reachability half of the proof: each scope's task receives its own
-/// alias, the gateway forwards that alias to that scope's own backing service,
-/// and no scope's task ever reaches its sibling's database. Two real TCP
-/// backing services and the gateway's own TCP alias manager do the forwarding;
-/// only DNS and the container runtime are fixtures.
 /// Write the task that connects: it resolves the host of the URL Effigy
 /// delivered through the private resolver, then connects to that host on the
 /// URL's own port and records what it reached.
@@ -395,6 +488,17 @@ env = {{ DATABASE_URL = "postgres://app:secret@postgres.acme.test:5432/app", DNS
     )
 }
 
+/// A managed session whose only host workload connects: the session carries no
+/// `DATABASE_URL` of its own, so the declared alias comes from the session
+/// manifest's task env exactly as a consumer's configuration would.
+fn write_connect_session_manifest(checkout: &Path, dns_port: u16) {
+    let connect = connect_task_manifest(checkout, dns_port);
+    let manifest = format!(
+        "{connect}\n[tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  {{ name = \"connect\", task = \"connect\", run_in = \"host\", start = 1 }},\n]\n"
+    );
+    fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a connecting session");
+}
+
 /// Read what a connecting task recorded: the host and port it used, the
 /// address it resolved, and the token its backing service answered with.
 fn reached(checkout: &Path) -> (String, String, String, String) {
@@ -410,100 +514,167 @@ fn reached(checkout: &Path) -> (String, String, String, String) {
     )
 }
 
-/// A caller's inherited URL could reach a child unchanged and name another
-/// checkout's service, so both direct host tasks and managed workloads must
-/// refuse before publication and resolve to their own alias afterward.
-#[test]
-fn inherited_database_url_is_resolved_for_host_task_and_managed_session() {
-    with_private_gateway("scoped-host-alias-inherited-task-and-session", || {
-        let primary = primary_checkout("scoped-host-alias-inherited-task-and-session");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        write_managed_session_manifest_without_env(&checkout);
-        let manifest_path = checkout.join("effigy.toml");
-        let mut manifest = fs::read_to_string(&manifest_path).expect("read session manifest");
-        manifest.push_str(&format!(
-            "\n[tasks.inherited]\nrun_in = \"host\"\nrun = \"sh -lc 'printf %s $DATABASE_URL > {}'\"\n",
-            checkout.join("inherited-url.txt").display()
-        ));
-        fs::write(&manifest_path, manifest).expect("add host task to the shared manifest");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
+/// The reachability half of the proof, for one surface: each scope's command
+/// receives its own alias, the gateway forwards that alias to that scope's own
+/// backing service, and no scope ever reaches its sibling's database. Three
+/// real TCP backing services and the gateway's own TCP alias manager do the
+/// forwarding; only DNS and the container runtime are fixtures.
+fn each_scope_reaches_only_its_own_database(test: &str, fixture: &str, surface: Surface) {
+    let _environment = crate::contract_test_support::lock_test();
+    let Some(addresses) = native_alias_addresses(&format!("{}::{test}", module_path!())) else {
+        return;
+    };
+    // `with_private_gateway` owns the home's socket budget: `short_home` keeps
+    // `<home>/control.sock` inside macOS's 104-byte `SUN_LEN` even under a
+    // `/var/folders/.../T/` temp root, shortening the name if it has to
+    // (effigy#1275). The name only has to identify the proof.
+    with_private_gateway(fixture, || {
+        let primary = primary_checkout(fixture);
+        let one = linked_worktree(&primary, "worktree-one");
+        let two = linked_worktree(&primary, "worktree-two");
+        let primary_alias = "postgres.acme.test".to_owned();
+        let one_alias = effective_alias(&one, "postgres");
+        let two_alias = effective_alias(&two, "postgres");
+        assert_ne!(one_alias, two_alias, "each scope keeps its own apex");
 
-        let error = run_task(&checkout, "inherited", &[]).expect_err("host task must refuse");
-        assert_task_invocation_error_contains(
-            error,
-            &["DATABASE_URL", &alias, "effigy container web up"],
-        );
-        assert!(!checkout.join("inherited-url.txt").exists());
+        let databases = [
+            fake_database("database-primary"),
+            fake_database("database-one"),
+            fake_database("database-two"),
+        ];
+        for (((checkout, alias), address), database) in [
+            (&primary, &primary_alias),
+            (&one, &one_alias),
+            (&two, &two_alias),
+        ]
+        .iter()
+        .zip(addresses.iter())
+        .zip(databases.iter())
+        {
+            publish_alias_route_with_endpoint(checkout, alias, *address, 5432, database.port);
+        }
+        let dns_port = free_udp_port();
+        let gateway = start_private_gateway(dns_port);
+        gateway.wait_until_ready(&addresses);
+        for checkout in [&primary, &one, &two] {
+            match surface {
+                Surface::ManagedSession => write_connect_session_manifest(checkout, dns_port),
+                _ => write_connect_manifest(checkout, dns_port),
+            }
+        }
 
-        let error = run_task(&checkout, "dev", &["--headless"])
-            .expect_err("the session must refuse before its workload starts");
-        assert_task_invocation_error_contains(
-            error,
-            &["DATABASE_URL", &alias, "effigy container web up"],
-        );
-        assert!(!checkout.join("session-database-url.txt").exists());
-
-        publish_alias_route(&checkout, &alias);
-        run_task(&checkout, "inherited", &[]).expect("host task reaches its own service");
-        run_task(&checkout, "dev", &["--headless"]).expect("managed session reaches its service");
-        let expected = format!("postgres://app@{alias}:5432/app");
-        assert_eq!(
-            fs::read_to_string(checkout.join("inherited-url.txt"))
-                .expect("the host task recorded its URL")
-                .trim(),
-            expected
-        );
-        assert_eq!(
-            fs::read_to_string(checkout.join("session-database-url.txt"))
-                .expect("the managed workload recorded its URL")
-                .trim(),
-            expected
-        );
+        for (name, checkout, alias, own, siblings) in [
+            (
+                "the primary checkout",
+                &primary,
+                &primary_alias,
+                databases[0].token,
+                [databases[1].token, databases[2].token],
+            ),
+            (
+                "worktree one",
+                &one,
+                &one_alias,
+                databases[1].token,
+                [databases[0].token, databases[2].token],
+            ),
+            (
+                "worktree two",
+                &two,
+                &two_alias,
+                databases[2].token,
+                [databases[0].token, databases[1].token],
+            ),
+        ] {
+            gateway.wait_until_ready(&addresses);
+            match surface {
+                Surface::ManagedSession => run_task(checkout, "dev", &["--headless"]),
+                _ => run_task(checkout, "connect", &[]),
+            }
+            .unwrap_or_else(|error| panic!("{name}'s {surface:?} runs: {error}"));
+            let (host, port, _address, token) = reached(checkout);
+            assert_eq!(host, *alias, "{name} connected with its own alias");
+            assert_eq!(
+                port, "5432",
+                "{name} connected on the port its delivered URL declared"
+            );
+            assert_eq!(
+                token, own,
+                "{name}'s {surface:?} reached its own backing service, not a sibling's"
+            );
+            for sibling in siblings {
+                assert_ne!(token, sibling, "{name} never reaches a sibling");
+            }
+        }
     });
 }
 
-/// A configured host suite inherits the caller's environment too, so an
-/// inherited `DATABASE_URL` is resolved and proved like any other value
-/// (effigy#431 review).
+/// Each scope's host task connects with the URL Effigy delivered it — the same
+/// host, and the declared port 5432 — and reaches only its own backing
+/// service. The primary checkout keeps the declared name; the two linked
+/// worktrees use their own effective aliases. The private resolver and the
+/// gateway's own TCP alias manager are the two hops a client takes; only the
+/// container runtime is a fixture.
 #[test]
-fn a_configured_host_suite_resolves_and_proves_an_inherited_url() {
-    with_private_gateway("scoped-host-alias-suite-inherited", || {
-        let primary = primary_checkout("scoped-host-alias-suite-inherited");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        let out = checkout.join("suite-inherited-url.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [test.suites.unit]\n\
-             run = \"sh -lc 'echo $DATABASE_URL > {out}'\"\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a suite");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
+fn each_scoped_host_task_connects_to_only_its_own_test_database() {
+    each_scope_reaches_only_its_own_database(
+        "each_scoped_host_task_connects_to_only_its_own_test_database",
+        "scoped-host-database-reach",
+        Surface::HostTask,
+    );
+}
 
-        let error = run_task(&checkout, "test", &["unit"]).expect_err("the suite must refuse");
-        assert_task_invocation_error_contains(
-            error,
-            &["DATABASE_URL", &alias, "effigy container web up"],
-        );
-        assert!(!out.exists(), "the refused suite never ran its command");
+/// The same three-scope proof for a managed session: each scope's `effigy dev
+/// --headless` workload connects with the URL Effigy delivered it, on the
+/// declared port 5432, and reaches only its own backing service.
+#[test]
+fn each_scoped_managed_session_connects_to_only_its_own_test_database() {
+    each_scope_reaches_only_its_own_database(
+        "each_scoped_managed_session_connects_to_only_its_own_test_database",
+        "smdb-reach",
+        Surface::ManagedSession,
+    );
+}
 
-        publish_alias_route(&checkout, &alias);
-        run_task(&checkout, "test", &["unit"]).expect("the suite runs");
-        assert_eq!(
-            fs::read_to_string(&out)
-                .expect("the suite recorded its URL")
-                .trim(),
-            format!("postgres://app@{alias}:5432/app"),
-            "an inherited value is resolved for a configured suite"
-        );
+/// A caller's inherited URL could reach a child unchanged and name another
+/// checkout's service, so every host surface must refuse before publication
+/// and resolve to its own alias afterward. A configured suite inherits the
+/// caller's environment like any host task (effigy#431 review).
+#[test]
+fn an_inherited_database_url_is_refused_then_resolved_on_every_host_surface() {
+    in_scoped_checkout("scoped-host-alias-inherited", |_, checkout, alias| {
+        let manifest: String = SURFACES
+            .iter()
+            .map(|surface| surface.manifest(&surface.record_url(checkout, ""), None, None))
+            .collect();
+        write_fixture_manifest(checkout, &manifest);
+        let _env = inherited_url();
+
+        for surface in SURFACES {
+            let error = surface
+                .run(checkout)
+                .expect_err("the host surface must refuse");
+            assert_task_invocation_error_contains(
+                error,
+                &["DATABASE_URL", alias, "effigy container web up"],
+            );
+            assert!(
+                !surface.out(checkout).exists(),
+                "the refused {surface:?} never ran"
+            );
+        }
+
+        publish_alias_route(checkout, alias);
+        for surface in SURFACES {
+            surface
+                .run(checkout)
+                .unwrap_or_else(|error| panic!("{surface:?} reaches its own service: {error}"));
+            assert_eq!(
+                recorded(&surface.out(checkout)),
+                format!("postgres://app@{alias}:5432/app"),
+                "an inherited value is resolved for the {surface:?}"
+            );
+        }
     });
 }
 
@@ -512,64 +683,21 @@ fn a_configured_host_suite_resolves_and_proves_an_inherited_url() {
 /// (effigy#431 review).
 #[test]
 fn a_session_entry_override_keeps_the_inherited_value_out() {
-    with_private_gateway("scoped-host-alias-entry-override", || {
-        let primary = primary_checkout("scoped-host-alias-entry-override");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let out = checkout.join("entry-override.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [tasks.record]\n\
-             run_in = \"host\"\n\
-             run = \"sh -lc 'echo $DATABASE_URL > {out}'\"\n\
-             env = {{ DATABASE_URL = \"postgres://app@elsewhere.example:5432/db\" }}\n\
-             \n\
-             [tasks.dev]\n\
-             mode = \"tui\"\n\
-             concurrent = [\n\
-               {{ name = \"record\", task = \"record\", run_in = \"host\", start = 1 }},\n\
-             ]\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with an override entry");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
+    in_scoped_checkout("scoped-host-alias-entry-override", |_, checkout, _| {
+        let surface = Surface::ManagedSession;
+        let own = "postgres://app@elsewhere.example:5432/db";
+        let env = format!("DATABASE_URL = \"{own}\"");
+        let manifest = surface.manifest(&surface.record_url(checkout, ""), Some(&env), None);
+        write_fixture_manifest(checkout, &manifest);
+        let _env = inherited_url();
 
         // No route is published: the inherited value cannot reach the only host
         // workload, which delivers its own value for that key.
-        run_task(&checkout, "dev", &["--headless"]).expect("the session runs");
+        surface.run(checkout).expect("the session runs");
         assert_eq!(
-            fs::read_to_string(&out)
-                .expect("the workload recorded its URL")
-                .trim(),
-            "postgres://app@elsewhere.example:5432/db",
+            recorded(&surface.out(checkout)),
+            own,
             "the entry's own value reached the workload"
-        );
-    });
-}
-
-/// A container-bound session's `run_in = "host"` entry runs on the host, so it
-/// resolves this checkout's alias and is proved like any other host entry —
-/// through the public `effigy dev` path, before any container work starts
-/// (effigy#431 review).
-#[test]
-fn a_container_bound_session_proves_its_host_entry() {
-    with_private_gateway("scoped-host-alias-container-session", || {
-        let primary = primary_checkout("scoped-host-alias-container-session");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        write_container_bound_session(&checkout);
-
-        let error = run_task(&checkout, "dev", &["--headless"])
-            .expect_err("the session refuses before its container work starts");
-        assert_task_invocation_error_contains(
-            error,
-            &["postgres.acme.test", &alias, "effigy container web up"],
-        );
-        assert!(
-            !checkout.join("session-database-url.txt").exists(),
-            "the refused session never ran its host entry"
         );
     });
 }
@@ -578,11 +706,8 @@ fn a_container_bound_session_proves_its_host_entry() {
 /// the scoped alias, while the container-bound entry keeps its declared name.
 #[test]
 fn session_plans_scope_aliases_to_host_entries() {
-    with_private_gateway("scoped-host-alias-session-plans", || {
-        let primary = primary_checkout("scoped-host-alias-session-plans");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        write_container_bound_session(&checkout);
+    in_scoped_checkout("scoped-host-alias-session-plans", |_, checkout, alias| {
+        write_container_bound_session(checkout);
         let mut manifest = fs::read_to_string(checkout.join("effigy.toml"))
             .expect("read container-bound session manifest");
         manifest.push_str(
@@ -591,22 +716,22 @@ fn session_plans_scope_aliases_to_host_entries() {
         fs::write(checkout.join("effigy.toml"), manifest)
             .expect("add the host-bound session to the shared fixture");
 
-        let container_plan = run_task(&checkout, "dev", &["--plan"])
+        let container_plan = run_task(checkout, "dev", &["--plan"])
             .expect("the container-bound session plan renders");
         let host_entry = plan_entry(&container_plan, "host-entry");
-        assert!(host_entry.contains(&alias), "{host_entry}");
+        assert!(host_entry.contains(alias), "{host_entry}");
         let container_entry = plan_entry(&container_plan, "box-entry");
-        assert!(!container_entry.contains(&alias), "{container_entry}");
+        assert!(!container_entry.contains(alias), "{container_entry}");
         assert!(
             container_entry.contains("postgres.acme.test"),
             "{container_entry}"
         );
 
-        let host_plan = run_task(&checkout, "host-dev", &["--plan"])
+        let host_plan = run_task(checkout, "host-dev", &["--plan"])
             .expect("the host-bound session plan renders");
         let inherited = plan_entry(&host_plan, "inherited");
         assert!(
-            inherited.contains(&alias),
+            inherited.contains(alias),
             "an entry that inherits host placement resolves the alias: {inherited}"
         );
     });
@@ -625,26 +750,6 @@ fn plan_entry<'a>(plan: &'a str, name: &str) -> &'a str {
         .split("; ")
         .find(|entry| entry.contains(&format!("{name}: ")))
         .unwrap_or_else(|| panic!("the `{name}` entry renders: {plan}"))
-}
-
-/// A host-bound session whose workload declares no URL: the value can only come
-/// from the caller's environment.
-fn write_managed_session_manifest_without_env(checkout: &Path) {
-    let out = checkout.join("session-database-url.txt");
-    let manifest = format!(
-        "{MANIFEST}\n\
-         [tasks.record-inherited]\n\
-         run_in = \"host\"\n\
-         run = \"sh -lc 'printf %s $DATABASE_URL > {out}'\"\n\
-         \n\
-         [tasks.dev]\n\
-         mode = \"tui\"\n\
-         concurrent = [\n\
-           {{ name = \"record\", task = \"record-inherited\", run_in = \"host\", start = 1 }},\n\
-         ]\n",
-        out = out.display(),
-    );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with an inherited session");
 }
 
 /// The container-bound session fixture: the task binds to a workspace, one
@@ -740,18 +845,15 @@ fn a_worktrees_first_host_run_is_scoped() {
 /// (effigy#431 review).
 #[test]
 fn a_stale_alias_route_refuses() {
-    with_private_gateway("scoped-host-alias-stale", || {
-        let primary = primary_checkout("scoped-host-alias-stale");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
+    in_scoped_checkout("scoped-host-alias-stale", |_, checkout, alias| {
         // A published port nothing listens on: the stack stopped after the
         // route was written.
         let empty = closed_loopback_port();
-        publish_alias_route_with_endpoint(&checkout, &alias, Ipv4Addr::LOCALHOST, 5432, empty);
+        publish_alias_route_with_endpoint(checkout, alias, Ipv4Addr::LOCALHOST, 5432, empty);
 
-        let error = run_task(&checkout, "check", &[]).expect_err("the stale route must refuse");
+        let error = run_task(checkout, "check", &[]).expect_err("the stale route must refuse");
         let rendered = error.to_string();
-        assert!(rendered.contains(&alias), "{rendered}");
+        assert!(rendered.contains(alias), "{rendered}");
         assert!(
             rendered.contains(&format!("127.0.0.1:{empty}")),
             "the refusal names the published upstream nothing answers on: {rendered}"
@@ -760,43 +862,148 @@ fn a_stale_alias_route_refuses() {
     });
 }
 
-/// A sequence step that overrides a sensitive value does not deliver the
-/// secret of that name, so an unused sensitive alias must not refuse it
-/// (effigy#431 review).
-#[test]
-fn a_sequence_step_override_is_not_refused_by_an_unused_sensitive_value() {
-    with_private_gateway("scoped-host-alias-step-override", || {
-        let primary = primary_checkout("scoped-host-alias-step-override");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let out = checkout.join("step-override.txt");
-        fs::write(
-            checkout.join(".env.schema"),
-            "# The declared backing service @type=url @sensitive\nDATABASE_URL=\n",
-        )
-        .expect("env schema");
-        fs::write(
-            checkout.join(".env"),
-            "DATABASE_URL=postgres://app@postgres.acme.test:5432/from-dotenv\n",
-        )
-        .expect("dotenv");
-        let manifest = format!(
-            "{MANIFEST}\n[env_schema]\nschema = \".env.schema\"\n\n\
-             [tasks.override-step]\nrun_in = \"host\"\nrun = [\n\
-               {{ id = \"override\", run = \"sh -lc 'printf %s $DATABASE_URL > {out}'\", env = {{ DATABASE_URL = \"postgres://app@elsewhere.example:5432/app\" }} }},\n\
-             ]\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with an override step");
+/// How a scoped checkout's alias route is wrong before a run.
+#[derive(Clone, Copy)]
+enum Route {
+    /// Nothing is published.
+    Absent,
+    /// The route answers, but it records the primary checkout: resolving this
+    /// alias would reach another scope's database.
+    OwnedByPrimary,
+    /// The route is recorded with its published port withdrawn.
+    NoPublishedPort,
+}
 
-        run_task(&checkout, "override-step", &[]).expect("the overriding step proceeds");
-        assert_eq!(
-            fs::read_to_string(&out)
-                .expect("the step recorded its URL")
-                .trim(),
-            "postgres://app@elsewhere.example:5432/app",
-            "the step's own env value reached the child"
-        );
-    });
+/// One refusal: a surface, a broken route, and what the error names. The
+/// alias itself is always named, and nothing may have run.
+struct Refusal {
+    claim: &'static str,
+    route: Route,
+    /// Replaces the shared manifest with the surface's own, when it is not the
+    /// host task `check`.
+    manifest: Option<fn(&Path)>,
+    task: &'static str,
+    args: &'static [&'static str],
+    out: &'static str,
+    expect: &'static [&'static str],
+}
+
+impl Refusal {
+    /// The shared manifest's host task `check`.
+    fn host_task(claim: &'static str, route: Route, expect: &'static [&'static str]) -> Self {
+        Self {
+            claim,
+            route,
+            manifest: None,
+            task: "check",
+            args: &[],
+            out: "database-url.txt",
+            expect,
+        }
+    }
+
+    /// A headless `dev` session with no published backing service.
+    fn session(claim: &'static str, manifest: fn(&Path)) -> Self {
+        Self {
+            claim,
+            route: Route::Absent,
+            manifest: Some(manifest),
+            task: "dev",
+            args: &["--headless"],
+            out: "session-database-url.txt",
+            expect: &["postgres.acme.test", "effigy container web up"],
+        }
+    }
+}
+
+/// A managed session needs a `concurrent` entry; this one renders a host task
+/// through a task reference, which is the shape a real session uses for a host
+/// workload.
+fn write_managed_session_manifest(checkout: &Path) {
+    write_fixture_manifest(
+        checkout,
+        "[tasks.record-db-url]\n\
+         run_in = \"host\"\n\
+         run = \"sh -lc 'printf \\\"%s\\\\n\\\" \\\"$DATABASE_URL\\\" > \\\"$OUT\\\"'\"\n\
+         env = { DATABASE_URL = \"postgres://app:secret@postgres.acme.test:5432/app\", OUT = \"{repo}/session-database-url.txt\" }\n\
+         \n\
+         [tasks.dev]\n\
+         mode = \"tui\"\n\
+         concurrent = [\n\
+           { name = \"record\", task = \"record-db-url\", run_in = \"host\", start = 1 },\n\
+         ]\n",
+    );
+}
+
+/// Every refusal happens before the command starts, and names the alias it
+/// could not resolve.
+#[test]
+fn a_scoped_host_surface_refuses_before_it_runs_without_a_usable_backing_service() {
+    let refusals = [
+        Refusal::host_task(
+            "a host task with no published backing service",
+            Route::Absent,
+            &[
+                "DATABASE_URL",
+                "postgres.acme.test",
+                "no route for it is recorded",
+                "effigy container web up",
+            ],
+        ),
+        Refusal::host_task(
+            "a host task whose alias route another checkout owns",
+            Route::OwnedByPrimary,
+            &["belongs to"],
+        ),
+        Refusal::host_task(
+            "a host task whose alias route has no published port",
+            Route::NoPublishedPort,
+            &["names no published upstream port"],
+        ),
+        Refusal::session(
+            "a managed session with no published backing service",
+            write_managed_session_manifest,
+        ),
+        Refusal::session(
+            "a container-bound session's host entry",
+            write_container_bound_session,
+        ),
+    ];
+    for (index, refusal) in refusals.iter().enumerate() {
+        let fixture = format!("scoped-host-alias-refusal-{index}");
+        in_scoped_checkout(&fixture, |primary, checkout, alias| {
+            if let Some(write) = refusal.manifest {
+                write(checkout);
+            }
+            match refusal.route {
+                Route::Absent => {}
+                Route::OwnedByPrimary => {
+                    publish_alias_route(primary, alias);
+                }
+                Route::NoPublishedPort => {
+                    publish_alias_route(checkout, alias);
+                    let home = active_home(None).expect("fixture gateway home");
+                    let routes = load_desired_routes(&home).expect("published routes");
+                    let mut route = lookup_route(&routes, alias)
+                        .expect("published alias")
+                        .clone();
+                    route.tcp_target = None;
+                    upsert_desired_routes(&home, &[route]).expect("withdraw the published port");
+                }
+            }
+
+            let error = run_task(checkout, refusal.task, refusal.args)
+                .expect_err(&format!("{} must refuse", refusal.claim));
+            let mut expected = refusal.expect.to_vec();
+            expected.push(alias);
+            assert_task_invocation_error_contains(error, &expected);
+            assert!(
+                !checkout.join(refusal.out).exists(),
+                "{}: the refused command never ran",
+                refusal.claim
+            );
+        });
+    }
 }
 
 /// A scoped checkout whose container policy cannot load refuses rather than
@@ -804,16 +1011,14 @@ fn a_sequence_step_override_is_not_refused_by_an_unused_sensitive_value() {
 /// (effigy#431 review).
 #[test]
 fn a_scoped_checkout_with_an_unreadable_policy_refuses() {
-    with_private_gateway("scoped-host-alias-policy-error", || {
-        let primary = primary_checkout("scoped-host-alias-policy-error");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let broken = format!(
-            "{MANIFEST}\n[containers.broken]\nprimary_service = \"postgres\"\n\n\
-             [containers.broken.services.postgres]\ncatalog = \"no-such-catalog-service\"\n"
+    in_scoped_checkout("scoped-host-alias-policy-error", |_, checkout, _| {
+        write_fixture_manifest(
+            checkout,
+            "[containers.broken]\nprimary_service = \"postgres\"\n\n\
+             [containers.broken.services.postgres]\ncatalog = \"no-such-catalog-service\"\n",
         );
-        fs::write(checkout.join("effigy.toml"), broken).expect("manifest with a broken policy");
 
-        let error = run_task(&checkout, "check", &[]).expect_err("the run must refuse");
+        let error = run_task(checkout, "check", &[]).expect_err("the run must refuse");
         let rendered = error.to_string();
         assert!(
             rendered.contains("no-such-catalog-service"),
@@ -856,74 +1061,52 @@ run = "sh -lc 'printf member > \"$OUT\"'"
 env = { OUT = "OUT_PATH" }
 "#;
 
-/// A linked worktree whose root declares no `[containers]` registry, with one
-/// member that declares its own registry and a host task.
-fn member_registry_checkout(name: &str) -> (PathBuf, PathBuf) {
-    let primary = primary_checkout(name);
-    let checkout = linked_worktree(&primary, "worktree-one");
-    let out = checkout.join("member-ran.txt");
-    fs::write(checkout.join("effigy.toml"), NO_REGISTRY_ROOT).expect("root manifest");
-    fs::create_dir_all(checkout.join("pen")).expect("member directory");
-    fs::write(
-        checkout.join("pen/effigy.toml"),
-        PEN_WITH_REGISTRY.replace("OUT_PATH", &out.display().to_string()),
-    )
-    .expect("member manifest");
-    (checkout, out)
-}
-
-/// A checkout whose manifest declares no container registry runs a host task
-/// its member owns: absence of the registry is not a runtime-scope failure
-/// (effigy#431 follow-up, v0.15 P1).
+/// A host task runs when the checkout has no alias to resolve: its root
+/// declares no container registry and a member owns the task (effigy#431
+/// follow-up, v0.15 P1), or a declared registry has no environments, services
+/// or aliases. Absence of the registry is not a runtime-scope failure.
 #[test]
-fn a_member_host_task_runs_when_the_checkout_declares_no_registry() {
-    with_private_gateway("scoped-host-alias-member-registry", || {
-        let (checkout, out) = member_registry_checkout("scoped-host-alias-member-registry");
+fn a_host_task_runs_when_the_checkout_has_no_alias_to_resolve() {
+    with_private_gateway("scoped-host-alias-no-registry", || {
+        let primary = primary_checkout("scoped-host-alias-no-registry");
 
-        run_task(&checkout, "pen/check", &[])
-            .expect("the member's host task runs without a registry at the scope root");
-        assert_eq!(
-            fs::read_to_string(&out).expect("the member task recorded its output"),
-            "member"
-        );
-    });
-}
-
-/// A declared registry with no environments, services or aliases has nothing
-/// to resolve, so its host task runs as well.
-#[test]
-fn a_checkout_with_an_empty_registry_runs_its_host_task() {
-    with_private_gateway("scoped-host-alias-empty-registry", || {
-        let primary = primary_checkout("scoped-host-alias-empty-registry");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let out = checkout.join("empty-registry.txt");
+        let member = linked_worktree(&primary, "worktree-member");
+        let member_out = member.join("member-ran.txt");
+        fs::write(member.join("effigy.toml"), NO_REGISTRY_ROOT).expect("root manifest");
+        fs::create_dir_all(member.join("pen")).expect("member directory");
         fs::write(
-            checkout.join("effigy.toml"),
+            member.join("pen/effigy.toml"),
+            PEN_WITH_REGISTRY.replace("OUT_PATH", &member_out.display().to_string()),
+        )
+        .expect("member manifest");
+        run_task(&member, "pen/check", &[])
+            .expect("the member's host task runs without a registry at the scope root");
+        assert_eq!(recorded(&member_out), "member");
+
+        let empty = linked_worktree(&primary, "worktree-empty");
+        let empty_out = empty.join("empty-registry.txt");
+        fs::write(
+            empty.join("effigy.toml"),
             format!(
                 "[containers]\ndefault = \"web\"\n\n\
                  [tasks.check]\nrun_in = \"host\"\nrun = \"sh -lc 'printf empty > \\\"$OUT\\\"'\"\n\
                  env = {{ OUT = \"{}\" }}\n",
-                out.display()
+                empty_out.display()
             ),
         )
         .expect("manifest with an empty registry");
-
-        run_task(&checkout, "check", &[]).expect("an empty registry resolves no alias and runs");
-        assert_eq!(
-            fs::read_to_string(&out).expect("the task recorded its output"),
-            "empty"
-        );
+        run_task(&empty, "check", &[]).expect("an empty registry resolves no alias and runs");
+        assert_eq!(recorded(&empty_out), "empty");
     });
 }
 
-/// A sensitive value the task's own environment overrides is never delivered,
-/// so proving its alias would refuse a run that never uses it
-/// (effigy#431 review).
+/// A sensitive value the command's own environment overrides is never
+/// delivered, so proving its alias would refuse a run that never uses it. A
+/// sequence step that overrides it does not deliver the secret of that name
+/// either (effigy#431 review).
 #[test]
 fn an_overridden_sensitive_value_is_not_proved() {
-    with_private_gateway("scoped-host-alias-overridden-secret", || {
-        let primary = primary_checkout("scoped-host-alias-overridden-secret");
-        let checkout = linked_worktree(&primary, "worktree-one");
+    in_scoped_checkout("scoped-host-alias-overridden-secret", |_, checkout, _| {
         let out = checkout.join("overridden-url.txt");
         fs::write(
             checkout.join(".env.schema"),
@@ -931,431 +1114,106 @@ fn an_overridden_sensitive_value_is_not_proved() {
         )
         .expect("env schema");
         // The `@sensitive` environment carries the declared alias, but the
-        // task's own `env` wins and points somewhere else entirely.
+        // command's own `env` wins and points somewhere else entirely.
         fs::write(
             checkout.join(".env"),
             "DATABASE_URL=postgres://app@postgres.acme.test:5432/from-dotenv\n",
         )
         .expect("dotenv");
-        let manifest = format!(
-            "{MANIFEST}\n[env_schema]\nschema = \".env.schema\"\n\n\
-             [tasks.override]\nrun_in = \"host\"\n\
-             run = \"sh -lc 'printf %s $DATABASE_URL > {out}'\"\n\
-             env = {{ DATABASE_URL = \"postgres://app@elsewhere.example:5432/app\" }}\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with an override");
-
-        // No route is published: the secret's declared alias must not refuse a
-        // run whose own environment overrides it.
-        run_task(&checkout, "override", &[]).expect("the overriding run proceeds");
-        assert_eq!(
-            fs::read_to_string(&out)
-                .expect("the task recorded its URL")
-                .trim(),
-            "postgres://app@elsewhere.example:5432/app",
-            "the task's own env value reached the child"
-        );
-    });
-}
-
-/// Each scope's host task connects with the URL Effigy delivered it — the same
-/// host, and the declared port 5432 — and reaches only its own backing
-/// service. The primary checkout keeps the declared name; the two linked
-/// worktrees use their own effective aliases. The private resolver and the
-/// gateway's own TCP alias manager are the two hops a client takes; only the
-/// container runtime is a fixture.
-#[test]
-fn each_scoped_host_task_connects_to_only_its_own_test_database() {
-    let _environment = crate::contract_test_support::lock_test();
-    let Some(addresses) = native_alias_addresses(concat!(
-        module_path!(),
-        "::each_scoped_host_task_connects_to_only_its_own_test_database"
-    )) else {
-        return;
-    };
-    with_private_gateway("scoped-host-database-reach", || {
-        let primary = primary_checkout("scoped-host-database-reach");
-        let one = linked_worktree(&primary, "worktree-one");
-        let two = linked_worktree(&primary, "worktree-two");
-        let primary_alias = "postgres.acme.test".to_owned();
-        let one_alias = effective_alias(&one, "postgres");
-        let two_alias = effective_alias(&two, "postgres");
-        assert_ne!(one_alias, two_alias, "each scope keeps its own apex");
-
-        let databases = [
-            fake_database("database-primary"),
-            fake_database("database-one"),
-            fake_database("database-two"),
-        ];
-        for (((checkout, alias), address), database) in [
-            (&primary, &primary_alias),
-            (&one, &one_alias),
-            (&two, &two_alias),
-        ]
-        .iter()
-        .zip(addresses.iter())
-        .zip(databases.iter())
-        {
-            publish_alias_route_with_endpoint(checkout, alias, *address, 5432, database.port);
-        }
-        let dns_port = free_udp_port();
-        let gateway = start_private_gateway(dns_port);
-        gateway.wait_until_ready(&addresses);
-        for checkout in [&primary, &one, &two] {
-            write_connect_manifest(checkout, dns_port);
-        }
-
-        for (name, checkout, alias, own, siblings) in [
+        let own = "postgres://app@elsewhere.example:5432/app";
+        let command = format!("sh -lc 'printf %s $DATABASE_URL > {}'", out.display());
+        let overridden = format!("DATABASE_URL = \"{own}\"");
+        for (claim, task, body) in [
             (
-                "the primary checkout",
-                &primary,
-                &primary_alias,
-                databases[0].token,
-                [databases[1].token, databases[2].token],
+                "task",
+                "override",
+                format!(
+                    "[tasks.override]\nrun_in = \"host\"\nrun = \"{command}\"\nenv = {{ {overridden} }}\n"
+                ),
             ),
             (
-                "worktree one",
-                &one,
-                &one_alias,
-                databases[1].token,
-                [databases[0].token, databases[2].token],
-            ),
-            (
-                "worktree two",
-                &two,
-                &two_alias,
-                databases[2].token,
-                [databases[0].token, databases[1].token],
+                "sequence step",
+                "override-step",
+                format!(
+                    "[tasks.override-step]\nrun_in = \"host\"\nrun = [\n  {{ id = \"override\", run = \"{command}\", env = {{ {overridden} }} }},\n]\n"
+                ),
             ),
         ] {
-            gateway.wait_until_ready(&addresses);
-            run_task(checkout, "connect", &[])
-                .unwrap_or_else(|error| panic!("{name}'s task runs: {error}"));
-            let (host, port, _address, token) = reached(checkout);
-            assert_eq!(host, *alias, "{name} connected with its own alias");
-            assert_eq!(
-                port, "5432",
-                "{name} connected on the port its delivered URL declared"
+            write_fixture_manifest(
+                checkout,
+                &format!("[env_schema]\nschema = \".env.schema\"\n\n{body}"),
             );
+
+            // No route is published: the secret's declared alias must not
+            // refuse a run whose own environment overrides it.
+            run_task(checkout, task, &[])
+                .unwrap_or_else(|error| panic!("the overriding {claim} proceeds: {error}"));
             assert_eq!(
-                token, own,
-                "{name} reached its own backing service, not a sibling's"
+                recorded(&out),
+                own,
+                "the {claim}'s own env value reached the child"
             );
-            for sibling in siblings {
-                assert_ne!(token, sibling, "{name} never reaches a sibling");
-            }
+            fs::remove_file(&out).expect("clear the recorded URL");
         }
     });
 }
 
-/// A command body that merely mentions a key delivers nothing: it is not an
-/// environment assignment, so the inherited canonical URL still reaches the
-/// workload and must refuse when it has no published route
+/// A session or suite still refuses an inherited URL that no route answers
+/// when the command only mentions the key (not an environment assignment, so
+/// nothing is delivered), or when a `setup` step sets the URL for itself alone
 /// (effigy#431 review).
 #[test]
-fn a_workload_that_only_mentions_the_key_still_refuses_its_inherited_url() {
-    with_private_gateway("scoped-host-alias-key-mention", || {
-        let primary = primary_checkout("scoped-host-alias-key-mention");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        let out = checkout.join("mention.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [tasks.record]\n\
-             run_in = \"host\"\n\
-             run = \"sh -lc 'echo DATABASE_URL=only-a-log; printf %s $DATABASE_URL > {out}'\"\n\
-             \n\
-             [tasks.dev]\n\
-             mode = \"tui\"\n\
-             concurrent = [\n\
-               {{ name = \"record\", task = \"record\", run_in = \"host\", start = 1 }},\n\
-             ]\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a log mention");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
+fn a_session_or_suite_still_refuses_an_inherited_url_its_own_text_does_not_replace() {
+    let mention = "echo DATABASE_URL=only-a-log; ";
+    in_scoped_checkout(
+        "scoped-host-alias-inherited-refusals",
+        |_, checkout, alias| {
+            let _env = inherited_url();
+            for (claim, surface, prefix, setup) in [
+                (
+                    "a workload that only mentions the key",
+                    Surface::ManagedSession,
+                    mention,
+                    None,
+                ),
+                (
+                    "a suite that only mentions the key",
+                    Surface::Suite,
+                    mention,
+                    None,
+                ),
+                (
+                    "a session whose setup sets the URL",
+                    Surface::ManagedSession,
+                    "",
+                    Some(SEED_OTHER_URL),
+                ),
+                (
+                    "a suite whose setup sets the URL",
+                    Surface::Suite,
+                    "",
+                    Some(SEED_OTHER_URL),
+                ),
+            ] {
+                let body = surface.record_url(checkout, prefix);
+                write_fixture_manifest(checkout, &surface.manifest(&body, None, setup));
 
-        let error = run_task(&checkout, "dev", &["--headless"])
-            .expect_err("the workload inherits the caller's value");
-        assert_task_invocation_error_contains(error, &["DATABASE_URL", &alias]);
-        assert!(!out.exists(), "the refused session never ran its workload");
-    });
-}
-
-/// A configured suite whose command only mentions the key behaves the same way.
-#[test]
-fn a_suite_that_only_mentions_the_key_still_refuses_its_inherited_url() {
-    with_private_gateway("scoped-host-alias-suite-mention", || {
-        let primary = primary_checkout("scoped-host-alias-suite-mention");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        let out = checkout.join("suite-mention.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [test.suites.unit]\n\
-             run = \"sh -lc 'echo DATABASE_URL=only-a-log; printf %s $DATABASE_URL > {out}'\"\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a log mention");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
-
-        let error = run_task(&checkout, "test", &["unit"])
-            .expect_err("the suite command inherits the caller's value");
-        assert_task_invocation_error_contains(error, &["DATABASE_URL", &alias]);
-        assert!(!out.exists(), "the refused suite never ran its command");
-    });
-}
-
-/// The same three-scope proof for a managed session: each scope's `effigy dev
-/// --headless` workload connects with the URL Effigy delivered it, on the
-/// declared port 5432, and reaches only its own backing service.
-#[test]
-fn each_scoped_managed_session_connects_to_only_its_own_test_database() {
-    let _environment = crate::contract_test_support::lock_test();
-    let Some(addresses) = native_alias_addresses(concat!(
-        module_path!(),
-        "::each_scoped_managed_session_connects_to_only_its_own_test_database"
-    )) else {
-        return;
-    };
-    // `with_private_gateway` owns the home's socket budget: `short_home` keeps
-    // `<home>/control.sock` inside macOS's 104-byte `SUN_LEN` even under a
-    // `/var/folders/.../T/` temp root, shortening the name if it has to
-    // (effigy#1275). The name only has to identify the proof.
-    with_private_gateway("smdb-reach", || {
-        let primary = primary_checkout("smdb-reach");
-        let one = linked_worktree(&primary, "worktree-one");
-        let two = linked_worktree(&primary, "worktree-two");
-        let primary_alias = "postgres.acme.test".to_owned();
-        let one_alias = effective_alias(&one, "postgres");
-        let two_alias = effective_alias(&two, "postgres");
-        assert_ne!(one_alias, two_alias, "each scope keeps its own apex");
-
-        let databases = [
-            fake_database("database-primary"),
-            fake_database("database-one"),
-            fake_database("database-two"),
-        ];
-        for (((checkout, alias), address), database) in [
-            (&primary, &primary_alias),
-            (&one, &one_alias),
-            (&two, &two_alias),
-        ]
-        .iter()
-        .zip(addresses.iter())
-        .zip(databases.iter())
-        {
-            publish_alias_route_with_endpoint(checkout, alias, *address, 5432, database.port);
-        }
-        let dns_port = free_udp_port();
-        let gateway = start_private_gateway(dns_port);
-        gateway.wait_until_ready(&addresses);
-        for checkout in [&primary, &one, &two] {
-            write_connect_session_manifest(checkout, dns_port);
-        }
-
-        for (name, checkout, alias, own, siblings) in [
-            (
-                "the primary checkout",
-                &primary,
-                &primary_alias,
-                databases[0].token,
-                [databases[1].token, databases[2].token],
-            ),
-            (
-                "worktree one",
-                &one,
-                &one_alias,
-                databases[1].token,
-                [databases[0].token, databases[2].token],
-            ),
-            (
-                "worktree two",
-                &two,
-                &two_alias,
-                databases[2].token,
-                [databases[0].token, databases[1].token],
-            ),
-        ] {
-            gateway.wait_until_ready(&addresses);
-            run_task(checkout, "dev", &["--headless"])
-                .unwrap_or_else(|error| panic!("{name}'s session runs: {error}"));
-            let (host, port, _address, token) = reached(checkout);
-            assert_eq!(host, *alias, "{name} connected with its own alias");
-            assert_eq!(
-                port, "5432",
-                "{name} connected on the port its delivered URL declared"
-            );
-            assert_eq!(
-                token, own,
-                "{name}'s managed workload reached its own backing service"
-            );
-            for sibling in siblings {
-                assert_ne!(token, sibling, "{name} never reaches a sibling");
+                let error = surface
+                    .run(checkout)
+                    .expect_err(&format!("{claim} inherits the caller's value"));
+                assert_task_invocation_error_contains(error, &["DATABASE_URL", alias]);
+                assert!(
+                    !surface.out(checkout).exists(),
+                    "{claim}: the refused command never ran"
+                );
             }
-        }
-    });
-}
-
-/// A managed session whose only host workload connects: the session carries no
-/// `DATABASE_URL` of its own, so the declared alias comes from the session
-/// manifest's task env exactly as a consumer's configuration would.
-fn write_connect_session_manifest(checkout: &Path, dns_port: u16) {
-    let connect = connect_task_manifest(checkout, dns_port);
-    let manifest = format!(
-        "{connect}\n[tasks.dev]\nmode = \"tui\"\nconcurrent = [\n  {{ name = \"connect\", task = \"connect\", run_in = \"host\", start = 1 }},\n]\n"
+        },
     );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a connecting session");
-}
-
-/// A managed session whose host entry's `setup` sets the URL while its workload
-/// does not: the setup is its own statement, so the workload still inherits the
-/// caller's value and must refuse when that value has no published route
-/// (effigy#431 review).
-#[test]
-fn a_session_setup_override_does_not_hide_the_workloads_inherited_url() {
-    with_private_gateway("scoped-host-alias-setup-override", || {
-        let primary = primary_checkout("scoped-host-alias-setup-override");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        let out = checkout.join("setup-override.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [tasks.record]\n\
-             run_in = \"host\"\n\
-             run = \"sh -lc 'echo $DATABASE_URL > {out}'\"\n\
-             \n\
-             [tasks.dev]\n\
-             mode = \"tui\"\n\
-             concurrent = [\n\
-               {{ name = \"record\", task = \"record\", run_in = \"host\", start = 1,\n\
-                 setup = [{{ id = \"seed\", run = \"sh -lc 'echo $DATABASE_URL > /dev/null'\", env = {{ DATABASE_URL = \"postgres://other.example/db\" }} }}] }},\n\
-             ]\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a setup override");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
-
-        let error = run_task(&checkout, "dev", &["--headless"])
-            .expect_err("the workload inherits the caller's value, which has no route");
-        assert_task_invocation_error_contains(error, &["DATABASE_URL", &alias]);
-        assert!(!out.exists());
-    });
-}
-
-/// A configured suite whose `setup` step sets the URL while the suite's own
-/// `env` does not: the suite's command still inherits the caller's value and
-/// must refuse when that value has no published route (effigy#431 review).
-#[test]
-fn a_suite_setup_override_does_not_hide_the_commands_inherited_url() {
-    with_private_gateway("scoped-host-alias-suite-setup", || {
-        let primary = primary_checkout("scoped-host-alias-suite-setup");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        let out = checkout.join("suite-setup-override.txt");
-        let manifest = format!(
-            "{MANIFEST}\n\
-             [test.suites.unit]\n\
-             run = \"sh -lc 'echo $DATABASE_URL > {out}'\"\n\
-             setup = [{{ id = \"seed\", run = \"sh -lc 'echo $DATABASE_URL > /dev/null'\", env = {{ DATABASE_URL = \"postgres://other.example/db\" }} }}]\n",
-            out = out.display(),
-        );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a suite setup");
-        let _env = EnvGuard::set_many(&[(
-            "DATABASE_URL",
-            Some("postgres://app@postgres.acme.test:5432/app".to_owned()),
-        )]);
-
-        let error = run_task(&checkout, "test", &["unit"])
-            .expect_err("the suite command inherits the caller's value");
-        assert_task_invocation_error_contains(error, &["DATABASE_URL", &alias]);
-        assert!(!out.exists());
-    });
-}
-
-#[test]
-fn a_scoped_host_task_refuses_before_it_runs_without_a_published_backing_service() {
-    with_private_gateway("scoped-host-alias-absent", || {
-        let primary = primary_checkout("scoped-host-alias-absent");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-
-        let error = run_task(&checkout, "check", &[]).expect_err("the task must refuse");
-        assert_task_invocation_error_contains(
-            error,
-            &[
-                "DATABASE_URL",
-                "postgres.acme.test",
-                &alias,
-                "no route for it is recorded",
-                "effigy container web up",
-            ],
-        );
-        assert!(
-            !checkout.join("database-url.txt").exists(),
-            "the refused task never ran its command"
-        );
-    });
-}
-
-#[test]
-fn a_scoped_host_task_refuses_an_alias_route_another_checkout_owns() {
-    with_private_gateway("scoped-host-alias-sibling", || {
-        let primary = primary_checkout("scoped-host-alias-sibling");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        // The route answers, but it records the primary checkout: resolving
-        // this alias would reach another scope's database.
-        publish_alias_route(&primary, &alias);
-
-        let error = run_task(&checkout, "check", &[]).expect_err("the task must refuse");
-        assert_task_invocation_error_contains(error, &[&alias, "belongs to"]);
-        assert!(
-            !checkout.join("database-url.txt").exists(),
-            "the refused task never ran its command"
-        );
-    });
-}
-
-#[test]
-fn a_scoped_host_task_refuses_an_alias_route_with_no_published_port() {
-    with_private_gateway("scoped-host-alias-unpublished", || {
-        let primary = primary_checkout("scoped-host-alias-unpublished");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        publish_alias_route(&checkout, &alias);
-        let home = active_home(None).expect("fixture gateway home");
-        let routes = load_desired_routes(&home).expect("published routes");
-        let mut route = lookup_route(&routes, &alias)
-            .expect("published alias")
-            .clone();
-        route.tcp_target = None;
-        upsert_desired_routes(&home, &[route]).expect("withdraw the published port");
-
-        let error = run_task(&checkout, "check", &[]).expect_err("the task must refuse");
-        assert_task_invocation_error_contains(error, &[&alias, "names no published upstream port"]);
-        assert!(
-            !checkout.join("database-url.txt").exists(),
-            "the refused task never ran its command"
-        );
-    });
 }
 
 #[test]
 fn a_scoped_host_task_resolves_an_env_schema_secret_and_keeps_the_task_env_precedence() {
-    with_private_gateway("scoped-host-alias-schema", || {
-        let primary = primary_checkout("scoped-host-alias-schema");
-        let checkout = linked_worktree(&primary, "worktree-one");
+    in_scoped_checkout("scoped-host-alias-schema", |_, checkout, alias| {
         fs::write(
             checkout.join(".env.schema"),
             "# The declared backing service @type=url\nDATABASE_URL=\n\n# A second backing service @type=url @sensitive\nSECONDARY_DATABASE_URL=\n",
@@ -1369,21 +1227,19 @@ fn a_scoped_host_task_resolves_an_env_schema_secret_and_keeps_the_task_env_prece
              DATABASE_URL=postgres://schema@postgres.acme.test:5432/schema-default\n",
         )
         .expect("dotenv");
-        let manifest = format!(
-            "{MANIFEST}\n[env_schema]\nschema = \".env.schema\"\n\n\
+        write_fixture_manifest(
+            checkout,
+            "[env_schema]\nschema = \".env.schema\"\n\n\
              [tasks.check-schema]\n\
              run_in = \"host\"\n\
              run = \"sh -lc 'printf \\\"%s|%s\\\" \\\"$DATABASE_URL\\\" \\\"$SECONDARY_DATABASE_URL\\\" > \\\"$OUT\\\"'\"\n\
-             env = {{ DATABASE_URL = \"postgres://app:secret@postgres.acme.test:5432/app\", OUT = \"{{repo}}/database-url.txt\" }}\n"
+             env = { DATABASE_URL = \"postgres://app:secret@postgres.acme.test:5432/app\", OUT = \"{repo}/database-url.txt\" }\n",
         );
-        fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with env schema");
-        let alias = effective_alias(&checkout, "postgres");
-        publish_alias_route(&checkout, &alias);
+        publish_alias_route(checkout, alias);
 
-        run_task(&checkout, "check-schema", &[]).expect("the task runs");
-        let recorded = database_url(&checkout);
+        run_task(checkout, "check-schema", &[]).expect("the task runs");
         assert_eq!(
-            recorded,
+            database_url(checkout),
             format!(
                 "postgres://app:secret@{alias}:5432/app|postgres://schema@{alias}:5432/secondary"
             ),
@@ -1395,15 +1251,12 @@ fn a_scoped_host_task_resolves_an_env_schema_secret_and_keeps_the_task_env_prece
 
 #[test]
 fn a_sequence_step_environment_resolves_the_same_declared_alias() {
-    with_private_gateway("scoped-host-alias-sequence", || {
-        let primary = primary_checkout("scoped-host-alias-sequence");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        publish_alias_route(&checkout, &alias);
+    in_scoped_checkout("scoped-host-alias-sequence", |_, checkout, alias| {
+        publish_alias_route(checkout, alias);
 
-        run_task(&checkout, "steps", &[]).expect("the sequence runs");
+        run_task(checkout, "steps", &[]).expect("the sequence runs");
         assert_eq!(
-            database_url(&checkout),
+            database_url(checkout),
             format!("postgres://app:secret@{alias}:5432/app"),
             "a step that inherits a declared alias resolves it like the task's own env"
         );
@@ -1415,65 +1268,17 @@ fn a_sequence_step_environment_resolves_the_same_declared_alias() {
 /// effective alias.
 #[test]
 fn a_managed_session_resolves_the_scoped_database_alias() {
-    with_private_gateway("scoped-host-alias-managed", || {
-        let primary = primary_checkout("scoped-host-alias-managed");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        publish_alias_route(&checkout, &alias);
-        write_managed_session_manifest(&checkout);
+    in_scoped_checkout("scoped-host-alias-managed", |_, checkout, alias| {
+        publish_alias_route(checkout, alias);
+        write_managed_session_manifest(checkout);
 
-        run_task(&checkout, "dev", &["--headless"]).expect("the managed session runs");
+        run_task(checkout, "dev", &["--headless"]).expect("the managed session runs");
         assert_eq!(
-            fs::read_to_string(checkout.join("session-database-url.txt"))
-                .expect("the session workload recorded the URL it received")
-                .trim(),
+            recorded(&checkout.join("session-database-url.txt")),
             format!("postgres://app:secret@{alias}:5432/app"),
             "the managed session's workload received this checkout's own alias"
         );
     });
-}
-
-/// The same session refuses before its workload starts when this checkout has
-/// no published backing service for the alias it would deliver.
-#[test]
-fn a_managed_session_refuses_without_a_published_backing_service() {
-    with_private_gateway("scoped-host-alias-managed-absent", || {
-        let primary = primary_checkout("scoped-host-alias-managed-absent");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let alias = effective_alias(&checkout, "postgres");
-        write_managed_session_manifest(&checkout);
-
-        let error = run_task(&checkout, "dev", &["--headless"])
-            .expect_err("the session refuses before its workload starts");
-        assert_task_invocation_error_contains(
-            error,
-            &["postgres.acme.test", &alias, "effigy container web up"],
-        );
-        assert!(
-            !checkout.join("session-database-url.txt").exists(),
-            "the refused session never ran its workload"
-        );
-    });
-}
-
-/// A managed session needs a `concurrent` entry; this one renders a host task
-/// through a task reference, which is the shape a real session uses for a host
-/// workload.
-fn write_managed_session_manifest(checkout: &Path) {
-    let manifest = format!(
-        "{MANIFEST}\n\
-         [tasks.record-db-url]\n\
-         run_in = \"host\"\n\
-         run = \"sh -lc 'printf \\\"%s\\\\n\\\" \\\"$DATABASE_URL\\\" > \\\"$OUT\\\"'\"\n\
-         env = {{ DATABASE_URL = \"postgres://app:secret@postgres.acme.test:5432/app\", OUT = \"{{repo}}/session-database-url.txt\" }}\n\
-         \n\
-         [tasks.dev]\n\
-         mode = \"tui\"\n\
-         concurrent = [\n\
-           {{ name = \"record\", task = \"record-db-url\", run_in = \"host\", start = 1 }},\n\
-         ]\n"
-    );
-    fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with a managed session");
 }
 
 /// A host task resolves every environment's declared alias, not only the
@@ -1481,11 +1286,7 @@ fn write_managed_session_manifest(checkout: &Path) {
 /// `second`, and the task carries both declared URLs.
 #[test]
 fn a_task_resolves_a_second_environments_declared_alias() {
-    with_private_gateway("scoped-host-alias-environments", || {
-        let primary = primary_checkout("scoped-host-alias-environments");
-        let checkout = linked_worktree(&primary, "worktree-one");
-        let manifest = format!(
-            r#"{MANIFEST}
+    const ENVIRONMENTS: &str = r#"
 [containers.first]
 project_name = "app-first"
 primary_service = "postgres"
@@ -1505,30 +1306,27 @@ base_domain = "second.test"
 
 [containers.second.services.postgres]
 catalog = "postgres"
-"#
-        );
+"#;
+    in_scoped_checkout("scoped-host-alias-environments", |_, checkout, _| {
+        let first_out = checkout.join("first-url.txt");
+        let second_out = checkout.join("second-url.txt");
         // `[containers] default = "web"` from the shared manifest would point
         // at the wrong environment; name the default explicitly instead.
-        let manifest = manifest.replace(
+        let shared = MANIFEST.replace(
             "[containers]\ndefault = \"web\"",
             "[containers]\ndefault = \"first\"",
         );
         let manifest = format!(
-            "{manifest}\n[tasks.check-both]\nrun_in = \"host\"\nrun = \"sh -lc 'echo $FIRST_URL > $FIRST_OUT; echo $SECOND_URL > $SECOND_OUT'\"\nenv = {{ FIRST_URL = \"postgres://app:secret@postgres.first.test:5432/app\", SECOND_URL = \"postgres://app:secret@postgres.second.test:5432/app\", FIRST_OUT = \"{first_out}\", SECOND_OUT = \"{second_out}\" }}\n",
-            first_out = checkout.join("first-url.txt").display(),
-            second_out = checkout.join("second-url.txt").display(),
+            "{shared}{ENVIRONMENTS}\n[tasks.check-both]\nrun_in = \"host\"\nrun = \"sh -lc 'echo $FIRST_URL > $FIRST_OUT; echo $SECOND_URL > $SECOND_OUT'\"\nenv = {{ FIRST_URL = \"postgres://app:secret@postgres.first.test:5432/app\", SECOND_URL = \"postgres://app:secret@postgres.second.test:5432/app\", FIRST_OUT = \"{}\", SECOND_OUT = \"{}\" }}\n",
+            first_out.display(),
+            second_out.display(),
         );
         fs::write(checkout.join("effigy.toml"), manifest).expect("manifest with two environments");
 
-        let first_alias = effective_alias_in(&checkout, Some("first"), "postgres");
-        let second_alias = effective_alias_in(&checkout, Some("second"), "postgres");
-        assert_eq!(
-            first_alias.strip_prefix("postgres.").map(|_| ()),
-            Some(()),
-            "first environment apex: {first_alias}"
-        );
+        let first_alias = effective_alias_in(checkout, Some("first"), "postgres");
+        let second_alias = effective_alias_in(checkout, Some("second"), "postgres");
         assert!(
-            first_alias.ends_with("first-w") || first_alias.contains("first-w"),
+            first_alias.starts_with("postgres.") && first_alias.contains("first-w"),
             "the first environment keeps its own scoped apex: {first_alias}"
         );
         assert!(
@@ -1538,37 +1336,34 @@ catalog = "postgres"
 
         // Neither environment is published yet: the default environment's
         // alias refuses first.
-        let error = run_task(&checkout, "check-both", &[]).expect_err("the task must refuse");
-        let rendered = error.to_string();
+        let rendered = run_task(checkout, "check-both", &[])
+            .expect_err("the task must refuse")
+            .to_string();
         assert!(rendered.contains("postgres.first.test"), "{rendered}");
         assert!(rendered.contains(&first_alias), "{rendered}");
-        assert!(!checkout.join("first-url.txt").exists());
-        assert!(!checkout.join("second-url.txt").exists());
+        assert!(!first_out.exists() && !second_out.exists());
 
         // With only the default environment published, the second
         // environment's declared alias is proved exactly like the default's.
-        publish_alias_route(&checkout, &first_alias);
-        let error = run_task(&checkout, "check-both", &[]).expect_err("the task must refuse");
-        let rendered = error.to_string();
+        publish_alias_route(checkout, &first_alias);
+        let rendered = run_task(checkout, "check-both", &[])
+            .expect_err("the task must refuse")
+            .to_string();
         assert!(
             rendered.contains("postgres.second.test"),
             "a second environment's declared alias is proved too: {rendered}"
         );
         assert!(rendered.contains(&second_alias), "{rendered}");
-        assert!(!checkout.join("second-url.txt").exists());
+        assert!(!second_out.exists());
 
-        publish_alias_route(&checkout, &second_alias);
-        run_task(&checkout, "check-both", &[]).expect("the task runs");
+        publish_alias_route(checkout, &second_alias);
+        run_task(checkout, "check-both", &[]).expect("the task runs");
         assert_eq!(
-            fs::read_to_string(checkout.join("first-url.txt"))
-                .expect("the task recorded the first URL")
-                .trim(),
+            recorded(&first_out),
             format!("postgres://app:secret@{first_alias}:5432/app")
         );
         assert_eq!(
-            fs::read_to_string(checkout.join("second-url.txt"))
-                .expect("the task recorded the second URL")
-                .trim(),
+            recorded(&second_out),
             format!("postgres://app:secret@{second_alias}:5432/app"),
             "the second environment's declared alias resolved"
         );
@@ -1735,7 +1530,7 @@ env = {{ DATABASE_URL = "postgres://app:secret@postgres.acme.test:5432/app" }}
     });
 }
 
-/// The command Effigy renders for one task, without dispatching anything./// The command Effigy renders for one task, without dispatching anything.
+/// The command Effigy renders for one task, without dispatching anything.
 fn rendered_command(root: &Path, selector: &str) -> crate::runner::execute::TaskCommand {
     use crate::runner::execute::api::build_execution_preflight;
     use crate::runner::execute::{build_task_command, resolve_task_selection, SelectionResolution};
