@@ -161,17 +161,17 @@ mod tests {
             fs::write(
                 repo_root.join("effigy.toml"),
                 format!(
-                    "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"docker-compose.yml\"\nproject_name = \"effigy-shell-fixture\"\nprimary_service = \"app\"\nworking_dir = '{}'\n",
+                    "[containers]\ndefault = \"web\"\n\n[containers.web]\nproject_name = \"effigy-shell-fixture\"\nprimary_service = \"app\"\nworking_dir = '{}'\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
                     workspace.display()
                 ),
             )
             .expect("write manifest");
-            fs::write(
-                repo_root.join("docker-compose.yml"),
-                "services:\n  app:\n    image: example.invalid/fixture\n",
+            effigy_test_support::catalog::write_catalog_service(
+                &repo_root,
+                "web-app",
+                "image: example.invalid/fixture\n",
             )
-            .expect("write compose file");
-            crate::runner::test_support::migrate_declared_compose_files(&repo_root);
+            .expect("fixture service");
             let bin = fixture.path().join("bin");
             fs::create_dir_all(&bin).expect("mkdir bin");
             for program in ["colima", "docker", "nerdctl", "compose"] {
@@ -383,7 +383,7 @@ mod tests {
         files
     }
 
-    // Neither a missing legacy Compose file nor an unavailable host catalog
+    // Neither a missing project catalog fragment nor an unavailable host catalog
     // prevents local execution. Both would fail a host policy resolution.
     #[test]
     fn guest_resolves_execution_without_rendering_host_policy() {
@@ -391,7 +391,7 @@ mod tests {
         let _lock = lock_test();
         let _env = fixture.handoff_env();
         let dir = fixture.repo_root.parent().expect("fixture parent");
-        fs::remove_file(fixture.repo_root.join("docker-compose.yml")).unwrap();
+        fs::remove_dir_all(fixture.repo_root.join("infra/dev/catalog")).unwrap();
         // An ephemeral checkout used to mint a scope token during policy load.
         fs::create_dir(fixture.repo_root.join(".git")).unwrap();
         fs::write(

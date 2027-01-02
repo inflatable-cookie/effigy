@@ -49,7 +49,7 @@ fn an_unreadable_backend_record_refuses_in_words() {
     // Prepare records the backend in the checkout store, then the store is
     // corrupted so the record cannot be read.
     isolated(&fixture, || {
-        crate::tests::fixture_prepared_policy(&fixture.checkout, None).unwrap();
+        crate::prepare_container_policy(&fixture.checkout, None).unwrap();
     });
     let database = fixture.checkout.join(".effigy/state/kernel.db");
     assert!(
@@ -96,7 +96,7 @@ fn an_explicit_backend_wins_and_is_recorded_by_prepare() {
     assert_eq!(exact(&fixture).source, BackendSource::DriverDefault);
     with_test_compose_backend(ComposeBackend::Docker, || {
         isolated(&fixture, || {
-            crate::tests::fixture_prepared_policy(&fixture.checkout, None).unwrap();
+            crate::prepare_container_policy(&fixture.checkout, None).unwrap();
         });
     });
     let recorded = exact(&fixture);
@@ -144,7 +144,7 @@ fn first_prepare_records_the_frozen_docker_endpoint_or_configured_context() {
                 exact_backend(&fixture.checkout, "web", ManifestContainerDriver::Colima).source,
                 BackendSource::UserPreference
             );
-            let policy = crate::tests::fixture_prepared_policy(&fixture.checkout, None).unwrap();
+            let policy = crate::prepare_container_policy(&fixture.checkout, None).unwrap();
             let frozen: serde_json::Value = serde_json::from_slice(
                 &policy.render.as_ref().unwrap().closure.files()["inputs/environment.json"],
             )
@@ -166,7 +166,7 @@ fn first_prepare_records_the_frozen_docker_endpoint_or_configured_context() {
                         r#"{"currentContext":"default"}"#,
                     )
                     .unwrap();
-                    let next = crate::tests::fixture_policy(&fixture.checkout, None).unwrap();
+                    let next = crate::load_container_policy(&fixture.checkout, None).unwrap();
                     let frozen: serde_json::Value = serde_json::from_slice(
                         &next.render.as_ref().unwrap().closure.files()["inputs/environment.json"],
                     )

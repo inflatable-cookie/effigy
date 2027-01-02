@@ -325,10 +325,12 @@ tls = false
 default = "e2e"
 
 [containers.e2e]
-compose_file = "docker-compose.yml"
 primary_service = "app"
 project_name = "fixture-exposure-dev"
 working_dir = "/workspace"
+
+[containers.e2e.services.app]
+catalog = "e2e-app"
 
 [containers.e2e.host]
 mounts = ["./:/workspace"]
@@ -387,13 +389,14 @@ impl ExposureFixture {
             .expect("checkout runtime identity");
 
         let container_host_port = free_loopback_port();
-        std::fs::write(
-            repo.join("docker-compose.yml"),
-            format!(
-                "services:\n  app:\n    image: example:one\n    restart: \"no\"\n    ports:\n      - \"127.0.0.1:{container_host_port}:80\"\n"
+        effigy_test_support::catalog::write_catalog_service(
+            &repo,
+            "e2e-app",
+            &format!(
+                "image: example:one\nrestart: \"no\"\nports:\n  - \"{container_host_port}:80\"\n"
             ),
         )
-        .expect("write compose");
+        .expect("fixture service");
 
         std::fs::create_dir_all(repo.join("scripts")).expect("mkdir scripts");
         let mut declared = Vec::new();
@@ -416,7 +419,6 @@ impl ExposureFixture {
             render_manifest(&declared, &depends_on, health_timeout_secs),
         )
         .expect("write manifest");
-        crate::runner::test_support::migrate_declared_compose_files(&repo);
 
         let gateway_state = gateway_state("exposure-gw");
         let gateway = RunningHost::spawn(gateway_state.path());
@@ -569,9 +571,6 @@ impl ExposureFixture {
             render_manifest(&self.declared, &self.depends_on, self.health_timeout_secs),
         )
         .expect("rewrite manifest");
-        // The template says `compose_file`; the checkout keeps the catalog
-        // fragments its migration wrote, as a migrated consumer's does.
-        crate::runner::test_support::migrate_declared_compose_files(&self.repo());
     }
 
     /// Declare that one listener depends on another, as an edited manifest

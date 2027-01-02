@@ -75,7 +75,6 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
     init_fixture_checkout(
         &checkout,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Nested Effigy Fixture",
         "nested-effigy@example.invalid",
     );
@@ -106,11 +105,12 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
         toml_quote(&task_run)
     );
     let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n{host_process}{task_declaration}",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n{host_process}{task_declaration}",
         profile = toml_quote(profile),
     );
     fs::write(checkout.join("effigy.toml"), manifest).expect("write the nested effigy config");
-    crate::compose_migration::migrate_declared(&checkout);
+    effigy_test_support::catalog::write_catalog_service(&checkout, "web-app", "image: fixture\n")
+        .expect("fixture service");
 
     let cleanup = ManagedContainerCleanup::new(
         vec![checkout.clone()],
@@ -211,7 +211,7 @@ fn check_plain_host_process_start_refusal(detached: bool) {
     let foreign_ca = fixture.path().join("foreign-ca");
     private_directory(&foreign_ca);
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let manifest = "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = \"exec sleep 1000\"\nrestart = \"never\"\n\n";
+    let manifest = "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = \"exec sleep 1000\"\nrestart = \"never\"\n\n";
     let (cleanup, checkout, _) = hung_listener_scaffold(
         &fixture,
         &effects,
@@ -318,7 +318,7 @@ fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
         toml_quote(&pid_file.display().to_string())
     );
     let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {run}\nrestart = \"never\"\n\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {run}\nrestart = \"never\"\n\n",
         run = toml_quote(&run),
     );
     let (cleanup, checkout, _) = hung_listener_scaffold(
@@ -431,7 +431,7 @@ fn independent_listener_barrier(stop_api: bool) {
     let release = fixture.path().join("release-api");
     let names = ["api", "dependent", "front", "admin"];
     let mut manifest = String::from(
-        "[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+        "[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
     );
     for name in names {
         let mut run = String::from("printf '%s\\n' \"$$\" > \"$FIXTURE_PID_FILE\"; ");
@@ -669,10 +669,6 @@ fn hung_restart_does_not_block_down_from_another_shell() {
         hung_listener_manifest("hung-restart.host.test"),
     )
     .expect("declare the hung listener before the restart");
-    // The rewritten manifest declares the retired `compose_file` again; the
-    // checkout keeps the migration's project catalog fragments, as a migrated
-    // consumer's does.
-    crate::compose_migration::migrate_declared(&checkout);
     let state_now = || host_lifecycle::read(&state_path);
     let mut restart = spawn_container_cli(&checkout, &cleanup, &["restart", "api"]);
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -734,7 +730,7 @@ fn hung_restart_does_not_block_down_from_another_shell() {
 fn hung_listener_base_manifest() -> String {
     let profile = "fixture";
     format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
         profile = toml_quote(profile),
     )
 }
@@ -748,7 +744,7 @@ fn hung_listener_manifest(domain: &str) -> String {
         toml_quote(domain)
     );
     format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {hung_run}\nrestart = \"never\"\n\n{listener}",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {profile}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {hung_run}\nrestart = \"never\"\n\n{listener}",
         profile = toml_quote(profile),
         hung_run = toml_quote(hung_run),
     )
@@ -780,12 +776,12 @@ fn hung_listener_scaffold(
     init_fixture_checkout(
         &checkout,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Hung Listener Fixture",
         "hung-listener@example.invalid",
     );
     fs::write(checkout.join("effigy.toml"), manifest).expect("write the hung listener config");
-    crate::compose_migration::migrate_declared(&checkout);
+    effigy_test_support::catalog::write_catalog_service(&checkout, "web-app", "image: fixture\n")
+        .expect("fixture service");
 
     let cleanup = ManagedContainerCleanup::new(
         vec![checkout.clone()],

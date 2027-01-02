@@ -275,7 +275,6 @@ effigy container <NAME> restart <process>... [--repo <PATH>] [--json]
 effigy container <NAME> shell [--repo <PATH>] [--service <NAME>] [--command <CMD>]
 effigy container <NAME> reset [--repo <PATH>] [--keep-data] [--json]
 effigy container render [<NAME>] [--repo <PATH>] [--json]
-effigy container migrate [<NAME>] [--repo <PATH>] [--json]
 effigy container hosts [--repo <PATH>] [--json]
 effigy container <NAME> hosts [--repo <PATH>] [--json]
 effigy container scope [--repo <PATH>] [--json]
@@ -428,9 +427,8 @@ Use the deeper guides for full surface detail. The main sharp edges here are:
 - `workspace` and `container shell` do not support `--json`; tasks provide
   `timeout_ms` when a command needs a time limit
 - `container status --global` and `container stats --global` are cross-project views
-- `container migrate` writes a retired `compose_file` out as project catalog
-  fragments with an unchanged render; ordinary commands refuse the key and
-  name this command, and `container eject` is retired
+- `compose_file` and `container migrate` were removed (v0.21.0 is the last
+  version that converts a Compose file), and `container eject` is retired
 - volume and data commands run on the environment's exact backend and touch
   only volumes whose Effigy labels name the project
 - `container logs --json` returns a finite snapshot; `container logs --follow`

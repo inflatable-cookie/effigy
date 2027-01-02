@@ -2,9 +2,7 @@
 //!
 //! Fragments resolve from catalog sources, highest priority first:
 //!
-//! 1. `project`: the repository's `infra/dev/catalog/`, plus in-memory
-//!    fragments the explicit `container migrate` render supplies (see
-//!    [`CatalogResolver::with_overlay`]).
+//! 1. `project`: the repository's `infra/dev/catalog/`.
 //! 2. `bundle`: the `catalog/` directory shipped inside the pinned bundle.
 //! 3. Declared sources: `[catalog.sources.<name>]`, pinned per checkout.
 //! 4. `baseline`: the compiled catalog embedded in the binary.
@@ -175,11 +173,6 @@ pub struct CatalogResolver {
     /// Project catalog path (e.g., `<repo>/infra/dev/catalog/`).
     project_local: Option<PathBuf>,
 
-    /// In-memory project fragments that are not on disk yet, below the
-    /// project directory. The explicit `container migrate` render uses this so
-    /// its before/after comparison reads the same content.
-    overlay: HashMap<String, CatalogFragment>,
-
     /// Bundle catalog, then declared sources, in precedence order.
     sources: Vec<SourceDir>,
 
@@ -197,17 +190,9 @@ impl CatalogResolver {
     pub fn new(project_local: Option<PathBuf>) -> Self {
         Self {
             project_local,
-            overlay: HashMap::new(),
             sources: Vec::new(),
             effigy: current_effigy_version(),
         }
-    }
-
-    /// Attach in-memory project fragments, keyed by fragment name.
-    #[must_use]
-    pub fn with_overlay(mut self, overlay: HashMap<String, CatalogFragment>) -> Self {
-        self.overlay = overlay;
-        self
     }
 
     /// Attach the pinned bundle's `catalog/` directory, below the project
@@ -320,7 +305,7 @@ impl CatalogResolver {
                     .map(Some);
             }
         }
-        Ok(self.overlay.get(service).cloned())
+        Ok(None)
     }
 
     fn resolve_in(
@@ -359,14 +344,6 @@ impl CatalogResolver {
         if let Some(ref dir) = self.project_local {
             for (name, path) in fragment_dirs(dir) {
                 record(&mut seen, &name, FragmentSource::Project(path));
-            }
-        }
-        // The overlay sits in the project layer, behind the project directory.
-        let mut overlay = self.overlay.iter().collect::<Vec<_>>();
-        overlay.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, fragment) in overlay {
-            if !seen.contains_key(name) {
-                record(&mut seen, name, fragment.source.clone());
             }
         }
         for source in &self.sources {

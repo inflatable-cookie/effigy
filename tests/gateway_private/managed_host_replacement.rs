@@ -65,7 +65,6 @@ exec /bin/ps "$@"
     init_fixture_checkout(
         &primary,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Listener Fixture",
         "listener-fixture@example.invalid",
     );
@@ -935,7 +934,6 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
     init_fixture_checkout(
         &checkout,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Listener Fixture",
         "listener-fixture@example.invalid",
     );

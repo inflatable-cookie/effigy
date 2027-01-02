@@ -54,7 +54,6 @@ mod handover;
 mod hosts;
 mod lifecycle;
 mod liveness;
-mod migrate;
 pub(in crate::runner) mod policy;
 mod profile;
 pub(in crate::runner) mod profile_inventory;
@@ -343,11 +342,6 @@ fn run_container_with(
             run_container_profile_command(args.repo_override.clone(), &subcommand, args.output_json)
         }
         ContainerSubcommand::Render { name } => render::run(
-            args.repo_override.clone(),
-            name.as_deref(),
-            args.output_json,
-        ),
-        ContainerSubcommand::Migrate { name } => migrate::run(
             args.repo_override.clone(),
             name.as_deref(),
             args.output_json,

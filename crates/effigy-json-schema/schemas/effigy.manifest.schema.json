@@ -283,10 +283,6 @@
           "description": "Own one Compose identity per checkout even when the checkout keeps\nprimary-checkout behaviour. The identity's suffix is derived from the\ncanonical checkout path, so two primary checkouts on one host never\nshare this environment's project while repeated commands in one\ncheckout reuse it. Runtime-scoped checkouts keep their generation\ntoken. Contradicts `share_runtime_identity`.",
           "type": "boolean"
         },
-        "compose_file": {
-          "description": "Compose file for a direct Compose environment, relative to the repository root.",
-          "type": "string"
-        },
         "data": {
           "$ref": "#/$defs/ManifestContainerDataConfig",
           "description": "Data service media configuration."

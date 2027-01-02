@@ -279,8 +279,8 @@ version = "16"
             ("stack", "credential-stack", "MYSQL_PWD"),
             ("hybrid", "credential-hybrid", "PGPASSWORD"),
         ] {
-            let policy = crate::runner::test_support::load_fixture_policy(&repo, Some(environment))
-                .expect("policy");
+            let policy =
+                effigy_containers::load_container_policy(&repo, Some(environment)).expect("policy");
             let plan = captured_exec_compose_plan(
                 &repo,
                 Some(environment),

@@ -474,10 +474,6 @@
       "std::env::remove_var": 2,
       "std::env::set_var": 1
     },
-    "crates/effigy-containers/src/policy/compose_file/tests.rs": {
-      "std::fs::remove_file": 1,
-      "std::fs::write": 5
-    },
     "crates/effigy-containers/src/policy/host_process_env.rs": {
       "std::fs::write": 4
     },

@@ -177,8 +177,8 @@ catalog = "{catalog}"
             )
             .expect("write manifest");
 
-            let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
-                .expect("load policy");
+            let policy =
+                effigy_containers::load_container_policy(root, Some("web")).expect("load policy");
             let working_dir = super::resolve_container_exec_working_dir_for_service(
                 root,
                 Some("web"),
@@ -207,8 +207,8 @@ catalog = "php-fpm"
         )
         .expect("write manifest");
 
-        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
-            .expect("load policy");
+        let policy =
+            effigy_containers::load_container_policy(root, Some("web")).expect("load policy");
         let working_dir = super::resolve_container_exec_working_dir_for_service(
             root,
             Some("web"),
@@ -223,23 +223,22 @@ catalog = "php-fpm"
     fn explicit_exec_working_dir_overrides_service_default() {
         let root_dir = temp_repo("container-shell-prep", "explicit-exec-working-dir");
         let root = root_dir.path();
-        fs::write(
-            root.join("docker-compose.yml"),
-            "services:\n  app:\n    image: example\n",
-        )
-        .expect("write compose");
+        effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: example\n")
+            .expect("fixture service");
         fs::write(
             root.join("effigy.toml"),
             r#"
 [containers.web]
-compose_file = "docker-compose.yml"
 primary_service = "app"
 working_dir = "/var/www/contact-patch"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
         )
         .expect("write manifest");
-        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
-            .expect("load policy");
+        let policy =
+            effigy_containers::load_container_policy(root, Some("web")).expect("load policy");
         fs::create_dir_all(root.join("db/migrations")).expect("create host cwd");
 
         for (label, input, expected) in [

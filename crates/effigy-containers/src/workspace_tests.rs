@@ -437,7 +437,6 @@ mod host_git_mount_tests {
             driver: None,
             startup: None,
             profile: None,
-            compose_file: None,
             project_name: None,
             data_from: None,
             primary_service: Some("workspace".to_owned()),

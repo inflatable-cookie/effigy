@@ -238,14 +238,14 @@ fn bootstrap_seed_handoff_waits_for_readiness_and_keeps_data() {
     let root = fs::canonicalize(temp.path()).expect("canonical fixture root");
     let state = root.join("runtime-state");
     fs::create_dir_all(&state).expect("mkdir state");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
     fs::create_dir_all(root.join("home")).expect("mkdir home");
     fs::create_dir_all(root.join("scripts")).expect("mkdir scripts");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n    working_dir: /workspace\n",
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "dev-app",
+        "image: example\nworking_dir: /workspace\n",
     )
-    .expect("write compose");
+    .expect("fixture service");
     fs::write(
         root.join("scripts/env-up.rhai"),
         "container::up(\"dev\", true);\n",
@@ -324,9 +324,11 @@ default = "dev"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-seed-dev"
 primary_service = "app"
+
+[containers.dev.services.app]
+catalog = "dev-app"
 
 [containers.dev.health]
 check = "http://127.0.0.1:{}/health"
@@ -338,9 +340,6 @@ mounts = ["./:/workspace"]
             server.port
         ),
     );
-    // The manifest predates the `compose_file` retirement; migrate it once to
-    // the project catalog fragments a migrated consumer's checkout has.
-    crate::runner::test_support::migrate_declared_compose_files(&root);
 
     run_bootstrap_with_cwd(bootstrap_args(), root.clone()).expect("first bootstrap");
     assert!(

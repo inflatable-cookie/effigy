@@ -19,7 +19,6 @@ fn create_listener_worktree_fixture(
     init_fixture_checkout(
         &primary,
         "web",
-        Some("services:\n  app:\n    image: fixture\n"),
         "Listener Fixture",
         "listener-fixture@example.invalid",
     );
@@ -106,7 +105,6 @@ tls = false
 "#
         .to_owned();
         fs::write(checkout.join("effigy.toml"), manifest).unwrap();
-        crate::compose_migration::migrate_declared(checkout);
     }
     let mut cleanup = ManagedContainerCleanup::new(
         vec![primary.clone(), linked.clone()],

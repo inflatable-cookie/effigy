@@ -818,17 +818,19 @@ fn container_up_preparation_renders_once_and_runs_no_apply() {
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
         )
         .expect("write manifest");
-        fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: alpine:latest\n",
+        effigy_test_support::catalog::write_catalog_service(
+            root,
+            "web-app",
+            "image: alpine:latest\n",
         )
-        .expect("write compose");
-        crate::runner::test_support::migrate_declared_compose_files(root);
+        .expect("fixture service");
 
         let _runtime = crate::contract_test_support::EnvGuard::set_many(&[
             (
@@ -876,8 +878,10 @@ fn the_creation_load_captures_a_mount_created_during_preparation() {
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems.dev]
 default_workspace = "app"
@@ -889,11 +893,8 @@ mounts = ["prepared:/workspace-root/prepared:ro"]
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 
     // A mount source the run prepares does not exist yet when the manifest
     // is read: the one creation load is the render that captures it, so an
@@ -901,7 +902,7 @@ mounts = ["prepared:/workspace-root/prepared:ro"]
     let source = root.join("prepared");
     fs::create_dir(&source).expect("preparation creates source");
     let (policy, decisions) =
-        crate::runner::test_support::load_fixture_policy_for_creation(root, Some("web"))
+        effigy_containers::load_container_policy_for_creation(root, Some("web"))
             .expect("resolve creation-time mounts");
 
     let backend = effigy_containers::ContainerManager::defaults();
@@ -991,18 +992,15 @@ fn run_container_reset_rejects_keep_data_with_wipe_data() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
-    crate::runner::test_support::migrate_declared_compose_files(root);
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: example\n")
+        .expect("fixture service");
 
     let error = run_container_reset(
         root,
@@ -1028,8 +1026,6 @@ primary_service = "app"
 fn isolated_lease_home() -> (tempfile::TempDir, crate::contract_test_support::EnvGuard) {
     let temp = tempfile::tempdir().expect("temporary fixture root");
     fs::write(temp.path().join("effigy.toml"), "[containers]\n").expect("private marker input");
-    fs::write(temp.path().join("docker-compose.yml"), "services: {}\n")
-        .expect("private compose input");
     let lease_home = temp.path().join("lease-home");
     fs::create_dir_all(&lease_home).expect("temporary lease home");
     let guard = crate::contract_test_support::EnvGuard::set_many(&[(
@@ -1040,13 +1036,10 @@ fn isolated_lease_home() -> (tempfile::TempDir, crate::contract_test_support::En
 }
 
 fn prepared_marker_policy(root: &Path) -> EffectiveContainerPolicy {
-    fs::write(root.join("effigy.toml"),"[containers]\ndefault='web'\n[containers.web]\ncompose_file='docker-compose.yml'\nproject_name='demo-web-dev'\nprimary_service='app'\n").unwrap();
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .unwrap();
-    crate::runner::test_support::prepare_fixture_policy(root, None).unwrap()
+    fs::write(root.join("effigy.toml"),"[containers]\ndefault='web'\n[containers.web]\nproject_name='demo-web-dev'\nprimary_service='app'\n[containers.web.services.app]\ncatalog='web-app'\n").unwrap();
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: example\n")
+        .unwrap();
+    effigy_containers::prepare_container_policy(root, None).unwrap()
 }
 
 fn running_row(service: &str, oneoff: bool) -> effigy_containers::exec::RunningComposeContainer {
@@ -1194,15 +1187,16 @@ impl FakeDownFixture {
         fs::write(
                 repo_root.join("effigy.toml"),
                 format!(
-                    "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"docker-compose.yml\"\nprimary_service = \"app\"\nproject_name = \"{project}\"\n"
+                    "[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"app\"\nproject_name = \"{project}\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n"
                 ),
             )
             .expect("write manifest");
-        fs::write(
-            repo_root.join("docker-compose.yml"),
-            "services:\n  app:\n    image: alpine:latest\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &repo_root,
+            "web-app",
+            "image: alpine:latest\n",
         )
-        .expect("write compose");
+        .expect("fixture service");
 
         let bin = parent.join("bin");
         fs::create_dir_all(&bin).expect("mkdir bin");
@@ -1258,8 +1252,7 @@ impl FakeDownFixture {
     }
 
     fn policy(&self) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(&self.repo_root, None)
-            .expect("fixture policy")
+        effigy_containers::load_container_policy(&self.repo_root, None).expect("fixture policy")
     }
 
     /// The environment record after a stop: stopped and no longer
@@ -1431,7 +1424,7 @@ exit 0
     }
 
     fn policy(&self, name: &str) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(&self.repo_root, Some(name))
+        effigy_containers::load_container_policy(&self.repo_root, Some(name))
             .expect("fixture policy")
     }
 
@@ -1715,8 +1708,7 @@ impl UnpreparedDownFixture {
     }
 
     fn policy(&self) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(&self.repo_root, None)
-            .expect("fixture policy")
+        effigy_containers::load_container_policy(&self.repo_root, None).expect("fixture policy")
     }
 
     fn docker_log(&self) -> String {
@@ -1865,17 +1857,20 @@ impl UpBindingFixture {
 default = "dev"
 
 [containers.dev]
-compose_file = "docker-compose.yml"
 primary_service = "app"
 project_name = "up-binding-fixture"
+
+[containers.dev.services.app]
+catalog = "dev-app"
 "#,
         )
         .expect("write manifest");
-        fs::write(
-            repo_root.join("docker-compose.yml"),
-            "services:\n  app:\n    image: example:one\n    working_dir: /workspace-root/app\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &repo_root,
+            "dev-app",
+            "image: example:one\nworking_dir: /workspace-root/app\n",
         )
-        .expect("write compose");
+        .expect("fixture service");
 
         let bin = parent.join("bin");
         fs::create_dir_all(&bin).expect("mkdir bin");
@@ -1946,8 +1941,7 @@ exit 0
     }
 
     fn policy(&self) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(&self.repo_root, None)
-            .expect("fixture policy")
+        effigy_containers::load_container_policy(&self.repo_root, None).expect("fixture policy")
     }
 
     fn docker_log(&self) -> String {

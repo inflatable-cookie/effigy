@@ -183,14 +183,15 @@ Catalog sources layer on top, highest priority first (Q-005, architecture
 `effigy service extract <service>` copies a baseline fragment into the project
 catalog for customization. The installed catalog-pack layer is retired.
 
-### Repo-owned Compose (retired)
+### Repo-owned Compose (removed)
 
 Effigy owns the environment; Compose is the engine adapter (Q-004). Direct
-`compose_file` ownership and `eject` are retired. v0.15 read a `compose_file`
-environment for one release; v0.16 refuses it and names
-`effigy container migrate <name>`, which writes the project-layer fragments
-under `infra/dev/catalog/` with an unchanged render (contract 005).
-`effigy container render <name>` shows the exact render.
+`compose_file` ownership and `eject` are removed. v0.15 read a `compose_file`
+environment for one release, v0.16 refused it with a migration command, and
+v0.22 refuses the key at manifest load. v0.21.0 is the last version whose
+`effigy container migrate <name>` converts it into project-layer fragments under
+`infra/dev/catalog/` (contract 005). `effigy container render <name>` shows the
+exact render.
 
 ### Design reference: DDEV
 
@@ -661,7 +662,7 @@ run = "rhai:scripts/seed.rhai"
 
 The manifest declares local infrastructure and task binding, not a production
 provider topology. A repository that needs its own service definition writes
-a project catalog fragment; the retired `compose_file` translates to one.
+a project catalog fragment.
 Release and provider export remain separate surfaces.
 
 ## Design Boundaries

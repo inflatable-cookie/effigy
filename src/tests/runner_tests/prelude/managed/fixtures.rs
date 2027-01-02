@@ -143,7 +143,7 @@ exec "$@"
             Some(root.join(".effigy").display().to_string()),
         ),
     ]);
-    if let Ok(policy) = crate::runner::test_support::load_fixture_policy(root, None) {
+    if let Ok(policy) = effigy_containers::load_container_policy(root, None) {
         let checkout = root.canonicalize().expect("canonical fixture checkout");
         let mut labels = serde_json::json!({
             "com.docker.compose.project": policy.project_name,
@@ -272,21 +272,17 @@ default = "web"
 [containers.web]
 driver = "colima"
 startup = "detached"
-compose_file = "docker-compose.yml"
 project_name = "demo-web-dev"
 primary_service = "app"
-working_dir = "/workspace"{extra_container_sections}
+working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"{extra_container_sections}
 "#
         ),
     );
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write docker compose");
-    // The manifest predates the `compose_file` retirement; migrate it once to
-    // the project catalog fragments a migrated consumer's checkout has.
-    crate::runner::test_support::migrate_declared_compose_files(root);
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 }
 
 pub(in crate::runner::tests) fn write_catalog_manifest_with_alias(

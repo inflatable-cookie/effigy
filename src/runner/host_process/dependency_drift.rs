@@ -550,11 +550,12 @@ mod tests {
         let fixture = effigy_test_support::Fixture::new(label).expect("fixture");
         let root = fixture.path().join("project");
         fs::create_dir_all(root.join(".git")).expect("checkout");
-        fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: example:test\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "stack-app",
+            "image: example:test\n",
         )
-        .expect("compose");
+        .expect("fixture service");
         let package_manager = package_manager
             .map(|manager| format!("[package_manager]\njs = \"{manager}\"\n"))
             .unwrap_or_default();
@@ -573,8 +574,10 @@ setup = ["bootstrap:deps"]
 default = "stack"
 
 [containers.stack]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.stack.services.app]
+catalog = "stack-app"
 
 [[containers.stack.host_processes]]
 name = "front"
@@ -587,7 +590,7 @@ run = "bun run dev"
     }
 
     fn policy(root: &Path) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(root, Some("stack")).expect("policy")
+        effigy_containers::load_container_policy(root, Some("stack")).expect("policy")
     }
 
     fn write_package_json(directory: &Path, name: &str, dependencies: &[(&str, &str)]) {

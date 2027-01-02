@@ -41,15 +41,8 @@ fn temp_repo(manifest: &str) -> tempfile::TempDir {
     let root = dir.path();
     std::fs::create_dir_all(root.join("infra/dev")).expect("mkdir repo");
     std::fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
-    std::fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  workspace:\n    image: example\n",
-    )
-    .expect("write compose");
-    // A manifest that still declares the retired `compose_file` gets the same
-    // migration a consumer runs once; a manifest without `[containers]` is
-    // left alone.
-    crate::runner::test_support::migrate_declared_compose_files(root);
+    effigy_test_support::catalog::write_catalog_service(root, "app-workspace", "image: example\n")
+        .expect("fixture service");
     dir
 }
 
@@ -117,8 +110,10 @@ alias = "probe"
 default = "app"
 
 [containers.app]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
+
+[containers.app.services.workspace]
+catalog = "app-workspace"
 
 [systems.dev]
 "#,

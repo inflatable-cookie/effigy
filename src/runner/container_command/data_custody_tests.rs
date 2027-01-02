@@ -287,8 +287,7 @@ exec "$@"
     }
 
     fn policy(&self, name: &str) -> EffectiveContainerPolicy {
-        crate::runner::test_support::load_fixture_policy(&self.root, Some(name))
-            .expect("load policy")
+        effigy_containers::load_container_policy(&self.root, Some(name)).expect("load policy")
     }
 
     /// The `ps` row the fake runtime reports for `service` in `project`.

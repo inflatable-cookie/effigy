@@ -256,7 +256,7 @@ fn scoped_checkouts_get_distinct_compose_resources_and_source_mounts() {
             managed_volume_names(&policies[0]),
             managed_volume_names(&policies[1])
         );
-        let again = crate::tests::fixture_policy(&policies[0].repo_root, None).unwrap();
+        let again = crate::load_container_policy(&policies[0].repo_root, None).unwrap();
         assert_eq!(again.project_name, policies[0].project_name);
         assert_eq!(again.declared_ports, policies[0].declared_ports);
         assert_eq!(
@@ -319,7 +319,7 @@ fn scoped_checkouts_get_distinct_compose_resources_and_source_mounts() {
 
         // Repeated commands reuse the identity; a recreated clone gets a new
         // generation with its own name and ports.
-        let again = crate::tests::fixture_policy(&root.join("clone-one"), None).unwrap();
+        let again = crate::load_container_policy(&root.join("clone-one"), None).unwrap();
         assert_eq!(again.project_name, identities[0].0);
         assert_eq!(again.declared_ports, identities[0].1);
         // Move the sealed old fixture aside, then replace the whole checkout.
@@ -364,7 +364,7 @@ home = "/home/dev"
             create_linked_worktree_fixture(fixture.path(), manifest, &["task"]);
         let mut volume_sets = Vec::new();
         for checkout in [primary, worktrees[0].clone()] {
-            let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+            let policy = crate::load_container_policy(&checkout, None).unwrap();
             let render = policy.render.as_ref().unwrap();
             assert!(!render.path.exists(), "render is pure");
             let document: serde_yaml::Value =
@@ -449,7 +449,7 @@ domain = "api.acme.test"
 tls = true
 "#;
         let (primary, checkouts) = create_linked_worktree_fixture(&root, manifest, &["one", "two"]);
-        let primary_policy = crate::tests::fixture_policy(&primary, None).unwrap();
+        let primary_policy = crate::load_container_policy(&primary, None).unwrap();
         assert_eq!(primary_policy.dns_routes[0].domain, "web.acme.test");
         assert_eq!(listener_route(&primary_policy), "api.acme.test");
         let mut preceding_policies = vec![primary_policy];
@@ -473,7 +473,7 @@ tls = true
             &["config", "--local", "effigy.runtimeScope", "ephemeral"],
         );
         effigy_core::worktree_scope::prepare_checkout_token(&clone).unwrap();
-        let clone_policy = crate::tests::fixture_policy(&clone, None).unwrap();
+        let clone_policy = crate::load_container_policy(&clone, None).unwrap();
         let clone_listener = listener_route(&clone_policy);
         assert!(
             clone_listener.starts_with("api.acme-w"),
@@ -485,7 +485,7 @@ tls = true
         );
         preceding_policies.push(clone_policy);
 
-        let worktree = crate::tests::fixture_policy(&checkouts[0], None).unwrap();
+        let worktree = crate::load_container_policy(&checkouts[0], None).unwrap();
         let worktree_listener = listener_route(&worktree);
         assert!(worktree_listener.starts_with("api.acme-w"));
         assert_ne!(worktree_listener, clone_listener);
@@ -501,7 +501,7 @@ tls = true
             manifest.replace("domain = \"api.acme.test\"", "domain = \"web.acme.test\""),
         )
         .unwrap();
-        let conflict = crate::tests::fixture_policy(&checkouts[1], None);
+        let conflict = crate::load_container_policy(&checkouts[1], None);
         let conflict = conflict.expect_err("identical static and listener hosts must be refused");
         assert!(
             conflict.to_string().contains("conflicts with a static"),
@@ -515,7 +515,7 @@ tls = true
             "[containers.web]\nshare_runtime_identity = true\n",
         );
         fs::write(checkouts[1].join("effigy.toml"), shared_manifest).unwrap();
-        let shared = crate::tests::fixture_policy(&checkouts[1], None).unwrap();
+        let shared = crate::load_container_policy(&checkouts[1], None).unwrap();
         assert_eq!(shared.dns_routes[0].domain, "web.acme.test");
         assert_eq!(listener_route(&shared), "api.acme.test");
     });
@@ -543,7 +543,7 @@ fn invalid_linked_worktree_admin_directory_is_refused() {
     assert!(error.to_string().contains("not a git directory"));
 }
 
-/// One translated compose file with a fixed host port, in each checkout
+/// One catalog fragment with a fixed host port, in each checkout
 /// scope: a linked worktree and a marked ephemeral clone take an OS-assigned
 /// port rather than competing for the primary's, and an unmarked clone leaves
 /// the host side to Prepare instead of claiming the declared 8080.
@@ -620,7 +620,7 @@ catalog = "workspace-rust-bun"
         assert_ne!(effective[0], effective[1]);
         assert_ne!(effective[0], "app.test");
 
-        let again = crate::tests::fixture_policy(&checkouts[0], None).unwrap();
+        let again = crate::load_container_policy(&checkouts[0], None).unwrap();
         assert_eq!(again.project_name, preceding_policies[1].project_name);
         assert_eq!(again.dns_routes[0].domain, effective[0]);
     });
@@ -648,12 +648,12 @@ domain = "api.acme.test"
 tls = true
 "#;
         let (primary, checkouts) = create_linked_worktree_fixture(&root, manifest, &["one", "two"]);
-        let primary_policy = crate::tests::fixture_policy(&primary, None).unwrap();
+        let primary_policy = crate::load_container_policy(&primary, None).unwrap();
         assert_eq!(listener_route(&primary_policy), "api.acme.test");
         let mut preceding_policies = vec![primary_policy];
         let mut effective = Vec::new();
         for checkout in &checkouts {
-            let policy = crate::tests::fixture_policy(checkout, None).unwrap();
+            let policy = crate::load_container_policy(checkout, None).unwrap();
             let domain = listener_route(&policy);
             assert_scope_token_shared(&policy.project_name, "app-dev-wt-", &domain);
             assert!(domain.ends_with(".test"), "got `{domain}`");
@@ -662,7 +662,7 @@ tls = true
         }
         assert_ne!(effective[0], effective[1]);
 
-        let again = crate::tests::fixture_policy(&checkouts[0], None).unwrap();
+        let again = crate::load_container_policy(&checkouts[0], None).unwrap();
         assert_eq!(
             listener_route(&again),
             effective[0],
@@ -703,7 +703,7 @@ catalog = "postgres"
             .unwrap();
             fs::write(checkout.join("effigy.toml"), manifest).unwrap();
             effigy_core::worktree_scope::prepare_checkout_token(&checkout).unwrap();
-            let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+            let policy = crate::load_container_policy(&checkout, None).unwrap();
             assert!(
                 policy.compose_files.len() >= 2,
                 "generated render plus DNS override"
@@ -826,7 +826,7 @@ version = "10.11"
 }
 
 #[test]
-fn translated_fixed_port_is_assigned_per_scope_kind() {
+fn a_fragment_fixed_port_is_assigned_per_scope_kind() {
     fn linked_worktree(checkout: &Path, root: &Path) {
         let private = root.join("primary/.git/worktrees/worker");
         fs::create_dir_all(checkout).unwrap();
@@ -866,9 +866,10 @@ fn translated_fixed_port_is_assigned_per_scope_kind() {
         let checkout = root.join("worker");
         fs::create_dir_all(&checkout).unwrap();
         mark(&checkout, &root);
-        fs::write(
-            checkout.join("compose.yml"),
-            "services:\n  app:\n    image: alpine\n    ports: ['8080:80']\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &checkout,
+            "web-app",
+            "image: alpine\nports: ['8080:80']\n",
         )
         .unwrap();
         fs::write(
@@ -877,26 +878,27 @@ fn translated_fixed_port_is_assigned_per_scope_kind() {
 [containers]
 default = "web"
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+[containers.web.services.app]
+catalog = "web-app"
 "#,
         )
         .unwrap();
 
-        let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let policy = crate::load_container_policy(&checkout, None).unwrap();
         match assigned {
             Some(port) => {
                 assert_eq!(policy.declared_ports, vec![port.to_owned()], "{name}");
                 let document: serde_yaml::Value =
                     serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap())
-                        .expect("parse translated compose");
+                        .expect("parse rendered compose");
                 let rendered: Vec<&str> = document["services"]["app"]["ports"]
                     .as_sequence()
                     .map(|ports| ports.iter().filter_map(serde_yaml::Value::as_str).collect())
                     .unwrap_or_default();
                 assert_eq!(rendered, vec![port], "{name}");
             }
-            // A translated port is a catalog port: Prepare assigns the host
+            // A fragment port is a catalog port: Prepare assigns the host
             // side, so no checkout claims the fixed 8080.
             None => {
                 assert_eq!(
@@ -1038,7 +1040,7 @@ version = "8.3"
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let policy = crate::load_container_policy(&root, None).expect("policy");
 
         assert_eq!(
             policy.secret_runtime_dir.as_deref(),
@@ -1100,7 +1102,7 @@ variant = "default"
 
         let policy = {
             let _lock = crate::test_env_lock();
-            crate::tests::fixture_policy(&root, None).expect("policy")
+            crate::load_container_policy(&root, None).expect("policy")
         };
         let compose = policy
             .read_compose(&policy.compose_files[0])
@@ -1192,7 +1194,7 @@ variant = "default"
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let policy = crate::load_container_policy(&root, None).expect("policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("compose");
@@ -1278,7 +1280,7 @@ version = "8.3"
         )
         .expect("write manifest");
 
-        let error = crate::tests::fixture_policy(&root, None).expect_err("should fail");
+        let error = crate::load_container_policy(&root, None).expect_err("should fail");
         assert_eq!(
             error.to_string(),
             "container `web` has invalid `host.publish_address` `not-an-ip`: invalid IPv4 address syntax"
@@ -1297,28 +1299,24 @@ fn direct_compose_prefers_manifest_host_ports_over_inferred_ports() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
+
+[containers.web.services.workspace]
+catalog = "web-workspace"
 
 [containers.web.host]
 ports = ["18080:80"]
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        r#"
-services:
-  workspace:
-    image: alpine
-    ports:
-      - "8080:80"
-"#,
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "web-workspace",
+        "image: alpine\nports:\n  - \"8080:80\"\n",
     )
-    .expect("compose");
+    .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
 
     assert!(policy.ports_declared_explicitly);
     assert_eq!(policy.declared_ports, vec!["18080:80".to_owned()]);
@@ -1454,7 +1452,7 @@ catalog = "silo"
                 Ports::Stack => {
                     // A second resolution, without Prepare, keeps the same
                     // ports.
-                    let again = crate::tests::fixture_policy(&root, None).expect("second policy");
+                    let again = crate::load_container_policy(&root, None).expect("second policy");
                     assert_eq!(policy.declared_ports, again.declared_ports, "{name}");
                 }
                 Ports::TwoHttpServices => {
@@ -1517,7 +1515,7 @@ working_dir = "/var/www/html"
         )
         .expect("write manifest");
         let mut policy =
-            crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
+            crate::load_container_policy(&root, Some("web")).expect("workspace policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("compose");
@@ -1570,7 +1568,7 @@ working_dir = "/var/www/html"
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+        let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
         assert_eq!(policy.workspace_user.as_deref(), Some("dev"));
         assert_eq!(policy.workspace_home.as_deref(), Some("/home/dev"));
     });
@@ -1612,7 +1610,7 @@ container = "web"
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+        let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("read compose");
@@ -1712,7 +1710,7 @@ mounts = [
         .expect("write manifest");
 
         let policy =
-            crate::tests::fixture_policy(&root, Some("web")).expect("declared shared mounts");
+            crate::load_container_policy(&root, Some("web")).expect("declared shared mounts");
         let cache = home.join("shared").join("composer-cache");
         assert!(!cache.exists(), "policy load does not create the cache");
         crate::policy::mounts::prepare_container_mount_sources(&policy).expect("prepare cache");
@@ -2113,7 +2111,7 @@ shared = true
         )
         .expect("write manifest");
 
-        let error = crate::tests::fixture_policy(&root, None).expect_err("should fail");
+        let error = crate::load_container_policy(&root, None).expect_err("should fail");
         assert_eq!(
             error.to_string(),
             "service `app` uses unsupported shared catalog `php-fpm`; the bounded shared-service path only supports catalogs that declare `shared_service = true`"
@@ -2231,28 +2229,33 @@ fn runtime_dns_overrides_carry_resolvers_aliases_and_gateways() {
     default = "web"
 
     [containers.web]
-    compose_file = "infra/dev/docker-compose.yml"
     primary_service = "app"
+
+    [containers.web.services.app]
+    catalog = "web-app"
+
+    [containers.web.services.db]
+    catalog = "web-db"
     "#,
         )
         .expect("write manifest");
-        fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            r#"
-    services:
-      app:
-        image: "node:22"
-      db:
-        image: "postgres:16"
-    "#,
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: \"node:22\"\n",
         )
-        .expect("compose");
+        .expect("fixture service");
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-db",
+            "image: \"postgres:16\"\n",
+        )
+        .expect("fixture service");
 
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let policy = crate::load_container_policy(&root, None).expect("policy");
 
-        // Translated `compose_file` renders like any catalog environment: one
-        // generated document carrying ownership labels, plus the DNS override.
+        // A catalog environment renders one generated document carrying
+        // ownership labels, plus the DNS override.
         assert_eq!(policy.compose_files.len(), 2);
         assert!(
             policy.compose_files[0].ends_with(".effigy/runtime/compose/web.generated.compose.yml")
@@ -2313,7 +2316,7 @@ fn runtime_dns_overrides_carry_resolvers_aliases_and_gateways() {
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let policy = crate::load_container_policy(&root, None).expect("policy");
 
         assert_eq!(policy.compose_files.len(), 2);
         let dns_override = parsed_compose(&policy, 1);
@@ -2377,7 +2380,7 @@ fn runtime_dns_overrides_carry_resolvers_aliases_and_gateways() {
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let policy = crate::load_container_policy(&root, None).expect("policy");
 
         assert_eq!(
             policy.dns_effective_base_domain().as_deref(),
@@ -2398,7 +2401,7 @@ fn runtime_dns_overrides_carry_resolvers_aliases_and_gateways() {
 }
 
 #[test]
-fn load_container_policy_refuses_compose_file_and_names_the_migration() {
+fn load_container_policy_refuses_compose_file_and_names_the_last_converting_version() {
     let root = temp_repo("mixed-compose-source");
     fs::write(
         root.join("effigy.toml"),
@@ -2415,23 +2418,16 @@ catalog = "php-fpm"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
 
-    // The retired key refuses before any other declaration check, naming the
-    // migration that resolves it. (The migration itself refuses the mixed
-    // declaration, so the fixture cannot migrate this one.)
+    // The manifest is refused before any container check, naming the last
+    // version that converts the key.
     let error = crate::policy::load::load_container_policy(&root, None).expect_err("should fail");
     let message = error.to_string();
-    assert!(message.contains("retired `compose_file"), "{message}");
     assert!(
-        message.contains("effigy container migrate web"),
+        message.contains("`[containers.web].compose_file` is no longer supported"),
         "{message}"
     );
+    assert!(message.contains("v0.21.0 is the last version"), "{message}");
 }
 
 #[test]
@@ -2478,29 +2474,27 @@ working_dir = "/workspace-root/workspace-app-reference"
 mounts = ["../platform", "../poodle"]
 
 [containers.stack]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
+
+[containers.stack.services.workspace]
+catalog = "stack-workspace"
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        r#"
-services:
-  workspace:
-    build:
-      context: ../..
-      dockerfile: infra/dev/workspace.Dockerfile
-    volumes:
-      - ../../../:/workspace-root
-      - stack-cache:/cache
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "stack-workspace",
+        r#"build:
+  context: "{{ repo_root }}"
+  dockerfile: infra/dev/workspace.Dockerfile
 volumes:
-  stack-cache: {}
+  - "{{ repo_root }}/..:/workspace-root"
+  - "{{ project_name }}-stack-cache:/cache"
 "#,
     )
-    .expect("compose");
+    .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let rewritten = policy
         .read_compose(&policy.compose_files[0])
         .expect("read rewritten workspace compose");
@@ -2607,7 +2601,7 @@ working_dir = "/var/www/html"
     )
     .expect("write manifest");
 
-    let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+    let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
     let rewritten = policy
         .read_compose(&policy.compose_files[0])
         .expect("read rewritten workspace compose");
@@ -2752,7 +2746,7 @@ home = "/root"
 "#,
     )
     .unwrap();
-    let policy = crate::tests::fixture_policy(&root, Some("web")).unwrap();
+    let policy = crate::load_container_policy(&root, Some("web")).unwrap();
     let mut volumes = std::collections::BTreeMap::new();
     for path in &policy.compose_files {
         let document: serde_yaml::Value =

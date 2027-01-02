@@ -76,6 +76,8 @@ Docker backends and reports what is running.
   projects, then let's do it"). v0.15 read a `compose_file` container as a
   project-layer catalog fragment for one release; v0.16 retires the key, with
   an error naming `effigy container migrate`, which writes the fragment out.
+  v0.22 removes the translator and the command; v0.21.0 is the last version
+  that converts a `compose_file`, and a manifest that sets one is refused.
 - The generated Compose stays internal: there is no mutating pass-through
   (Tom: "Probably stay internal"). A read-only `effigy container render <env>`
   shows the exact render, path and digest for the current generation.
@@ -118,8 +120,7 @@ Implementation notes (2026-10-20, #234), for Tom to confirm:
 
 - The project source stays at the committed `infra/dev/catalog/`, not
   `.effigy/catalog/`. `.effigy/` is gitignored local state that Effigy writes
-  into its own ignore block, project fragments must be committed, and #230's
-  `container migrate` already writes there.
+  into its own ignore block, and project fragments must be committed.
 - "`config` shows where each service came from" is met by
   `effigy container render`, which lists each environment service's catalog
   and source; Effigy has no per-service `config` command.

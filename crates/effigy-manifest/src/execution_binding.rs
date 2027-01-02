@@ -351,7 +351,6 @@ run = "npm run dev"
         let manifest = parse_manifest(
             r#"
 [containers.app]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
 
 [systems.dev.workspaces.app]
@@ -376,7 +375,6 @@ run = "npm run dev"
 default = "app"
 
 [containers.app]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
 
 [systems.dev.workspaces.app]
@@ -418,7 +416,6 @@ run = "npm run dev"
 default = "app"
 
 [containers.app]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
 
 [systems.dev]
@@ -456,7 +453,6 @@ run = "npm run dev"
         let manifest = parse_manifest(
             r#"
 [containers.release]
-compose_file = "infra/release/linux/docker-compose.yml"
 primary_service = "builder"
 
 [systems.release.workspaces.linux]

@@ -998,8 +998,7 @@ Shape rules (current v0.3+ form):
   workspace plus workspace-local overrides; defaults come from the system body.
 - generated compose is internal and immutable; read it with
   `effigy container render <name>`. `infra/dev/catalog/` holds project catalog
-  fragments, including those `effigy container migrate <name>` writes for a
-  retired `compose_file`; ordinary commands refuse that key by name.
+  fragments; a manifest that sets `compose_file` is refused by name.
 
 Typical commands:
 - `effigy container up` / `effigy container down` / `effigy container status`

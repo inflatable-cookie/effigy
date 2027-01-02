@@ -529,9 +529,6 @@ pub enum ContainerSubcommand {
     Render {
         name: Option<String>,
     },
-    Migrate {
-        name: Option<String>,
-    },
     Scope,
     Hosts {
         name: Option<String>,

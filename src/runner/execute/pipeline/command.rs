@@ -272,11 +272,12 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("private manifest fixture");
         fs::create_dir_all(dir.path().join("packages/leaf with 'quote")).expect("catalog");
-        fs::write(
-            dir.path().join("compose.yml"),
-            "services:\n  app:\n    image: private\n",
+        effigy_test_support::catalog::write_catalog_service(
+            dir.path(),
+            "web-app",
+            "image: private\n",
         )
-        .expect("compose");
+        .expect("fixture service");
         fs::write(
             dir.path().join("effigy.toml"),
             r#"[catalog.members]
@@ -284,9 +285,10 @@ leaf = "packages/leaf with 'quote"
 [containers]
 default = "web"
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
 working_dir = "/workspace with 'quote"
+[containers.web.services.app]
+catalog = "web-app"
 [systems]
 default = "web"
 [systems.web]
@@ -308,9 +310,6 @@ run_in = "host"
 "#,
         )
         .expect("root manifest");
-        // The manifest predates the `compose_file` retirement; migrate it once
-        // to the project catalog fragments a migrated consumer's checkout has.
-        crate::runner::test_support::migrate_declared_compose_files(dir.path());
         fs::write(
             dir.path().join("packages/leaf with 'quote/effigy.toml"),
             r#"[catalog]
@@ -436,9 +435,10 @@ env = { ROOT = "{repo}/data", ALIAS = "{project}" }
             r#"[containers]
 default = "owned"
 [containers.owned]
-compose_file = "compose.yml"
 primary_service = "worker"
 working_dir = "/owned-catalog"
+[containers.owned.services.worker]
+catalog = "owned-worker"
 [systems]
 default = "owned"
 [systems.owned]
@@ -448,11 +448,12 @@ container = "owned"
 "#,
         );
         fs::write(&manifest, contents).expect("catalog-owned runtime");
-        fs::write(
-            manifest.parent().expect("catalog").join("compose.yml"),
-            "services:\n  worker:\n    image: private\n",
+        effigy_test_support::catalog::write_catalog_service(
+            manifest.parent().expect("catalog"),
+            "owned-worker",
+            "image: private\n",
         )
-        .expect("owned compose");
+        .expect("owned service");
         let built = built_command(fixture.path(), "leaf/check", vec![]);
         assert!(matches!(
             built.env.get("ROOT"),

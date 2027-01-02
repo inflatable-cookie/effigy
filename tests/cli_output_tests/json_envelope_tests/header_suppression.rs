@@ -71,20 +71,17 @@ fn workspace_with_task(name: &str) -> std::path::PathBuf {
 
 fn container_hosts_workspace() -> std::path::PathBuf {
     let root = temp_workspace("cli-json-marker-container-hosts");
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  app:\n    image: alpine\n",
-    )
-    .expect("write compose file");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine\n")
+        .expect("fixture service");
     fs::write(
         root.join("effigy.toml"),
         "[containers]\ndefault = \"web\"\n\n\
-[containers.web]\ndriver = \"colima\"\nprofile = \"effigy\"\ncompose_file = \"compose.yml\"\nworking_dir = \"/workspace\"\nprimary_service = \"app\"\n\n\
+[containers.web]\ndriver = \"colima\"\nprofile = \"effigy\"\nworking_dir = \"/workspace\"\nprimary_service = \"app\"\n\n\
+[containers.web.services.app]\ncatalog = \"web-app\"\n\n\
 [containers.web.dns]\nroutes = [{ domain = \"app.test\", port = 80, service = \"app\" }]\n\n\
 [[containers.web.host_processes]]\nname = \"worker\"\nrun = \"true\"\n",
     )
     .expect("write manifest");
-    crate::compose_migration::migrate_declared(&root);
 
     root
 }

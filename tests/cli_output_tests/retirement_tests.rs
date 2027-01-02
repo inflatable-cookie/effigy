@@ -542,3 +542,72 @@ fn retired_config_target_demos_fails_with_its_explanation() {
         "the generic choice list must not stand in for the retirement reason: {stderr}"
     );
 }
+
+/// A manifest that still sets `[containers.web].compose_file` is refused at
+/// load, before any command writes or reaches the container runtime.
+#[cfg(unix)]
+#[test]
+fn retired_compose_file_is_refused_before_any_write_or_runtime_call() {
+    use crate::fake_containers::{Backend, FakeContainers};
+
+    let fake = FakeContainers::new("effigy-compose-file-retired-", Backend::Docker);
+    fs::write(
+        fake.root.join("effigy.toml"),
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fake.root.join("compose.yml"),
+        "services:\n  app:\n    image: busybox\n",
+    )
+    .unwrap();
+    for args in [
+        &["tasks"][..],
+        &["container", "up"],
+        &["container", "render"],
+    ] {
+        let output = fake.run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("`[containers.web].compose_file` is no longer supported"),
+            "{args:?}: {text}"
+        );
+        assert!(
+            text.contains("v0.21.0 is the last version"),
+            "{args:?}: {text}"
+        );
+        assert!(!fake.root.join(".effigy").exists(), "{args:?} wrote state");
+        assert!(
+            !fake.root.join("infra/dev/catalog").exists(),
+            "{args:?} wrote a catalog fragment"
+        );
+        assert_eq!(fake.calls(), "", "{args:?} reached the container runtime");
+    }
+
+    let migrate = fake.run(&["container", "migrate", "web"]);
+    assert!(!migrate.status.success(), "{migrate:?}");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&migrate.stdout),
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(
+        text.contains(
+            "`effigy container migrate` was removed with `compose_file`: v0.21.0 is the last version"
+        ),
+        "{text}"
+    );
+    assert!(!fake.root.join(".effigy").exists());
+    assert!(!fake.root.join("infra/dev/catalog").exists());
+    assert_eq!(fake.calls(), "");
+    let manifest = fs::read_to_string(fake.root.join("effigy.toml")).unwrap();
+    assert!(
+        manifest.contains("compose_file"),
+        "migrate must not rewrite"
+    );
+}

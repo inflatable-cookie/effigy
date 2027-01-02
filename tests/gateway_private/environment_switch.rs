@@ -54,16 +54,15 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
     init_fixture_checkout(
         &unscoped,
         "stack",
-        Some("services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48081:80\"\n"),
         "Switch Fixture",
         "switch-fixture@example.invalid",
     );
     let unscoped = unscoped.canonicalize().expect("canonical switch checkout");
     let unscoped_manifest = format!(
         "[containers]\ndefault = \"stack\"\n\n\
-[containers.stack]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[containers.stack]\ndriver = \"colima\"\nprofile = \"switch\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.stack.services.app]\ncatalog = \"stack-app\"\n\n\
 [containers.stack.dns]\nroutes = [{{ domain = \"switch.test\", port = 80, service = \"app\" }}]\n\n\
-[containers.hybrid]\ndriver = \"colima\"\nprofile = \"switch\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[containers.hybrid]\ndriver = \"colima\"\nprofile = \"switch\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.hybrid.services.app]\ncatalog = \"hybrid-app\"\n\n\
 [[containers.hybrid.host_processes]]\nname = \"app\"\nrun = \"exec \\\"$FIXTURE_BINARY\\\" --ignored --exact managed_listener_fixture_child --nocapture\"\nrestart = \"never\"\n\n\
 [containers.hybrid.host_processes.env]\n{listener_env}\n\
 [containers.hybrid.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\n\
@@ -71,7 +70,14 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
 [containers.hybrid.host_processes.listener.route]\ndomain = \"switch.test\"\n"
     );
     fs::write(unscoped.join("effigy.toml"), unscoped_manifest).expect("write switch manifest");
-    crate::compose_migration::migrate_declared(&unscoped);
+    for fragment in ["stack-app", "hybrid-app"] {
+        effigy_test_support::catalog::write_catalog_service(
+            &unscoped,
+            fragment,
+            "image: fixture\nports:\n  - \"48081:80\"\n",
+        )
+        .expect("fixture service");
+    }
 
     let stack_project = effigy_containers::load_container_policy(&unscoped, Some("stack"))
         .expect("stack policy")
@@ -131,7 +137,6 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
     init_fixture_checkout(
         &scoped,
         "stack",
-        None,
         "Switch Fixture",
         "switch-fixture@example.invalid",
     );
@@ -149,7 +154,6 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
 [containers.hybrid.host_processes.listener.route]\ndomain = \"switch.test\"\n"
     );
     fs::write(scoped.join("effigy.toml"), scoped_manifest).expect("write scoped manifest");
-    crate::compose_migration::migrate_declared(&scoped);
 
     effigy_core::worktree_scope::prepare_checkout_token(&scoped).expect("fixture identity");
     let scoped_stack_policy =
@@ -456,7 +460,6 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     init_fixture_checkout(
         &checkout,
         "stack",
-        None,
         "Managed Clone Fixture",
         "managed-clone-fixture@example.invalid",
     );
@@ -470,7 +473,6 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
 [containers.hybrid.dns]\nroutes = [{ domain = \"managed.test\", tls = true, port = 41003, service = \"workspace\" }]\n\n\
 [tasks.\"dev:container\"]\nmode = \"tui\"\ncontainer_lifecycle = true\ngateway = true\nhealth_wait = false\nconcurrent = [\n  { role = \"shell\", service = \"workspace\", start = 2 },\n  { role = \"lifecycle\", start = 1 },\n]\n";
     fs::write(checkout.join("effigy.toml"), manifest).expect("write managed clone manifest");
-    crate::compose_migration::migrate_declared(&checkout);
 
     effigy_core::worktree_scope::prepare_checkout_token(&checkout).expect("fixture identity");
     let stack_policy =

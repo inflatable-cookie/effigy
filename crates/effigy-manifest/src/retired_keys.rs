@@ -56,6 +56,18 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
     };
     if let Some(containers) = root.get("containers").and_then(Value::as_table) {
         for (name, container) in containers {
+            if container.get("compose_file").is_some() {
+                return Err(crate::retired_notice::format_error_detail(
+                    &format!("`[containers.{name}].compose_file` is no longer supported"),
+                    Some(
+                        "Effigy no longer converts a Compose file into catalog services. v0.21.0 is the last version that can: `effigy container migrate` there writes the project catalog fragments and replaces the key.",
+                    ),
+                    Some(&format!(
+                        "Run `effigy container migrate {name}` with v0.21.0, or declare the services under `[containers.{name}.services]` with project catalog fragments."
+                    )),
+                    &[],
+                ));
+            }
             if container.get("workspace_source").is_some() {
                 return Err(format!(
                     "`[containers.{name}].workspace_source` was removed. Delete `workspace_source`. Effigy always uses the checkout."
@@ -253,6 +265,24 @@ mod tests {
     use crate::TaskManifest;
 
     #[test]
+    fn compose_file_is_refused_with_the_last_version_that_converts_it() {
+        for manifest in [
+            "[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\n",
+            "[containers]\nweb = { compose_file = \"compose.yml\" }\n",
+        ] {
+            let error = toml::from_str::<TaskManifest>(manifest)
+                .expect_err("retired compose_file")
+                .to_string();
+            assert!(
+                error.contains("`[containers.web].compose_file` is no longer supported"),
+                "{manifest}: {error}"
+            );
+            assert!(error.contains("v0.21.0 is the last version"), "{error}");
+            assert!(error.contains("effigy container migrate web"), "{error}");
+        }
+    }
+
+    #[test]
     fn drafts_table_is_refused_with_the_task_namespace_replacement() {
         let error = toml::from_str::<TaskManifest>(
             "[tasks]\nproof = 'echo proof'\n[drafts.proof]\nrun = 'echo draft'",
@@ -301,6 +331,27 @@ mod tests {
             assert!(
                 error.contains("no task result cache"),
                 "{manifest}: {error}"
+            );
+        }
+    }
+
+    /// Without these checks the unknown-field pass drops the key with a
+    /// warning and the task runs differently.
+    #[test]
+    fn removed_task_sequencing_keys_are_refused() {
+        for (key, value) in [
+            ("depends_on", "['setup']"),
+            ("retry", "2"),
+            ("retry_delay_ms", "500"),
+            ("fail_fast", "false"),
+        ] {
+            let manifest = format!("[tasks.build]\nrun = 'echo build'\n{key} = {value}\n");
+            let error = toml::from_str::<TaskManifest>(&manifest)
+                .expect_err("removed task key")
+                .to_string();
+            assert!(
+                error.contains(&format!("`tasks.build.{key}` was removed in v0.15")),
+                "{key}: {error}"
             );
         }
     }

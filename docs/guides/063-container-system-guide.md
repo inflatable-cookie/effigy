@@ -169,7 +169,6 @@ effigy container <NAME> data list
 effigy container <NAME> data export <VOLUME> <PATH>
 effigy container <NAME> data import <VOLUME> <PATH>
 effigy container <NAME> reset --keep-data [--no-vm-cache-drop]
-effigy container migrate <NAME>
 effigy container hosts
 effigy container scope [--repo <PATH>] [--json]
 effigy container retire --yes
@@ -632,8 +631,8 @@ host listener section of the container runtime contract.
 
 - declare services from the catalog; a service the catalog lacks gets a
   project fragment under `infra/dev/catalog/<name>/`
-- a repo-owned `compose_file` is retired; `effigy container migrate` writes
-  its catalog fragments (below)
+- a repo-owned `compose_file` is removed; a manifest that sets it is refused
+  (below)
 
 ### Catalog-Driven
 
@@ -724,7 +723,7 @@ project name, published ports, routes — stays separate. Services that only
 one side declares keep their own volumes.
 
 Validation refuses, at manifest load, an unknown or self target, chains or
-cycles, driver mismatches, a `compose_file` awaiting migration on either side,
+cycles, driver mismatches,
 `share_runtime_identity` on the borrower, and the same service name bound to
 different catalogs.
 
@@ -964,27 +963,26 @@ binding per container environment:
 publish_address = "0.0.0.0"
 ```
 
-### Migrating a Repo-Owned `compose_file`
+### A Repo-Owned `compose_file` Is Refused
 
-`compose_file` is retired. Ordinary commands refuse it with the command that
-migrates it; v0.15 was the last release that read it automatically. Write the
-fragments out once:
+`compose_file` was removed. A manifest that sets
+`[containers.<name>].compose_file` is refused when it loads, before anything
+runs or is written, and the error says v0.21.0 is the last version that can
+convert it. `effigy container migrate` was removed with it and now refuses the
+same way.
 
-```sh
-effigy container migrate linux-release
-```
-
-`migrate` writes `infra/dev/catalog/<container>-<service>/` (`service.toml`
-and `compose.fragment.yml`), replaces `compose_file` with
+To move an environment, run `effigy container migrate <NAME>` with v0.21.0. It
+writes `infra/dev/catalog/<container>-<service>/` (`service.toml` and
+`compose.fragment.yml`), replaces `compose_file` with
 `[containers.<name>.services.<service>] catalog = "<fragment>"` in the manifest
-file that declared it, and checks that the render did not change. Comments and
-other keys stay. Delete the old Compose file afterwards; it is no longer read.
-Rerunning after an interruption completes the migration.
+file that declared it, and checks that the render did not change. Or write the
+fragments and service tables by hand. Delete the old Compose file afterwards;
+it is no longer read.
 
-The migrated environment is a normal catalog environment:
+A migrated environment is a normal catalog environment:
 
 - every service carries Effigy's checkout and scope labels, so the first `up`
-  after upgrade recreates it once
+  after the move recreates it once
 - named volumes become `<project>-<volume>`; the old `<project>_<volume>`
   volumes are left alone and never adopted
 - published ports follow catalog port policy: Prepare assigns the host port
@@ -992,11 +990,7 @@ The migrated environment is a normal catalog environment:
   default) unless `[host].ports` fixes it
 - `data`, `cache` and `reset` commands apply
 
-A direct upgrade from v0.14.1 goes through `effigy container migrate`; there is
-no automatic translation left. Compose features a fragment cannot express
-(custom networks, volume options, `extends`, `$` interpolation and similar)
-refuse with the key to move. `eject` is retired: generated Compose stays
-internal.
+`eject` is retired: generated Compose stays internal.
 
 ## Core Rules
 
@@ -1007,7 +1001,6 @@ Current v1 rules:
 - Docker/Desktop is a supported backend for bootstrap and runtime use, not just
   an ambient CLI fallback
 - `primary_service` is required
-- a `compose_file` awaiting migration must stay repo-relative
 - repo-relative `host.mounts` may not escape the repo root unless they use the
   structured `external = true` form
 - every volume and data action runs on the environment's exact backend and

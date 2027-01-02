@@ -421,9 +421,6 @@ pub struct ManifestContainerConfig {
     /// Colima profile name used for this environment.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Compose file for a direct Compose environment, relative to the repository root.
-    #[serde(default)]
-    pub compose_file: Option<String>,
     /// Compose project name; defaults to a derived name.
     #[serde(default)]
     pub project_name: Option<String>,
@@ -1089,7 +1086,7 @@ mounts = ["shared:/workspace-root/shared:ro"]
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
+primary_service = "app"
 "#,
         )
         .expect("manifest parses");

@@ -112,9 +112,7 @@ source is enough; there is no central registry (Q-005).
 
 A service resolves from the first source that provides it, in this order:
 
-1. `project`: the repository's committed `infra/dev/catalog/` directory, plus
-   the fragments `effigy container migrate` wrote for a retired `compose_file`
-   (the retired key itself refuses);
+1. `project`: the repository's committed `infra/dev/catalog/` directory;
 2. `bundle`: the `catalog/` directory shipped inside the pinned bundle;
 3. declared sources: `[catalog.sources.<name>]` git, OCI or path sources,
    resolved in handle order;
