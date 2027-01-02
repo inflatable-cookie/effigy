@@ -1,18 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 use super::{route_rust_plan, ESCAPE_COMMAND, ESCAPE_ENV};
-use crate::testing::{TestRunner, TestRunnerPlan};
-
-/// Detected suites read process-wide state (PATH and the escape knob); every
-/// test that changes it holds this lock.
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+use crate::testing::{env_lock, TestRunner, TestRunnerPlan};
 
 /// Restores the environment the test found.
 struct EnvGuard {
@@ -22,7 +13,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set_many(entries: &[(&'static str, Option<String>)]) -> Self {
-        let lock = test_lock();
+        let lock = env_lock();
         let mut original = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             original.push((*key, std::env::var_os(key)));

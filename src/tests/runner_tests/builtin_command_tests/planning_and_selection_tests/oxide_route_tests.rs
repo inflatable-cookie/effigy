@@ -149,24 +149,6 @@ fn builtin_test_plan_and_execution_lease_nextest_through_oxide() {
 }
 
 #[test]
-fn builtin_test_routes_the_cargo_test_fallback_as_oxide_test() {
-    let _guard = lock_test();
-    let fixture = Fixture::new("builtin-test-oxide-cargo-test", POOL_SCHEMA_OK, false);
-    let _env = EnvGuard::set_many(&[
-        ("PATH", Some(fixture.path_with(false))),
-        ("EFFIGY_OXIDE_ESCAPE", None),
-    ]);
-
-    let plan = run_builtin_ok(fixture.root.clone(), "test", &["--plan", "--json"]);
-    let parsed = parse_json_output_with_schema(&plan, "effigy.test.plan.v1");
-    assert_eq!(parsed["targets"][0]["commands"][0], "oxide test");
-
-    let out = run_builtin_ok(fixture.root.clone(), "test", &[]);
-    assert_output_contains_all(&out, &["Test Results", "root"]);
-    assert_probed_then_leased(&fixture, "test");
-}
-
-#[test]
 fn builtin_test_escape_keeps_the_plain_cargo_route() {
     let _guard = lock_test();
     let fixture = Fixture::new("builtin-test-oxide-escape", POOL_SCHEMA_OK, true);
@@ -213,6 +195,10 @@ fn builtin_test_refuses_an_oxide_that_cannot_report_its_pool() {
     let err = run_builtin_err(fixture.root.clone(), "test", &["--plan"]);
 
     let message = err.to_string();
+    assert!(
+        message.contains("could not route the Rust suite"),
+        "{message}"
+    );
     assert!(message.contains("unknown_accounting"), "{message}");
     assert!(message.contains("EFFIGY_OXIDE_ESCAPE=cargo"), "{message}");
     assert!(

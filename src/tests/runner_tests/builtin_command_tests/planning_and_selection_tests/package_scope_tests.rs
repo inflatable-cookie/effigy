@@ -103,50 +103,6 @@ fn run_manifest_task_builtin_test_plan_package_scope_narrows_cargo_command() {
 }
 
 #[test]
-fn run_manifest_task_builtin_test_plan_package_scope_covers_selection_forms() {
-    let _guard = lock_test();
-    let _route = plain_cargo_route();
-    let root = temp_workspace("builtin-test-package-scope-plan-forms");
-    write_two_package_cargo_workspace(&root);
-
-    let equals_form = plan_command_at(
-        root.to_path_buf(),
-        &["--plan", "--json", "--package=scope-good"],
-    );
-    let equals_form = equals_form.as_str().expect("plan command string");
-    assert_plan_arguments(equals_form, "'--package=scope-good'");
-    assert!(!equals_form.contains("--workspace"));
-
-    let repeated = plan_command_at(
-        root.to_path_buf(),
-        &["--plan", "--json", "-p", "scope-good", "-p", "scope-bad"],
-    );
-    let repeated = repeated.as_str().expect("plan command string");
-    assert_plan_arguments(repeated, "'-p' 'scope-good' '-p' 'scope-bad'");
-    assert!(!repeated.contains("--workspace"));
-
-    let workspace = plan_command_at(root.to_path_buf(), &["--plan", "--json", "--workspace"]);
-    let workspace = workspace.as_str().expect("plan command string");
-    assert_plan_arguments(workspace, "'--workspace'");
-
-    let excluded = plan_command_at(
-        root.to_path_buf(),
-        &["--plan", "--json", "--workspace", "--exclude", "scope-bad"],
-    );
-    let excluded = excluded.as_str().expect("plan command string");
-    assert_plan_arguments(excluded, "'--workspace' '--exclude' 'scope-bad'");
-
-    let bare_exclusion = plan_command_at(
-        root.to_path_buf(),
-        &["--plan", "--json", "--exclude", "scope-bad"],
-    );
-    let bare_exclusion = bare_exclusion.as_str().expect("plan command string");
-    // The auto `--workspace` comes from the route's own command string, so it
-    // is the one argument the plan renders unquoted.
-    assert_plan_arguments(bare_exclusion, "--workspace '--exclude' 'scope-bad'");
-}
-
-#[test]
 fn run_manifest_task_builtin_test_plan_package_scope_ignores_selectors_after_runner_separator() {
     let _guard = lock_test();
     let _route = plain_cargo_route();

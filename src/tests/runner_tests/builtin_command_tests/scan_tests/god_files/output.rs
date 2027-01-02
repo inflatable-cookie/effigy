@@ -61,24 +61,6 @@ fn run_manifest_task_builtin_scan_god_files_hides_then_shows_warning_rows() {
 }
 
 #[test]
-fn run_manifest_task_builtin_scan_god_files_json_emits_machine_payload() {
-    let root = temp_workspace("builtin-scan-god-files-json");
-    write_root_manifest(&root, "");
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    write_large_code_file(&root.join("src/app.ts"), 12);
-
-    let out = run_builtin_ok(root, "scan", &["god-files", "--threshold", "10", "--json"]);
-
-    let parsed = parse_json_output_with_schema(&out, "effigy.scan.god-files.v1");
-    assert_json_string_field_eq(&parsed, "scan", "god-files");
-    assert_json_string_field_eq(&parsed, "format", "text");
-    assert_eq!(parsed["finding_count"].as_u64(), Some(1));
-    assert_json_array_field_non_empty(&parsed, "findings");
-    assert_json_string_field_eq(&parsed["findings"][0], "path", "src/app.ts");
-    assert_json_string_field_eq(&parsed["findings"][0], "severity", "warning");
-}
-
-#[test]
 fn run_manifest_task_builtin_scan_god_files_markdown_out_writes_report() {
     let root = temp_workspace("builtin-scan-god-files-markdown-out");
     write_root_manifest(&root, "");

@@ -34,7 +34,7 @@ mod tasks_listing;
 pub(in crate::runner::tests) use support::{
     builtin_contracts, cases, catalog, errors, execution, fixture_support, harness,
     harness_assertions, harness_builtin, harness_env, harness_tasks, harness_workspace, json,
-    output, parsing, runtime,
+    output, runtime,
 };
 
 // ---------------------------------------------------------------------------
@@ -58,7 +58,6 @@ pub(in crate::runner::tests) use fixtures::*;
 pub(in crate::runner::tests) use json_assertions::*;
 pub(in crate::runner::tests) use managed::*;
 pub(in crate::runner::tests) use output_assertions::*;
-pub(in crate::runner::tests) use parsing::*;
 pub(in crate::runner::tests) use parsing_resolution::*;
 pub(in crate::runner::tests) use run_array::*;
 pub(in crate::runner::tests) use run_array_execution::*;

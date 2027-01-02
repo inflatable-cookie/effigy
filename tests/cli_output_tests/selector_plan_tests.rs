@@ -30,6 +30,7 @@ fn cli_path_task_stdout_excludes_presentation_banner() {
     );
 }
 
+/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::selector_plan_does_not_start_the_task_process`).
 #[test]
 fn cli_selector_plan_does_not_start_the_task_process() {
     let root = temp_workspace("cli-selector-plan");
@@ -59,11 +60,16 @@ fn cli_selector_plan_does_not_start_the_task_process() {
     assert!(stdout.contains("Task: slow"), "{stdout}");
     assert!(stdout.contains("Command:"), "{stdout}");
     assert!(
+        stdout.contains(&format!("printf ran > '{}'", marker.display())),
+        "plain plan should include the resolved command: {stdout}"
+    );
+    assert!(
         !stdout.contains("EFFIGY") && !stdout.contains('╭'),
         "plan stdout should be the plan, not the banner: {stdout}"
     );
 }
 
+/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::selector_plan_json_reports_command_shape_without_executing`).
 #[test]
 fn cli_json_selector_plan_keeps_json_as_output_format() {
     let root = temp_workspace("cli-json-selector-plan");
@@ -95,10 +101,22 @@ fn cli_json_selector_plan_keeps_json_as_output_format() {
     assert_eq!(parsed["command"]["kind"], "task");
     assert_eq!(parsed["command"]["name"], "probe");
     assert_eq!(parsed["result"]["schema"], "effigy.task.plan.v1");
+    assert_eq!(parsed["result"]["schema_version"], 1);
+    assert_eq!(parsed["result"]["ok"], true);
     assert_eq!(parsed["result"]["executed"], false);
     assert_eq!(parsed["result"]["task"], "probe");
+    assert_eq!(parsed["result"]["selector"], "probe");
+    assert!(
+        parsed["result"]["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("printf ran")),
+        "plan command should match the task body: {parsed}"
+    );
+    assert!(parsed["result"]["catalog"]["root"].is_string());
+    assert!(parsed["result"]["catalog"]["manifest"].is_string());
 }
 
+/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::json_selector_without_plan_still_executes`).
 #[test]
 fn cli_json_selector_without_plan_still_executes() {
     let root = temp_workspace("cli-json-selector-executes");
@@ -126,6 +144,7 @@ fn cli_json_selector_without_plan_still_executes() {
     let parsed: Value = serde_json::from_str(&stdout).expect("json parse");
     assert_eq!(parsed["result"]["schema"], "effigy.task.run.v1");
     assert_eq!(parsed["result"]["ok"], true);
+    assert_eq!(parsed["result"]["task"], "probe");
 }
 
 #[test]
@@ -159,6 +178,7 @@ fn cli_plan_after_passthrough_delimiter_still_executes() {
     );
 }
 
+/// Sole surviving whole-command proof (replaces runner `direct_task_dispatch_tests::selector_plan_does_not_run_deferral_fallback`).
 #[test]
 fn cli_selector_plan_does_not_run_deferral_fallback() {
     let root = temp_workspace("cli-selector-plan-no-defer");
@@ -180,6 +200,11 @@ fn cli_selector_plan_does_not_run_deferral_fallback() {
         !marker.exists(),
         "plan must not start the deferral process: {}",
         marker.display()
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("Task `missing-task` is not defined") && combined.contains("catalogs:"),
+        "expected catalog miss, got stdout={stdout}\nstderr={stderr}"
     );
 }
 
