@@ -3647,7 +3647,7 @@ fn recycle_receipt(journal: &rusqlite::Connection, pid: u32) {
 #[test]
 fn custody_deleted_checkout_cleanup_never_signals_a_recycled_process_id() {
     use std::os::unix::process::CommandExt;
-    for kind in ["environment", "detached"] {
+    for kind in ["environment", "attached", "managed", "detached"] {
         let run = DeletedCheckout::start(kind);
         let mut bystander = ChildGuard(
             Command::new("/bin/sleep")
