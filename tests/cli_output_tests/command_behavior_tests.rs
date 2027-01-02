@@ -12,12 +12,16 @@ use std::sync::mpsc;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::fake_containers::{
+    effigy, json_result, path_with, write_executable, Backend, FakeContainers,
+};
+
 use super::support::{
     git_commit_all, init_git_repo, parse_stdout_json, private_effigy_home, release_cargo_project,
     run_cli_command, run_json_cli_command, run_json_cli_command_with_manifest,
     run_json_task_success, temp_execution_workspace, temp_workspace, wait_for_path_exists,
-    wait_for_positive_pid, write_effigy_release_root_marker, write_fake_effigy_install_repo,
-    write_release_changelog, write_release_manifest, FixtureCommandExt,
+    write_effigy_release_root_marker, write_fake_effigy_install_repo, write_release_changelog,
+    write_release_manifest, FixtureCommandExt,
 };
 
 static CLI_PROCESS_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -2213,26 +2217,6 @@ fn cli_explicitly_deferred_release_bypasses_builtin_release_command() {
     assert_eq!(deferred, "release|prepare --plan");
 }
 
-fn write_executable(path: &std::path::Path, contents: &str) {
-    fs::write(path, contents).expect("write executable");
-    let mut perms = fs::metadata(path).expect("stat executable").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod executable");
-}
-
-/// The fixture's private `HOME`, kept apart from the checkout root.
-///
-/// Contract 052 requires private fixtures to use a fresh `HOME` and independent
-/// checkout roots. A fixture whose `HOME` is its own checkout root would place
-/// the checkout journal at `$HOME/.effigy/state/kernel.db`, which is exactly
-/// where the machine store's unimported legacy predecessor is probed, so every
-/// shared-machine read would refuse with `legacy runtime exists`.
-fn private_home(root: &std::path::Path) -> std::path::PathBuf {
-    let home = root.join("home");
-    fs::create_dir_all(&home).expect("private fixture home");
-    home
-}
-
 fn assert_container_status_matches_schema(payload: &Value) {
     let schema: Value = serde_json::from_str(include_str!(
         "../../docs/knowledge/contracts/payload-schemas/effigy.container.status.v1.json"
@@ -2498,13 +2482,7 @@ run = "sh -lc 'printf seeded > .effigy/local/db-seed.marker'"
     .expect("write generated data-seed manifest");
 }
 
-fn write_container_fixture_with_task(
-    root: &std::path::Path,
-    health_check: Option<&str>,
-    mount: &str,
-    include_task: bool,
-    publish_host_ports: bool,
-) {
+fn write_compose_file(root: &std::path::Path) {
     fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
     fs::create_dir_all(root.join("app")).expect("mkdir app dir");
     fs::write(
@@ -2512,6 +2490,41 @@ fn write_container_fixture_with_task(
         "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
     )
     .expect("write compose file");
+}
+
+/// `effigy --repo <root> <args>` for a managed run. Its children run through
+/// `sh -lc`, and macOS login shells rebuild `PATH` with the system directories
+/// first. Every nested Effigy therefore goes through a wrapper, named by
+/// absolute path, that puts the fake runtime back on `PATH`. Building the
+/// workspace's own Linux Effigy has its own tests, so it is skipped here.
+fn managed_command(fake: &FakeContainers, args: &[&str]) -> Command {
+    let wrapper = fake.root.join("effigy-path-wrapper.sh");
+    if !wrapper.exists() {
+        write_executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nPATH='{}':\"$PATH\"\nexport PATH\nexec '{}' \"$@\"\n",
+                fake.bin.display(),
+                env!("CARGO_BIN_EXE_effigy")
+            ),
+        );
+    }
+    let mut command = fake.command(&[]);
+    command
+        .args(args)
+        .env("EFFIGY_EXECUTABLE", wrapper)
+        .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1");
+    command
+}
+
+fn write_container_fixture_with_task(
+    root: &std::path::Path,
+    health_check: Option<&str>,
+    mount: &str,
+    include_task: bool,
+    publish_host_ports: bool,
+) {
+    write_compose_file(root);
 
     let host_ports = if publish_host_ports {
         r#"ports = ["8080:80", "3306:3306"]"#
@@ -2604,740 +2617,31 @@ fn write_locked_test_vault(root: &std::path::Path, passphrase: &str, records: &[
     .expect("write locked test vault");
 }
 
-fn install_fake_container_runtime(
-    root: &std::path::Path,
-) -> (std::path::PathBuf, std::path::PathBuf) {
-    let bin_dir = root.join("bin");
-    fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    fs::create_dir_all(root.join("home/.colima")).expect("mkdir .colima");
-    let colima_state = root.join("colima-running");
-    let colima = bin_dir.join("colima");
-    let docker = bin_dir.join("docker");
-    let canonical_root = fs::canonicalize(root).expect("canonical private runtime checkout");
-    let fixture_inspect = write_owned_runtime_inspect(&canonical_root);
-    let shell_quote = |value: &std::path::Path| {
-        format!("'{}'", value.display().to_string().replace('\'', "'\\''"))
-    };
-    let fixture_volumes = canonical_root.join(".fake-created-volumes");
-    let fixture_context = format!(
-        "set -eu\nfixture_checkout={}\nfixture_inspect={}\nfixture_volumes={}\n",
-        shell_quote(&canonical_root),
-        shell_quote(&fixture_inspect),
-        shell_quote(&fixture_volumes)
-    );
-    let fixture_context = fixture_context
-        + r#"
-check_runtime_secret_files() {
-  if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
-    test -z "${DATABASE_URL+x}"
-    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.env"
-    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.json"
-    printf 'runtime files ready\n' >> "$EFFIGY_TEST_RUNTIME_SECRET_READ"
-  fi
-}
-"#;
-
-    write_executable(
-        &colima,
-        &r#"#!/bin/sh
-set -eu
-printf "%s %s\n" "$(/bin/date +%s)" "$*" >> "$EFFIGY_TEST_COLIMA_ARGS_FILE"
-if [ "${1:-}" = "status" ]; then
-  if [ -f "$EFFIGY_TEST_COLIMA_STATE_FILE" ]; then
-    printf "Running\n"
-  else
-    printf "Stopped\n"
-  fi
-  exit 0
-fi
-if [ "${1:-}" = "start" ]; then
-  if [ -n "${EFFIGY_TEST_COLIMA_START_DELAY_SECS:-}" ]; then
-    sleep "$EFFIGY_TEST_COLIMA_START_DELAY_SECS" &
-    startup_pid=$!
-    kill -0 "$startup_pid"
-    if [ -n "${EFFIGY_TEST_COLIMA_STARTUP_ACTIVE_FILE:-}" ]; then
-      marker_tmp="${EFFIGY_TEST_COLIMA_STARTUP_ACTIVE_FILE}.tmp"
-      printf "%s\n" "$startup_pid" > "$marker_tmp"
-      mv "$marker_tmp" "$EFFIGY_TEST_COLIMA_STARTUP_ACTIVE_FILE"
-    fi
-    wait "$startup_pid"
-  fi
-  : > "$EFFIGY_TEST_COLIMA_STATE_FILE"
-  printf "started\n"
-  exit 0
-fi
-if [ "${1:-}" = "ssh" ]; then
-  printf "worker:containerd\n"
-  exit 0
-fi
-case "$*" in
-  *"nerdctl --profile "*)
-    subcmd=""
-    for arg in "$@"; do
-      case "$arg" in
-        up|down|ps|logs|exec|kill|run|volume|info|start|inspect|update)
-          subcmd="$arg"
-          break
-          ;;
-      esac
-    done
-    case "$subcmd" in
-      up)
-        check_runtime_secret_files
-        # Acowtancy #756's race: nerdctl's restart manager settled a container
-        # between Compose's create and start when the file it was handed named a
-        # restart policy, and Compose reported the create as failed.
-        if [ -n "${EFFIGY_TEST_RACE_ON_RENDERED_RESTART:-}" ]; then
-          race_file=""
-          race_pending=0
-          for race_arg in "$@"; do
-            if [ "$race_pending" = 1 ]; then
-              race_file="$race_arg"
-              race_pending=0
-              continue
-            fi
-            if [ "$race_arg" = "-f" ] || [ "$race_arg" = "--file" ]; then race_pending=1; fi
-          done
-          if [ -n "$race_file" ] && /usr/bin/grep -q "restart:" "$race_file"; then
-            printf 'OCI runtime start failed: cannot start a container that has stopped\n' >&2
-            exit 1
-          fi
-        fi
-        if [ -n "${EFFIGY_TEST_SERVICE_STATE_FILE:-}" ]; then
-          : > "$EFFIGY_TEST_SERVICE_STATE_FILE"
-        fi
-        printf "compose-up\n"
-        ;;
-      info)
-        printf "containerd: ready\n"
-        ;;
-      ps)
-        if [ -n "${EFFIGY_TEST_SERVICE_STATE_FILE:-}" ] && [ ! -f "$EFFIGY_TEST_SERVICE_STATE_FILE" ]; then
-          exit 0
-        fi
-        case "$*" in
-          *"--format"*)
-            row_project="fixture-web-dev"
-            for arg in "$@"; do
-              case "$arg" in
-                label=com.docker.compose.project=*)
-                  row_project="${arg#label=com.docker.compose.project=}"
-                  ;;
-                -p|--project-name)
-                  row_project_pending=1
-                  ;;
-                *)
-                  if [ "${row_project_pending:-0}" = 1 ]; then
-                    row_project="$arg"
-                    row_project_pending=0
-                  fi
-                  ;;
-              esac
-            done
-            case "$*" in
-              *"{{.ID}}"*"{{.Status}}"*)
-                printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tUp 10 seconds\tFalse\t%s\t\t\n' "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-                ;;
-              *"{{.ID}}"*)
-                printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t%s\t%s\t\t\n' "$row_project" "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-                ;;
-              *)
-                printf "%s-app-1\tUp 10 seconds\t0.0.0.0:8080->80/tcp\t%s\t%s\tapp\tFalse\n" "$row_project" "$row_project" "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-                ;;
-            esac
-            ;;
-          *)
-            printf "NAME                STATUS\napp                 running\n"
-            ;;
-        esac
-        ;;
-      inspect)
-        queried=""
-        for arg in "$@"; do
-          queried="$arg"
-        done
-        inspected="${queried#/}"
-        if [ "$inspected" = "fixture-web-dev-app-1" ] || [ "$inspected" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]; then
-          /bin/cat "${EFFIGY_TEST_OWNED_INSPECT_FILE:-$fixture_inspect}"
-        else
-          row_project="${inspected%-app-1}"
-          /usr/bin/sed "s/fixture-web-dev-app-1/${queried}/g; s/fixture-web-dev/${row_project}/g" "${EFFIGY_TEST_OWNED_INSPECT_FILE:-$fixture_inspect}"
-        fi
-        ;;
-      start)
-        printf "started\n"
-        ;;
-      logs)
-        case "$*" in
-          *"--follow"*)
-            if [ -n "${EFFIGY_TEST_ORPHAN_FILE:-}" ]; then
-              sh -c 'trap "" TERM INT; sleep 1.5; printf orphaned > "$EFFIGY_TEST_ORPHAN_FILE"' &
-            fi
-            if [ -n "${EFFIGY_TEST_LOG_SETTLED_FILE:-}" ]; then
-              sleep 3600 &
-              owned_log_child=$!
-              trap 'set +e; kill -TERM "$owned_log_child"; wait "$owned_log_child"; child_exit=$?; printf "pid=%s exit=%s positively_waited\n" "$owned_log_child" "$child_exit" > "$EFFIGY_TEST_LOG_SETTLED_FILE"; exit 0' TERM INT
-            fi
-            : > "$EFFIGY_TEST_LOG_FOLLOW_FILE"
-            while true; do
-              sleep 1
-            done
-            ;;
-          *)
-            printf "app log line\n"
-            ;;
-        esac
-        ;;
-      exec)
-        case "$*" in
-          *"uname -m"*)
-            printf "x86_64\n"
-            ;;
-          *"id -u"*"id -g"*)
-            printf "501\n20\n"
-            ;;
-          *"id -u"*)
-            printf "501\n"
-            ;;
-          *"id -g"*)
-            printf "20\n"
-            ;;
-          *effigy-named-volume-mounts*)
-            record=0
-            for arg in "$@"; do
-              if [ "$arg" = effigy-named-volume-mounts ]; then record=1; continue; fi
-              if [ "$record" -eq 1 ]; then printf "1 0 0:1 / %s rw - ext4 /dev/vdb rw\n" "$arg"; fi
-            done
-            ;;
-          *effigy-perm-inspect-batch*)
-            record=0
-            for arg in "$@"; do
-              if [ "$arg" = effigy-perm-inspect-batch ]; then record=1; continue; fi
-              if [ "$record" -eq 1 ]; then
-                case "$arg" in
-                  */.cargo-build-lock) printf "file 501 20 644\n" ;;
-                  *) printf "dir 501 20 755\n" ;;
-                esac
-              fi
-            done
-            ;;
-          *effigy-perm-find-batch*)
-            record=0
-            skip=2
-            for arg in "$@"; do
-              if [ "$arg" = effigy-perm-find-batch ]; then record=1; continue; fi
-              if [ "$record" -eq 1 ]; then
-                if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); else printf "clean\n"; fi
-              fi
-            done
-            ;;
-          *effigy-perm-access-batch*)
-            record=0
-            directory=0
-            for arg in "$@"; do
-              if [ "$arg" = effigy-perm-access-batch ]; then record=1; continue; fi
-              if [ "$record" -eq 1 ]; then
-                if [ "$directory" -eq 0 ]; then directory=1; else printf "ready\n"; directory=0; fi
-              fi
-            done
-            ;;
-          *effigy-perm-mkdir-batch*)
-            ;;
-          *"find -P"*)
-            ;;
-          *)
-            if [ -n "${EFFIGY_TEST_EXEC_REMOTE_MODE:-}" ]; then
-              prev1=""
-              prev2=""
-              prev3=""
-              for arg in "$@"; do
-                if [ "$prev2" = "barge-stop" ]; then
-                  sh -c "$prev3" "barge-stop" "$prev1" "$arg"
-                  exit $?
-                fi
-                prev3="$prev2"
-                prev2="$prev1"
-                prev1="$arg"
-              done
-              last_arg="$prev1"
-              case "$last_arg" in
-                kill\ -TERM*|alive\(\)*)
-                  sh -c "$last_arg"
-                  ;;
-                  *)
-                  done_marker="$EFFIGY_TEST_REMOTE_DONE_DIR/exec-$$.done"
-                  EFFIGY_FIXTURE_PROCESS_OWNER="$EFFIGY_TEST_REMOTE_OWNER" \
-                  EFFIGY_FIXTURE_PROCESS_DONE="$done_marker" \
-                  EFFIGY_FIXTURE_PROCESS_SCRIPT="$last_arg" \
-                  "$EFFIGY_TEST_FIXTURE_PROCESS_BINARY" --ignored --exact support::fixture_remote_process_child --nocapture >"$EFFIGY_TEST_REMOTE_DONE_DIR/exec-$$.log" 2>&1 &
-                  i=0
-                  while [ ! -f "$done_marker" ] && [ "$i" -lt 1500 ]; do
-                    sleep 0.2
-                    i=$((i + 1))
-                  done
-                  exit 0
-                  ;;
-              esac
-              exit 0
-            fi
-            if [ -n "${EFFIGY_TEST_EXEC_STDOUT:-}" ]; then
-              printf "%s" "$EFFIGY_TEST_EXEC_STDOUT"
-            else
-              printf "exec-ok\n"
-            fi
-            if [ -n "${EFFIGY_TEST_EXEC_STDERR:-}" ]; then
-              printf "%s" "$EFFIGY_TEST_EXEC_STDERR" >&2
-            fi
-            exit "${EFFIGY_TEST_EXEC_EXIT:-0}"
-            ;;
-        esac
-        ;;
-      down)
-        if [ -n "${EFFIGY_TEST_SERVICE_STATE_FILE:-}" ]; then
-          rm -f "$EFFIGY_TEST_SERVICE_STATE_FILE"
-        fi
-        if [ -n "${EFFIGY_TEST_DOWN_DELAY_SECS:-}" ]; then
-          sleep "$EFFIGY_TEST_DOWN_DELAY_SECS"
-        fi
-        printf "compose-down\n"
-        ;;
-      kill)
-        printf "compose-kill\n"
-        ;;
-      update)
-        if [ -n "${EFFIGY_TEST_RESTART_UPDATE_FILE:-}" ]; then
-          printf "%s\n" "$*" >> "$EFFIGY_TEST_RESTART_UPDATE_FILE"
-        fi
-        printf "updated\n"
-        ;;
-      run)
-        case "$*" in
-          *" czf "*)
-            output_dir=""
-            output_file=""
-            for arg in "$@"; do
-              case "$arg" in
-                *:/output)
-                  output_dir="${arg%:/output}"
-                  ;;
-                /output/*)
-                  output_file="${arg#/output/}"
-                  ;;
-              esac
-            done
-            : > "$output_dir/$output_file"
-            printf "export-ok\n"
-            ;;
-          *" xzf "*)
-            printf "import-ok\n"
-            ;;
-          *)
-            printf "unexpected colima nerdctl run invocation: %s\n" "$*" >&2
-            exit 1
-            ;;
-        esac
-        ;;
-      volume)
-        case "$*" in
-          *" volume ls --quiet")
-            printf '%s\n' fixture-web-dev-app-node-modules fixture-web-dev-app-pnpm-store fixture-web-dev-db-data
-            if [ -d "$fixture_volumes" ]; then
-              for vol_file in "$fixture_volumes"/*; do
-                [ -f "$vol_file" ] || continue
-                printf '%s\n' "${vol_file##*/}"
-              done
-            fi
-            ;;
-          *" volume ls "*)
-            printf "fixture-web-dev-app-node-modules\tlocal\t\n"
-            printf "fixture-web-dev-app-pnpm-store\tlocal\t\n"
-            printf "fixture-web-dev-db-data\tlocal\t\n"
-            if [ -d "$fixture_volumes" ]; then
-              for vol_file in "$fixture_volumes"/*; do
-                [ -f "$vol_file" ] || continue
-                printf "%s\tlocal\t\n" "${vol_file##*/}"
-              done
-            fi
-            ;;
-          *" volume create "*)
-            mkdir -p "$fixture_volumes"
-            labels_json=''
-            label_sep=''
-            expect_label=0
-            vol_name=''
-            for arg in "$@"; do
-              if [ "$expect_label" -eq 1 ]; then
-                lkey="${arg%%=*}"
-                lval="${arg#*=}"
-                labels_json="${labels_json}${label_sep}\"${lkey}\":\"${lval}\""
-                label_sep=','
-                expect_label=0
-                continue
-              fi
-              case "$arg" in
-                --label)
-                  expect_label=1
-                  ;;
-                *)
-                  vol_name="$arg"
-                  ;;
-              esac
-            done
-            if [ -n "$vol_name" ]; then
-              printf '{"Name":"%s","Labels":{%s},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":0}}' "$vol_name" "$labels_json" "$vol_name" > "$fixture_volumes/$vol_name"
-            fi
-            ;;
-          *" volume inspect "*)
-            printf '['
-            separator=''
-            for arg in "$@"; do
-              case "$arg" in
-                fixture-web-dev-db-data) size=4096 ;;
-                fixture-web-dev-app-node-modules) size=1024 ;;
-                fixture-web-dev-app-pnpm-store) size=2048 ;;
-                *)
-                  if [ -f "$fixture_volumes/$arg" ]; then
-                    printf '%s' "$separator"
-                    /bin/cat "$fixture_volumes/$arg"
-                    separator=','
-                  fi
-                  continue
-                  ;;
-              esac
-              printf '%s{"Name":"%s","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"%s"},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":%s}}' "$separator" "$arg" "$arg" "$arg" "$size"
-              separator=','
-            done
-            printf ']\n'
-            ;;
-          *)
-            printf "unexpected colima nerdctl volume invocation: %s\n" "$*" >&2
-            exit 1
-            ;;
-        esac
-        ;;
-      *)
-        printf "unexpected colima nerdctl invocation: %s\n" "$*" >&2
-        exit 1
-        ;;
-    esac
-    exit 0
-    ;;
-esac
-printf "unexpected colima invocation: %s\n" "$*" >&2
-exit 1
-"#.replace("set -eu\n", &fixture_context),
-    );
-
-    write_executable(
-        &docker,
-        &r#"#!/bin/sh
-set -eu
-printf "%s\n" "$*" >> "$EFFIGY_TEST_DOCKER_ARGS_FILE"
-subcmd=""
-for arg in "$@"; do
-  case "$arg" in
-    up|down|ps|logs|exec|kill|run|start|inspect|update)
-      subcmd="$arg"
-      break
-      ;;
-  esac
-done
-if [ "${1:-}" = "volume" ] && [ "${2:-}" = "ls" ]; then
-  if [ "${3:-}" = "--quiet" ]; then
-    printf "fixture-web-dev-app-node-modules\n"
-    printf "fixture-web-dev-db-data\n"
-    if [ -d "$fixture_volumes" ]; then
-      for vol_file in "$fixture_volumes"/*; do
-        [ -f "$vol_file" ] || continue
-        printf "%s\n" "${vol_file##*/}"
-      done
-    fi
-  else
-    printf "fixture-web-dev-app-node-modules\tlocal\t\n"
-    printf "fixture-web-dev-db-data\tlocal\t\n"
-    if [ -d "$fixture_volumes" ]; then
-      for vol_file in "$fixture_volumes"/*; do
-        [ -f "$vol_file" ] || continue
-        printf "%s\tlocal\t\n" "${vol_file##*/}"
-      done
-    fi
-  fi
-  exit 0
-fi
-if [ "${1:-}" = "volume" ] && [ "${2:-}" = "create" ]; then
-  mkdir -p "$fixture_volumes"
-  labels_json=''
-  label_sep=''
-  expect_label=0
-  vol_name=''
-  for arg in "$@"; do
-    if [ "$expect_label" -eq 1 ]; then
-      lkey="${arg%%=*}"
-      lval="${arg#*=}"
-      labels_json="${labels_json}${label_sep}\"${lkey}\":\"${lval}\""
-      label_sep=','
-      expect_label=0
-      continue
-    fi
-    case "$arg" in
-      --label) expect_label=1 ;;
-      *) vol_name="$arg" ;;
-    esac
-  done
-  if [ -n "$vol_name" ]; then
-    printf '{"Name":"%s","Labels":{%s},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":0}}' "$vol_name" "$labels_json" "$vol_name" > "$fixture_volumes/$vol_name"
-  fi
-  exit 0
-fi
-if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
-  printf '['
-  separator=''
-  for arg in "$@"; do
-    case "$arg" in
-      fixture-web-dev-db-data)
-        printf '%s{"Name":"fixture-web-dev-db-data","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-db-data"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-db-data/_data","UsageData":{"Size":4096}}' "$separator"
-        separator=','
-        ;;
-      fixture-web-dev-app-node-modules)
-        printf '%s{"Name":"fixture-web-dev-app-node-modules","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-app-node-modules"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-app-node-modules/_data","UsageData":{"Size":1024}}' "$separator"
-        separator=','
-        ;;
-      *)
-        if [ -f "$fixture_volumes/$arg" ]; then
-          printf '%s' "$separator"
-          /bin/cat "$fixture_volumes/$arg"
-          separator=','
-        fi
-        ;;
-    esac
-  done
-  printf ']\n'
-  exit 0
-fi
-case "$subcmd" in
-  up)
-    check_runtime_secret_files
-    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
-      : > "$EFFIGY_TEST_SERVICE_STATE_FILE"
-    fi
-    printf "compose-up\n"
-    ;;
-  ps)
-    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ] && [ ! -f "$EFFIGY_TEST_SERVICE_STATE_FILE" ]; then
-      exit 0
-    fi
-    case "$*" in
-      *"--format"*)
-        case "$*" in
-          *"{{.ID}}"*"{{.Status}}"*)
-            printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tUp 10 seconds\tFalse\t%s\t\t\n' "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-            ;;
-          *"{{.ID}}"*)
-            printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tfixture-web-dev\t%s\t\t\n' "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-            ;;
-          *)
-            printf "fixture-web-dev-app-1\tUp 10 seconds\t0.0.0.0:8080->80/tcp\tfixture-web-dev\t%s\tapp\tFalse\n" "${EFFIGY_TEST_OWNED_CHECKOUT:-$fixture_checkout}"
-            ;;
-        esac
-        ;;
-      *)
-        printf "NAME                STATUS\napp                 running\n"
-        ;;
-    esac
-    ;;
-  inspect)
-    /bin/cat "${EFFIGY_TEST_OWNED_INSPECT_FILE:-$fixture_inspect}"
-    ;;
-  start)
-    printf "started\n"
-    ;;
-  logs)
-    case "$*" in
-      *"--follow"*)
-        : > "$EFFIGY_TEST_LOG_FOLLOW_FILE"
-        while true; do
-          sleep 1
-        done
-        ;;
-      *)
-        printf "app log line\n"
-        ;;
-    esac
-    ;;
-  exec)
-    case "$*" in
-      *"uname -m"*)
-        printf "x86_64\n"
-        ;;
-      *"id -u"*"id -g"*)
-        printf "501\n20\n"
-        ;;
-      *"id -u"*)
-        printf "501\n"
-        ;;
-      *"id -g"*)
-        printf "20\n"
-        ;;
-      *effigy-named-volume-mounts*)
-        record=0
-        for arg in "$@"; do
-          if [ "$arg" = effigy-named-volume-mounts ]; then record=1; continue; fi
-          if [ "$record" -eq 1 ]; then printf "1 0 0:1 / %s rw - ext4 /dev/vdb rw\n" "$arg"; fi
-        done
-        ;;
-      *effigy-perm-inspect-batch*)
-        record=0
-        for arg in "$@"; do
-          if [ "$arg" = effigy-perm-inspect-batch ]; then record=1; continue; fi
-          if [ "$record" -eq 1 ]; then
-            case "$arg" in
-              */.cargo-build-lock) printf "file 501 20 644\n" ;;
-              *) printf "dir 501 20 755\n" ;;
-            esac
-          fi
-        done
-        ;;
-      *effigy-perm-find-batch*)
-        record=0
-        skip=2
-        for arg in "$@"; do
-          if [ "$arg" = effigy-perm-find-batch ]; then record=1; continue; fi
-          if [ "$record" -eq 1 ]; then
-            if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); else printf "clean\n"; fi
-          fi
-        done
-        ;;
-      *effigy-perm-access-batch*)
-        record=0
-        directory=0
-        for arg in "$@"; do
-          if [ "$arg" = effigy-perm-access-batch ]; then record=1; continue; fi
-          if [ "$record" -eq 1 ]; then
-            if [ "$directory" -eq 0 ]; then directory=1; else printf "ready\n"; directory=0; fi
-          fi
-        done
-        ;;
-      *effigy-perm-mkdir-batch*)
-        ;;
-      *"find -P"*)
-        ;;
-      *)
-        printf "exec-ok\n"
-        ;;
-    esac
-    ;;
-  run)
-    case "$*" in
-      *" czf "*)
-        output_dir=""
-        output_file=""
-        for arg in "$@"; do
-          case "$arg" in
-            *:/output)
-              output_dir="${arg%:/output}"
-              ;;
-            /output/*)
-              output_file="${arg#/output/}"
-              ;;
-          esac
-        done
-        : > "$output_dir/$output_file"
-        printf "export-ok\n"
-        ;;
-      *" xzf "*)
-        printf "import-ok\n"
-        ;;
-      *)
-        printf "unexpected docker run invocation: %s\n" "$*" >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  down)
-    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
-      rm -f "$EFFIGY_TEST_SERVICE_STATE_FILE"
-    fi
-    printf "compose-down\n"
-    ;;
-  update)
-    if [ -n "${EFFIGY_TEST_RESTART_UPDATE_FILE:-}" ]; then
-      printf "%s\n" "$*" >> "$EFFIGY_TEST_RESTART_UPDATE_FILE"
-    fi
-    printf "updated\n"
-    ;;
-  kill)
-    printf "compose-kill\n"
-    ;;
-  *)
-    printf "unexpected docker invocation: %s\n" "$*" >&2
-    exit 1
-    ;;
-esac
-"#.replace("set -eu\n", &fixture_context),
-    );
-
-    (bin_dir, colima_state)
-}
-
 #[test]
 fn cli_container_status_json_reports_default_container_contract() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture(&root, None, "./app:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    fs::write(&colima_state, "running\n").expect("mark fake Colima running");
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("web")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "status failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.status.v1");
-    assert_container_status_matches_schema(&parsed["result"]);
-    assert_eq!(parsed["result"]["warnings"], serde_json::json!([]));
-    assert_eq!(parsed["result"]["container"], "web");
-    assert_eq!(parsed["result"]["primary_service"], "app");
-    assert_eq!(parsed["result"]["backend"], "containerd");
-    assert_eq!(parsed["result"]["runtime_running"], true);
-    assert_eq!(parsed["result"]["ports"][0], "8080:80");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_container_fixture(&fake.root, None, "./app:/workspace");
+    let status = fake.result(&["container", "web", "status", "--json"]);
+    assert_eq!(status["schema"], "effigy.container.status.v1");
+    assert_container_status_matches_schema(&status);
+    assert_eq!(status["warnings"], serde_json::json!([]));
+    assert_eq!(status["container"], "web");
+    assert_eq!(status["primary_service"], "app");
+    assert_eq!(status["backend"], "containerd");
+    assert_eq!(status["runtime_running"], true);
+    assert_eq!(status["ports"][0], "8080:80");
     // Host mounts are canonicalised under the repo root at policy
     // resolve time, so the JSON contract surfaces the absolute path
     // rather than the manifest's literal `./app:/workspace` form.
     let expected_mount = format!(
         "{}:/workspace",
-        root.join("app")
+        fake.root
+            .join("app")
             .canonicalize()
             .expect("canonicalize app")
             .display()
     );
-    assert_eq!(parsed["result"]["mounts"][0], expected_mount);
+    assert_eq!(status["mounts"][0], expected_mount);
 }
 
 #[test]
@@ -3370,48 +2674,13 @@ fn container_status_schema_rejects_null_services_and_keeps_an_empty_array() {
 
 #[test]
 fn cli_container_status_json_reports_observed_stopped_runtime_with_empty_services() {
-    let private = effigy_test_support::Fixture::workspace("effigy-status-stopped-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture(&root, None, "./app:/workspace");
-    let (bin_dir, _colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("container")
-        .arg("web")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("EFFIGY_COMPOSE_BACKEND", "colima")
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", root.join("colima-running"))
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "status failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.status.v1");
-    assert_container_status_matches_schema(&parsed["result"]);
-    assert_eq!(parsed["result"]["runtime_running"], false);
-    assert_eq!(parsed["result"]["services"], serde_json::json!([]));
+    let fake = FakeContainers::new("effigy-status-stopped-", Backend::Colima);
+    write_container_fixture(&fake.root, None, "./app:/workspace");
+    let status = fake.result(&["--json", "container", "web", "status"]);
+    assert_eq!(status["schema"], "effigy.container.status.v1");
+    assert_container_status_matches_schema(&status);
+    assert_eq!(status["runtime_running"], false);
+    assert_eq!(status["services"], serde_json::json!([]));
 }
 
 fn install_unavailable_colima(root: &std::path::Path) -> std::path::PathBuf {
@@ -3442,30 +2711,12 @@ exit 1
 fn cli_container_status_json_fails_unavailable_runtime_without_empty_success() {
     let private = effigy_test_support::Fixture::workspace("effigy-status-unavailable-")
         .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture(&root, None, "./app:/workspace");
-    let bin_dir = install_unavailable_colima(&root);
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("container")
-        .arg("web")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("EFFIGY_COMPOSE_BACKEND", "colima")
-        .env("PATH", path)
+    let root = private.path();
+    write_container_fixture(root, None, "./app:/workspace");
+    let bin = install_unavailable_colima(root);
+    let output = effigy(&root.join("home"), &bin, Backend::Colima)
+        .args(["--json", "container", "web", "status", "--repo"])
+        .arg(root)
         .output_owned()
         .expect("run effigy");
 
@@ -3510,14 +2761,8 @@ fn cli_managed_start_reports_unresponsive_colima_profile_repair_advice() {
     let home = effigy_test_support::short_tempdir("e1480m.").expect("short private home");
     let root = home.path().join("repo");
     let bin = home.path().join("bin");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::create_dir_all(root.join("app")).expect("mkdir app dir");
     fs::create_dir_all(&bin).expect("mkdir fake bin");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
-    )
-    .expect("write compose file");
+    write_compose_file(&root);
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -3577,16 +2822,10 @@ esac
         &bin.join("docker"),
         "#!/bin/sh\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 1\n",
     );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+    let output = effigy(home.path(), &bin, Backend::Colima)
         .arg("--repo")
         .arg(&root)
         .args(["dev", "--headless"])
-        .env("NO_COLOR", "1")
-        .env("HOME", home.path())
-        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "colima")
-        .env("PATH", path)
         .stdin(Stdio::null())
         .output_owned()
         .expect("run effigy dev");
@@ -3623,58 +2862,19 @@ esac
 
 #[test]
 fn cli_container_status_json_reports_warnings_matching_its_schema() {
-    let private = effigy_test_support::Fixture::workspace("effigy-status-warning-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture(&root, None, "./app:/workspace");
-    let manifest_path = root.join("effigy.toml");
+    let fake = FakeContainers::new("effigy-status-warning-private-", Backend::Colima).running();
+    write_container_fixture(&fake.root, None, "./app:/workspace");
+    let manifest_path = fake.root.join("effigy.toml");
     let manifest = fs::read_to_string(&manifest_path).expect("read container manifest");
     fs::write(
         manifest_path,
         manifest.replace("profile = \"dev\"", "profile = \"default\""),
     )
     .expect("set default profile for warning");
-
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    fs::write(&colima_state, "running\n").expect("mark fake Colima running");
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("container")
-        .arg("web")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("EFFIGY_COMPOSE_BACKEND", "colima")
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "status failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.status.v1");
-    assert_container_status_matches_schema(&parsed["result"]);
-    let warnings = parsed["result"]["warnings"]
-        .as_array()
-        .expect("warnings array");
+    let status = fake.result(&["--json", "container", "web", "status"]);
+    assert_eq!(status["schema"], "effigy.container.status.v1");
+    assert_container_status_matches_schema(&status);
+    let warnings = status["warnings"].as_array().expect("warnings array");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(
         warnings[0],
@@ -3684,41 +2884,11 @@ fn cli_container_status_json_reports_warnings_matching_its_schema() {
 
 #[test]
 fn cli_container_status_succeeds_with_unrelated_required_container_secrets() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture(&root, None, "./app:/workspace");
-    append_required_container_secret(&root);
-    write_locked_test_vault(&root, "vault-passphrase", &[]);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
+    write_container_fixture(&fake.root, None, "./app:/workspace");
+    append_required_container_secret(&fake.root);
+    write_locked_test_vault(&fake.root, "vault-passphrase", &[]);
+    let output = fake.run(&["container", "status", "--json"]);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "status failed: {output:?}");
@@ -3774,42 +2944,11 @@ fn cli_container_retire_named_environment_refuses_before_effects() {
 
 #[test]
 fn cli_container_reset_succeeds_with_unrelated_required_container_secrets() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture_without_host_ports(&root, None, "./app:/workspace");
-    append_required_container_secret(&root);
-    write_locked_test_vault(&root, "vault-passphrase", &[]);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("reset")
-        .arg("--keep-data")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "./app:/workspace");
+    append_required_container_secret(&fake.root);
+    write_locked_test_vault(&fake.root, "vault-passphrase", &[]);
+    let output = fake.run(&["container", "reset", "--keep-data", "--json"]);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "reset failed: {output:?}");
@@ -3824,52 +2963,14 @@ fn cli_container_reset_succeeds_with_unrelated_required_container_secrets() {
 
 #[test]
 fn cli_container_data_list_json_reports_managed_volumes() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_volume_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("data")
-        .arg("list")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "data list failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.data-list.v1");
-    assert_eq!(parsed["result"]["container"], "web");
-    assert_eq!(parsed["result"]["project_name"], "fixture-web-dev");
-    assert_eq!(parsed["result"]["volume_count"], 3);
-    let volumes = parsed["result"]["volumes"]
-        .as_array()
-        .expect("volumes array");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_generated_container_volume_fixture(&fake.root);
+    let list = fake.result(&["container", "data", "list", "--json"]);
+    assert_eq!(list["schema"], "effigy.container.data-list.v1");
+    assert_eq!(list["container"], "web");
+    assert_eq!(list["project_name"], "fixture-web-dev");
+    assert_eq!(list["volume_count"], 3);
+    let volumes = list["volumes"].as_array().expect("volumes array");
     assert_eq!(volumes.len(), 3, "exact volume count: {volumes:?}");
     let names = volumes
         .iter()
@@ -3918,56 +3019,20 @@ fn cli_container_data_list_json_reports_managed_volumes() {
             ("fixture-web-dev-db-data", "db", "persistent", false, true),
         ])
     );
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let colima_invocations = fake.calls();
     assert!(colima_invocations.contains("volume ls"));
     assert!(colima_invocations.contains("volume inspect"));
 }
 
 #[test]
 fn cli_container_cache_list_json_reports_purge_safe_isolated_volumes() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_volume_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("cache")
-        .arg("list")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "cache list failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.cache-list.v1");
-    assert_eq!(parsed["result"]["container"], "web");
-    assert_eq!(parsed["result"]["cache_count"], 2);
-    let caches = parsed["result"]["caches"].as_array().expect("cache array");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_generated_container_volume_fixture(&fake.root);
+    let list = fake.result(&["container", "cache", "list", "--json"]);
+    assert_eq!(list["schema"], "effigy.container.cache-list.v1");
+    assert_eq!(list["container"], "web");
+    assert_eq!(list["cache_count"], 2);
+    let caches = list["caches"].as_array().expect("cache array");
     assert_eq!(caches.len(), 2, "exact cache count: {caches:?}");
     let names = caches
         .iter()
@@ -4014,71 +3079,26 @@ fn cli_container_cache_list_json_reports_purge_safe_isolated_volumes() {
             ),
         ])
     );
-    assert_eq!(parsed["result"]["reclaimable_size_bytes"], 1024);
-    assert_eq!(parsed["result"]["unknown_size_count"], 1);
-    assert_eq!(parsed["result"]["size_complete"], false);
+    assert_eq!(list["reclaimable_size_bytes"], 1024);
+    assert_eq!(list["unknown_size_count"], 1);
+    assert_eq!(list["size_complete"], false);
 }
 
 #[test]
 fn cli_generated_container_status_json_reports_media_mounts() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_media_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "status failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
+    write_generated_container_media_fixture(&fake.root);
+    let status = fake.result(&["container", "status", "--json"]);
     assert_eq!(
-        parsed["result"]["media_mounts"],
+        status["media_mounts"],
         serde_json::json!(["storage/uploads:/var/www/html/storage/uploads"])
     );
     assert!(
-        !root.join(".effigy/runtime/compose").exists(),
+        !fake.root.join(".effigy/runtime/compose").exists(),
         "status must not publish"
     );
-    let rendered = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["container", "render", "web", "--json", "--repo"])
-        .arg(&root)
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .output_owned()
-        .unwrap();
-    assert!(rendered.status.success(), "{rendered:?}");
-    let payload = parse_stdout_json(&rendered);
-    let files = payload["result"]["files"].as_array().unwrap();
+    let rendered = fake.result(&["container", "render", "web", "--json"]);
+    let files = rendered["files"].as_array().unwrap();
     let compose = files
         .iter()
         .map(|file| file["content"].as_str().unwrap())
@@ -4086,70 +3106,30 @@ fn cli_generated_container_status_json_reports_media_mounts() {
         .join("\n");
     let expected = format!(
         "{}:/var/www/html/storage/uploads",
-        root.join("storage/uploads").display()
+        fake.root.join("storage/uploads").display()
     );
     assert!(compose.contains(&expected), "compose: {compose}");
 }
 
 #[test]
 fn cli_container_data_export_json_reports_transfer_contract() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_volume_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let archive = root.join("backup.tar.gz");
-
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("data")
-        .arg("export")
-        .arg("fixture-web-dev-db-data")
-        .arg(&archive)
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "data export failed: {output:?}");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_generated_container_volume_fixture(&fake.root);
+    let archive = fake.root.join("backup.tar.gz");
+    let transfer = fake.result(&[
+        "container",
+        "data",
+        "export",
+        "fixture-web-dev-db-data",
+        archive.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(archive.exists(), "expected export archive to exist");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(
-        parsed["result"]["schema"],
-        "effigy.container.data-export.v1"
-    );
-    assert_eq!(parsed["result"]["action"], "export");
-    assert_eq!(
-        parsed["result"]["volume"]["name"],
-        "fixture-web-dev-db-data"
-    );
-    assert_eq!(
-        parsed["result"]["output_path"],
-        archive.display().to_string()
-    );
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    assert_eq!(transfer["schema"], "effigy.container.data-export.v1");
+    assert_eq!(transfer["action"], "export");
+    assert_eq!(transfer["volume"]["name"], "fixture-web-dev-db-data");
+    assert_eq!(transfer["output_path"], archive.display().to_string());
+    let colima_invocations = fake.calls();
     let transfer_commands = colima_invocations
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, command)| command))
@@ -4159,71 +3139,31 @@ fn cli_container_data_export_json_reports_transfer_contract() {
         transfer_commands,
         [format!(
             "nerdctl --profile dev -- run --rm -v fixture-web-dev-db-data:/source:ro -v {}:/output alpine:latest tar czf /output/backup.tar.gz -C /source .",
-            root.display()
+            fake.root.display()
         )]
     );
 }
 
 #[test]
 fn cli_container_data_import_json_reports_transfer_contract() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_volume_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let archive = root.join("backup.tar.gz");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_generated_container_volume_fixture(&fake.root);
+    let archive = fake.root.join("backup.tar.gz");
     fs::write(&archive, "fake archive").expect("write archive");
-
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("data")
-        .arg("import")
-        .arg("fixture-web-dev-db-data")
-        .arg(&archive)
-        .arg("--yes")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(output.status.success(), "data import failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(
-        parsed["result"]["schema"],
-        "effigy.container.data-import.v1"
-    );
-    assert_eq!(parsed["result"]["action"], "import");
-    assert_eq!(
-        parsed["result"]["volume"]["name"],
-        "fixture-web-dev-db-data"
-    );
-    assert_eq!(
-        parsed["result"]["input_path"],
-        archive.display().to_string()
-    );
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let transfer = fake.result(&[
+        "container",
+        "data",
+        "import",
+        "fixture-web-dev-db-data",
+        archive.to_str().unwrap(),
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(transfer["schema"], "effigy.container.data-import.v1");
+    assert_eq!(transfer["action"], "import");
+    assert_eq!(transfer["volume"]["name"], "fixture-web-dev-db-data");
+    assert_eq!(transfer["input_path"], archive.display().to_string());
+    let colima_invocations = fake.calls();
     let transfer_commands = colima_invocations
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, command)| command))
@@ -4233,64 +3173,26 @@ fn cli_container_data_import_json_reports_transfer_contract() {
         transfer_commands,
         [format!(
             "nerdctl --profile dev -- run --rm -v fixture-web-dev-db-data:/target -v {}:/input:ro alpine:latest tar xzf /input/backup.tar.gz -C /target",
-            root.display()
+            fake.root.display()
         )]
     );
 }
 
 #[test]
 fn cli_container_data_pull_production_json_reports_hook_contract() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_generated_container_pull_production_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
+    let mut fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
+    write_generated_container_pull_production_fixture(&fake.root);
     let home = effigy_test_support::short_tempdir("pull-prod-home-").expect("private home");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("data")
-        .arg("pull-production")
-        .arg("--yes")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", home.path())
-        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(
-        output.status.success(),
-        "pull-production failed: {output:?}"
-    );
-    let parsed = parse_stdout_json(&output);
+    fake.home = home.path().to_path_buf();
+    let pull = fake.result(&["container", "data", "pull-production", "--yes", "--json"]);
+    assert_eq!(pull["schema"], "effigy.container.data-pull-production.v1");
+    assert_eq!(pull["hook"], "scripts/pull-production.sh");
+    assert_eq!(pull["container"], "web");
     assert_eq!(
-        parsed["result"]["schema"],
-        "effigy.container.data-pull-production.v1"
-    );
-    assert_eq!(parsed["result"]["hook"], "scripts/pull-production.sh");
-    assert_eq!(parsed["result"]["container"], "web");
-    assert_eq!(
-        fs::read_to_string(root.join("pull-production.txt")).expect("read marker"),
+        fs::read_to_string(fake.root.join("pull-production.txt")).expect("read marker"),
         "web"
     );
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let colima_invocations = fake.calls();
     assert!(
         colima_invocations.contains(" up --detach") || colima_invocations.contains(" up -d"),
         "got: {colima_invocations}"
@@ -4299,178 +3201,62 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
 
 #[test]
 fn cli_container_data_seed_json_reports_seed_contract() {
-    let root = temp_execution_workspace("container-data-seed");
-    let output = run_container_data_seed_fixture(&root);
-    let root = fs::canonicalize(root).expect("canonicalize seed fixture root");
-    let seed = root.join("latest.sql");
-    assert!(output.status.success(), "data seed failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.data-seed.v1");
-    assert_eq!(parsed["result"]["container"], "web");
-    assert_eq!(parsed["result"]["count"], 1);
-    assert_eq!(parsed["result"]["seeds"][0]["target"], "contactpatch");
+    let fake = FakeContainers::new("container-data-seed-", Backend::DetectedColima)
+        .running()
+        .tracking_service();
+    write_generated_container_data_seed_fixture(&fake.root);
+    let seed = fake.root.join("latest.sql");
+    fs::write(&seed, "create table contacts(id int);\n").expect("write sql dump");
+    let output = fake
+        .command(&["container", "data", "seed", "--yes", "--json"])
+        .arg("--db-seed")
+        .arg(format!("contactpatch={}", seed.display()))
+        // A seed that starts a held stack should leave no reaper behind.
+        .env_remove("EFFIGY_DISABLE_HOST_CONTAINER_LEASE")
+        .env("EFFIGY_CONTAINER_IDLE_TIMEOUT_SECS", "0")
+        .output_owned()
+        .expect("run fake-runtime data seed");
+    let seeded = json_result(&output);
+    assert_eq!(seeded["schema"], "effigy.container.data-seed.v1");
+    assert_eq!(seeded["container"], "web");
+    assert_eq!(seeded["count"], 1);
+    assert_eq!(seeded["seeds"][0]["target"], "contactpatch");
     assert_eq!(
-        parsed["result"]["seeds"][0]["source_path"],
+        seeded["seeds"][0]["source_path"],
         seed.display().to_string()
     );
     assert_eq!(
-        fs::read_to_string(root.join(".effigy/local/db-seed.marker")).expect("read marker"),
+        fs::read_to_string(fake.root.join(".effigy/local/db-seed.marker")).expect("read marker"),
         "seeded"
     );
 
     // This app-defined seed runs on the host and does not start or hold the
     // environment, so there is no runtime activity to idle-stop afterward.
-    let colima = fs::read_to_string(root.join("colima-args.log")).unwrap_or_default();
-    let docker = fs::read_to_string(root.join("docker-args.log")).unwrap_or_default();
-    assert!(
-        colima.is_empty() && docker.is_empty(),
-        "unexpected runtime activity:\ncolima: {colima}\ndocker: {docker}"
-    );
-}
-
-fn run_container_data_seed_fixture(fixture_root: &std::path::Path) -> std::process::Output {
-    container_data_seed_command(fixture_root)
-        .output_owned()
-        .expect("run fake-runtime data seed")
-}
-
-fn write_owned_runtime_inspect(root: &std::path::Path) -> std::path::PathBuf {
-    let inspect = root.join("owned-container-inspect.json");
-    fs::write(
-        &inspect,
-        serde_json::json!([{
-            "Id": "a".repeat(64),
-            "Name": "/fixture-web-dev-app-1",
-            "State": {"Status": "running", "Running": true},
-            "Config": {"Labels": {
-                "com.docker.compose.project": "fixture-web-dev",
-                "com.docker.compose.service": "app",
-                "com.docker.compose.oneoff": "False",
-                "com.docker.compose.project.working_dir": root.to_string_lossy()
-            }},
-            "NetworkSettings": {"Ports": {
-                "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]
-            }},
-            "Mounts": [{
-                "Type": "volume",
-                "Name": "fixture-web-dev-app-pnpm-store",
-                "Destination": "/home/dev/.local/share/pnpm/store",
-                "RW": true
-            }]
-        }])
-        .to_string(),
-    )
-    .expect("write exact owned inspect proof");
-    inspect
-}
-
-fn container_data_seed_command(fixture_root: &std::path::Path) -> Command {
-    let root = fs::canonicalize(fixture_root).expect("canonicalize seed fixture root");
-    write_generated_container_data_seed_fixture(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let inspect = write_owned_runtime_inspect(&root);
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let seed = root.join("latest.sql");
-    fs::write(&seed, "create table contacts(id int);\n").expect("write sql dump");
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command
-        .arg("container")
-        .arg("data")
-        .arg("seed")
-        .arg("--db-seed")
-        .arg(format!("contactpatch={}", seed.display()))
-        .arg("--yes")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_OWNED_INSPECT_FILE", &inspect)
-        .env("EFFIGY_TEST_OWNED_CHECKOUT", &root)
-        // A seed that starts a held stack should leave no reaper behind.
-        .env(
-            "EFFIGY_TEST_SERVICE_STATE_FILE",
-            root.join("service-running"),
-        )
-        .env("EFFIGY_TEST_SKIP_COLIMA_TEMP_ROOT_CHECK", "1")
-        .env_remove("EFFIGY_DISABLE_HOST_CONTAINER_LEASE")
-        .env("EFFIGY_CONTAINER_IDLE_TIMEOUT_SECS", "0");
-    command
+    assert_eq!(fake.calls(), "", "unexpected runtime activity");
 }
 
 #[test]
 fn cli_container_up_detached_starts_colima_and_reports_ready() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
+    let fake =
+        FakeContainers::new("effigy-158-private-", Backend::DetectedColima).tracking_service();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
     let port = listener.local_addr().expect("addr").port();
     write_container_fixture_without_host_ports(
-        &root,
+        &fake.root,
         Some(&format!("tcp://127.0.0.1:{port}")),
         "./app:/workspace",
     );
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--detach")
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env(
-            "EFFIGY_TEST_SERVICE_STATE_FILE",
-            root.join("service-running"),
-        )
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
+    let output = fake
+        .command(&["container", "up", "--detach", "--json"])
         .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
         .output_owned()
         .expect("run effigy");
-
-    assert!(output.status.success(), "up failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.up.v1");
-    assert_eq!(parsed["result"]["attach_mode"], "detached");
-    assert_eq!(parsed["result"]["colima_started"], true);
-    assert_eq!(parsed["result"]["health"], "ready");
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let up = json_result(&output);
+    assert_eq!(up["schema"], "effigy.container.up.v1");
+    assert_eq!(up["attach_mode"], "detached");
+    assert_eq!(up["colima_started"], true);
+    assert_eq!(up["health"], "ready");
+    let colima_invocations = fake.calls();
     let compose_up = colima_invocations
         .lines()
         .find(|line| line.contains("nerdctl --profile dev -- compose "))
@@ -4488,10 +3274,9 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
 #[test]
 fn cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends() {
     const VALUES: [&str; 2] = ["container-fixture-value-one", "container-fixture-value-two"];
-    for backend in ["docker", "colima"] {
-        let private = effigy_test_support::Fixture::workspace("effigy-runtime-files-")
-            .expect("exclusive fake runtime fixture");
-        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+    for backend in [Backend::Docker, Backend::Colima] {
+        let mut fake = FakeContainers::new("effigy-runtime-files-", backend).tracking_service();
+        let root = fake.root.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
         let port = listener.local_addr().expect("addr").port();
         fs::create_dir_all(root.join("app")).expect("checkout source");
@@ -4532,47 +3317,20 @@ catalog = "checkout-copy"
         fs::write(root.join("Dockerfile"), "FROM alpine:3.20\nCOPY . /app\n")
             .expect("write checkout-copying Dockerfile");
         append_required_container_secret(&root);
-        let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-        let docker_args = root.join("docker-args.log");
-        let colima_args = root.join("colima-args.log");
-        let log_follow = root.join("log-follow.marker");
         let read_marker = root.join("backend-saw-runtime-files");
         let private_home = tempfile::tempdir().expect("private home outside the build context");
         let home = private_home.path().canonicalize().expect("canonical home");
+        fake.home = home.clone();
         let runtime_dir = effigy_containers::with_test_effigy_home(&home.join(".effigy"), || {
             effigy_containers::runtime_secret_stage_dir(&root, "web")
         })
         .expect("runtime directory");
         assert!(!runtime_dir.starts_with(&root));
-        let path = format!(
-            "{}:{}",
-            bin_dir.display(),
-            std::env::var("PATH").expect("PATH")
-        );
         let run = |command: &str| {
-            Command::new(env!("CARGO_BIN_EXE_effigy"))
-                .args(["container", command, "--repo"])
-                .arg(&root)
-                .args(if command == "up" {
-                    &["--detach", "--json"][..]
-                } else {
-                    &["--json"]
-                })
-                .env("NO_COLOR", "1")
-                .env("HOME", &home)
-                .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
-                .env("EFFIGY_COMPOSE_BACKEND", backend)
+            let args = ["container", command, "--json", "--detach"];
+            fake.command(&args[..if command == "up" { 4 } else { 3 }])
                 .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
                 .env_remove("DATABASE_URL")
-                .env("PATH", &path)
-                .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-                .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-                .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-                .env(
-                    "EFFIGY_TEST_SERVICE_STATE_FILE",
-                    root.join("service-running"),
-                )
-                .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
                 .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
                 .env("EFFIGY_TEST_RUNTIME_SECRET_DIR", &runtime_dir)
                 .env("EFFIGY_TEST_RUNTIME_SECRET_READ", &read_marker)
@@ -4583,7 +3341,7 @@ catalog = "checkout-copy"
         for value in VALUES {
             write_locked_test_vault(&root, "vault-passphrase", &[("database_url", value)]);
             let output = run("up");
-            assert!(output.status.success(), "{backend} up failed: {output:?}");
+            assert!(output.status.success(), "{backend:?} up failed: {output:?}");
             let report = parse_stdout_json(&output);
             assert_eq!(report["result"]["schema"], "effigy.container.up.v1");
             assert_eq!(report["result"]["health"], "ready");
@@ -4617,12 +3375,7 @@ catalog = "checkout-copy"
             }
         }
         assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
-        let invocations = fs::read_to_string(if backend == "docker" {
-            &docker_args
-        } else {
-            &colima_args
-        })
-        .expect("selected backend received argv");
+        let invocations = fake.calls();
         assert!(!invocations.contains("--env-file"));
         assert!(!invocations.contains("--force-recreate"));
         let mount = format!("{}:/run/effigy/secrets:ro", runtime_dir.display());
@@ -4643,7 +3396,7 @@ catalog = "checkout-copy"
         assert_runtime_fixture_only_has_secrets_in_delivery_files(&root, &runtime_dir, &VALUES);
         assert_runtime_fixture_only_has_secrets_in_delivery_files(&home, &runtime_dir, &VALUES);
         let down = run("down");
-        assert!(down.status.success(), "{backend} down failed: {down:?}");
+        assert!(down.status.success(), "{backend:?} down failed: {down:?}");
         assert!(!runtime_dir.exists());
 
         let fragment = catalog.join("compose.fragment.yml");
@@ -4700,41 +3453,10 @@ fn assert_runtime_fixture_only_has_secrets_in_delivery_files(
 #[test]
 fn cli_container_up_null_dns_overlay_reaches_fake_colima_and_keeps_budget_refusal() {
     let run = |fixture_name: &str, mount_count: usize| {
-        let private = effigy_test_support::Fixture::workspace(fixture_name)
-            .expect("exclusive fake runtime fixture");
-        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-        fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-        write_null_dns_mount_fixture(&root, mount_count);
-        let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-        let docker_args = root.join("docker-args.log");
-        let colima_args = root.join("colima-args.log");
-        let private_home = private_home(&root);
-        let path = format!(
-            "{}:{}",
-            bin_dir.display(),
-            std::env::var("PATH").expect("PATH")
-        );
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("container")
-            .arg("up")
-            .arg("--repo")
-            .arg(&root)
-            .arg("--detach")
-            .arg("--json")
-            .env("NO_COLOR", "1")
-            .env("HOME", &private_home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", private_home.join(".effigy"))
-            .env("PATH", path)
-            .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-            .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-            .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-            .env(
-                "EFFIGY_TEST_SERVICE_STATE_FILE",
-                root.join("service-running"),
-            )
-            .output_owned()
-            .expect("run effigy");
-        let colima_invocations = fs::read_to_string(&colima_args).unwrap_or_default();
+        let fake = FakeContainers::new(fixture_name, Backend::DetectedColima).tracking_service();
+        write_null_dns_mount_fixture(&fake.root, mount_count);
+        let output = fake.run(&["container", "up", "--detach", "--json"]);
+        let colima_invocations = fake.calls();
         let reached_null_overlay = compose_inputs(&colima_invocations).iter().any(|path| {
             fs::read_to_string(path)
                 .ok()
@@ -4869,63 +3591,30 @@ fn shared_cli_container_up_cohort() {
 /// afterwards — which the same fake records.
 #[test]
 fn cli_container_up_applies_the_restart_policy_after_compose_started_the_stack() {
-    let private = effigy_test_support::Fixture::workspace("effigy-383-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
+    let fake =
+        FakeContainers::new("effigy-383-private-", Backend::DetectedColima).tracking_service();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
     let port = listener.local_addr().expect("addr").port();
     write_container_fixture_without_host_ports(
-        &root,
+        &fake.root,
         Some(&format!("tcp://127.0.0.1:{port}")),
         "./app:/workspace",
     );
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let restart_updates = root.join("restart-updates.log");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
     let up = || {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("container")
-            .arg("up")
-            .arg("--repo")
-            .arg(&root)
-            .arg("--detach")
-            .arg("--json")
-            .env("NO_COLOR", "1")
-            .env("HOME", private_home(&root))
-            .env(
-                "EFFIGY_TEST_CONTAINERS_HOME",
-                private_home(&root).join(".effigy"),
-            )
-            .env("PATH", &path)
-            .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-            .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-            .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-            .env(
-                "EFFIGY_TEST_SERVICE_STATE_FILE",
-                root.join("service-running"),
-            )
-            .env("EFFIGY_TEST_RESTART_UPDATE_FILE", &restart_updates)
-            .env("EFFIGY_TEST_RACE_ON_RENDERED_RESTART", "1")
+        fake.command(&["container", "up", "--detach", "--json"])
             .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
+            .env("EFFIGY_TEST_RACE_ON_RENDERED_RESTART", "1")
             .output_owned()
             .expect("run effigy")
     };
 
     let diagnostic = |output: &std::process::Output| {
         format!(
-            "status={}; stdout={}; stderr={}; colima calls={}; docker calls={}",
+            "status={}; stdout={}; stderr={}; calls={}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
-            fs::read_to_string(&colima_args).unwrap_or_default(),
-            fs::read_to_string(&docker_args).unwrap_or_default(),
+            fake.calls(),
         )
     };
     let first = up();
@@ -4934,7 +3623,7 @@ fn cli_container_up_applies_the_restart_policy_after_compose_started_the_stack()
         "the restart policy must not reach Compose's create: {}",
         diagnostic(&first)
     );
-    let first_inputs = compose_inputs(&fs::read_to_string(&colima_args).expect("read colima args"));
+    let first_inputs = compose_inputs(&fake.calls());
     assert!(
         !first_inputs.is_empty(),
         "the up named its Compose inputs: {first_inputs:?}"
@@ -4948,8 +3637,7 @@ fn cli_container_up_applies_the_restart_policy_after_compose_started_the_stack()
         "a re-up must not recreate a service for its restart policy: {}",
         diagnostic(&second)
     );
-    let second_inputs =
-        compose_inputs(&fs::read_to_string(&colima_args).expect("read colima args"));
+    let second_inputs = compose_inputs(&fake.calls());
     assert_eq!(
         second_inputs, first_inputs,
         "the render is content-addressed, so an unchanged stack is the same files"
@@ -4964,8 +3652,11 @@ fn cli_container_up_applies_the_restart_policy_after_compose_started_the_stack()
 
     // The policy is the runtime's, applied once per `up` after the stack started.
     // It names the container's verified full ID, never the listed name.
-    let updates = fs::read_to_string(&restart_updates).expect("read restart updates");
-    let updates = updates.lines().collect::<Vec<_>>();
+    let calls = fake.calls();
+    let updates = calls
+        .lines()
+        .filter(|line| line.contains(" update "))
+        .collect::<Vec<_>>();
     assert_eq!(updates.len(), 2, "one update per up: {updates:?}");
     // The colima backend prefixes its nerdctl wrapper, so match the subcommand
     // tail: the update names the verified full ID and never the listed name.
@@ -5170,19 +3861,14 @@ fn cli_managed_headless_lifecycle_reaches_running_on_healthy_stack() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::workspace("effigy-headless-lifecycle-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+    let mut fake = FakeContainers::new("effigy-headless-lifecycle-", Backend::DetectedColima)
+        .tracking_service();
+    let root = fake.root.clone();
     // A short private HOME: the run's control socket must fit the platform's
     // Unix socket limit.
     let home = effigy_test_support::Fixture::short_home("e235h.").expect("short private home");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::create_dir_all(root.join("app")).expect("mkdir app dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
-    )
-    .expect("write compose file");
+    fake.home = home.path().to_path_buf();
+    write_compose_file(&root);
     // The window child runs on the host so the run stays alive past the
     // slow first start; api/front attach through the fake runtime the
     // moment exec readiness succeeds after `up` completes.
@@ -5236,110 +3922,23 @@ mounts = ["./app:/workspace"]
     )
     .expect("write managed headless manifest");
     crate::compose_migration::migrate_declared(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    // Managed children run through `sh -lc` login shells, and macOS login
-    // shells rebuild PATH via path_helper, demoting the test's fake-first
-    // PATH behind system directories. The wrapper restores the fake runtime
-    // on PATH before re-executing the real binary, so every nested effigy
-    // invocation (lifecycle `up`, readiness probes, attaches) resolves the
-    // fake `colima`/`docker` pair. It is referenced by absolute path, so the
-    // login-shell reordering cannot shadow it.
-    let wrapper = root.join("effigy-path-wrapper.sh");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKEBIN='{}'\nREAL='{}'\nPATH=\"$FAKEBIN:$PATH\"\nexport PATH\nexec \"$REAL\" \"$@\"\n",
-            bin_dir.display(),
-            env!("CARGO_BIN_EXE_effigy")
-        ),
-    )
-    .expect("write path wrapper");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&wrapper).expect("stat wrapper").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&wrapper, perms).expect("chmod wrapper");
-    }
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let service_state = root.join("service-running");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let base_env: Vec<(String, String)> = vec![
-        ("NO_COLOR".to_owned(), "1".to_owned()),
-        // Route every nested effigy invocation (which the login-shell
-        // children would otherwise resolve through a reordered PATH)
-        // through the PATH-restoring wrapper.
-        (
-            "EFFIGY_EXECUTABLE".to_owned(),
-            wrapper.display().to_string(),
-        ),
-        // The workspace effigy install (Linux artifact build) is covered
-        // by dedicated tests; skip it here so readiness probes exercise the
-        // exec path instead of artifact provisioning.
-        (
-            "EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF".to_owned(),
-            "1".to_owned(),
-        ),
-        // A short private HOME: the run's control socket path must fit
-        // the platform's Unix socket limit.
-        ("HOME".to_owned(), home.path().display().to_string()),
-        (
-            "EFFIGY_TEST_CONTAINERS_HOME".to_owned(),
-            // Sealed environment objects live here; the sealed home removes them.
-            home.path().join(".effigy").display().to_string(),
-        ),
-        ("PATH".to_owned(), path.clone()),
-        (
-            "EFFIGY_TEST_DOCKER_ARGS_FILE".to_owned(),
-            docker_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_ARGS_FILE".to_owned(),
-            colima_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_STATE_FILE".to_owned(),
-            colima_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_SERVICE_STATE_FILE".to_owned(),
-            service_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_LOG_FOLLOW_FILE".to_owned(),
-            log_follow.display().to_string(),
-        ),
-        // Slow first start: the fixed 30s child budget timed out while a
-        // healthy multi-service stack was still coming up.
-        (
-            "EFFIGY_TEST_COLIMA_START_DELAY_SECS".to_owned(),
-            "35".to_owned(),
-        ),
-    ];
-    let run_headless = |extra_env: &[(&str, &str)]| -> std::process::Output {
+    let service_state = fake.service();
+    let effigy = |args: &[&str]| {
+        managed_command(&fake, args)
+            .output_owned()
+            .expect("run effigy")
+    };
+    let run_headless = |start_delay: &str| -> std::process::Output {
         // Release the host window only after both exec children have completed.
         // Keep the real 35-second cold-start discriminator and the 240s bound.
         let release = root.join("window-release");
         if release.exists() {
             fs::remove_file(&release).expect("reset window barrier");
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--repo")
-            .arg(&root)
-            .arg("dev")
-            .arg("--headless")
-            .envs(
-                base_env
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .envs(extra_env.iter().copied())
+        let mut child = managed_command(&fake, &["dev", "--headless"])
+            // Slow first start: the fixed 30s child budget timed out while a
+            // healthy multi-service stack was still coming up.
+            .env("EFFIGY_TEST_COLIMA_START_DELAY_SECS", start_delay)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn_owned()
@@ -5350,17 +3949,7 @@ mounts = ["./app:/workspace"]
                 return child.wait_with_output().expect("wait headless run");
             }
             if !release.exists() {
-                let status = Command::new(env!("CARGO_BIN_EXE_effigy"))
-                    .arg("--repo")
-                    .arg(&root)
-                    .args(["dev", "status", "--json"])
-                    .envs(
-                        base_env
-                            .iter()
-                            .map(|(key, value)| (key.as_str(), value.as_str())),
-                    )
-                    .output_owned()
-                    .expect("observe exec completion");
+                let status = effigy(&["dev", "status", "--json"]);
                 let raw = String::from_utf8_lossy(&status.stdout);
                 let completed = raw
                     .lines()
@@ -5392,23 +3981,9 @@ mounts = ["./app:/workspace"]
         }
     };
 
-    let effigy = |args: &[&str]| -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--repo")
-            .arg(&root)
-            .args(args)
-            .envs(
-                base_env
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .output_owned()
-            .expect("run effigy")
-    };
-
     // First start against the slow (cold) engine: readiness is observed
     // until the stack answers, never a fixed timer (papercut 2abfa556).
-    let first = run_headless(&[]);
+    let first = run_headless("35");
     let lifecycle_log =
         || String::from_utf8_lossy(&effigy(&["dev", "logs", "lifecycle"]).stdout).into_owned();
     assert!(
@@ -5421,8 +3996,7 @@ mounts = ["./app:/workspace"]
     assert_managed_children_exited_clean(&effigy, &["api", "front", "window"]);
     // `container up` prepares workspace permission ownership as an
     // integration stage even though managed children enter via exec.
-    let mut runtime_calls = fs::read_to_string(&colima_args).expect("read colima args");
-    runtime_calls.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
+    let runtime_calls = fake.calls();
     assert!(
         runtime_calls.contains("effigy-perm-find-batch")
             || runtime_calls.contains("effigy-perm-inspect-batch")
@@ -5435,18 +4009,14 @@ mounts = ["./app:/workspace"]
     // Force the reconcile path: without service rows `up` runs compose
     // again instead of short-circuiting on the running stack.
     let _ = fs::remove_file(&service_state);
-    let second = run_headless(&[("EFFIGY_TEST_COLIMA_START_DELAY_SECS", "")]);
+    let second = run_headless("");
     assert!(
         second.status.success(),
         "reuse headless run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&second.stdout),
         String::from_utf8_lossy(&second.stderr)
     );
-    assert_managed_children_exited_clean(&effigy, api_front_window());
-}
-
-fn api_front_window() -> &'static [&'static str] {
-    &["api", "front", "window"]
+    assert_managed_children_exited_clean(&effigy, &["api", "front", "window"]);
 }
 
 /// A stop of a managed run whose children attach through the exec surface
@@ -5462,19 +4032,15 @@ fn cli_managed_headless_stop_settles_remote_exec_children_and_locks() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::workspace("effigy-headless-settle-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+    let mut fake =
+        FakeContainers::new("effigy-headless-settle-", Backend::DetectedColima).tracking_service();
+    let root = fake.root.clone();
     // A short private HOME: the run's control socket must fit the platform's
     // Unix socket limit.
     let home = effigy_test_support::Fixture::short_home("e235s.").expect("short private home");
+    fake.home = home.path().to_path_buf();
     let home_display = home.path().display();
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
-    )
-    .expect("write compose file");
+    write_compose_file(&root);
     // The concurrent child execs into the environment and runs a nested
     // Effigy task that takes its own task lock, like an in-container
     // `cargo run` behind a task reference.
@@ -5524,103 +4090,19 @@ detach_timeout_secs = 1
     )
     .expect("write managed headless manifest");
     crate::compose_migration::migrate_declared(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let wrapper = root.join("effigy-path-wrapper.sh");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKEBIN='{}'\nREAL='{}'\nPATH=\"$FAKEBIN:$PATH\"\nexport PATH\nexec \"$REAL\" \"$@\"\n",
-            bin_dir.display(),
-            binary
-        ),
-    )
-    .expect("write path wrapper");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&wrapper).expect("stat wrapper").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&wrapper, perms).expect("chmod wrapper");
-    }
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let service_state = root.join("service-running");
+    let service_state = fake.service();
     let remote_done_dir = root.join("remote-done");
     fs::create_dir_all(&remote_done_dir).expect("mkdir remote done dir");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let base_env: Vec<(String, String)> = vec![
-        ("NO_COLOR".to_owned(), "1".to_owned()),
-        (
-            "EFFIGY_TEST_DOWN_REMOVES_SERVICE".to_owned(),
-            "1".to_owned(),
-        ),
-        (
-            "EFFIGY_EXECUTABLE".to_owned(),
-            wrapper.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF".to_owned(),
-            "1".to_owned(),
-        ),
-        ("HOME".to_owned(), home.path().display().to_string()),
-        (
-            "EFFIGY_TEST_CONTAINERS_HOME".to_owned(),
-            // Sealed environment objects live here; the sealed home removes them.
-            home.path().join(".effigy").display().to_string(),
-        ),
-        ("PATH".to_owned(), path.clone()),
-        (
-            "EFFIGY_TEST_DOCKER_ARGS_FILE".to_owned(),
-            docker_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_ARGS_FILE".to_owned(),
-            colima_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_STATE_FILE".to_owned(),
-            colima_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_SERVICE_STATE_FILE".to_owned(),
-            service_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_LOG_FOLLOW_FILE".to_owned(),
-            log_follow.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_REMOTE_OWNER".to_owned(),
-            root.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_FIXTURE_PROCESS_BINARY".to_owned(),
-            std::env::current_exe().unwrap().display().to_string(),
-        ),
-        // The fake exec runs each payload in its own dedicated group,
-        // outside the exec CLI's process tree, like a real container exec.
-        ("EFFIGY_TEST_EXEC_REMOTE_MODE".to_owned(), "1".to_owned()),
-        (
-            "EFFIGY_TEST_REMOTE_DONE_DIR".to_owned(),
-            remote_done_dir.display().to_string(),
-        ),
-    ];
+    // The fake exec runs each payload in its own dedicated group, outside the
+    // exec CLI's process tree, like a real container exec.
+    let test_binary = std::env::current_exe().expect("CLI test binary");
+    let effigy = |args: &[&str]| {
+        let mut command = managed_command(&fake, args);
+        command.env("EFFIGY_TEST_EXEC_REMOTE", &test_binary);
+        command
+    };
 
-    let mut first = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("dev")
-        .arg("--headless")
-        .envs(
-            base_env
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
+    let mut first = effigy(&["dev", "--headless"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_owned()
@@ -5629,16 +4111,7 @@ detach_timeout_secs = 1
     let marker = root.join(".effigy/runtime/managed-exec/dev+default/api.pgid");
     // The remote holder's run state, read through its gate.
     let hold_state = || -> Option<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--json")
-            .arg("--repo")
-            .arg(&root)
-            .args(["tasks", "status", "hold"])
-            .envs(
-                base_env
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
+        let output = effigy(&["--json", "tasks", "status", "hold"])
             // The holder runs as its workspace guest, so its foreground gate
             // and journal live under the guest's own state home (effigy#1037).
             // Observe the holder with the same placement, not the host's view.
@@ -5664,8 +4137,7 @@ detach_timeout_secs = 1
         assert!(
             Instant::now() < marker_deadline,
             "timed out waiting for the remote session leader marker to be recorded; colima tail={} remote-done={:?}",
-            fs::read_to_string(&colima_args)
-                .unwrap_or_default()
+            fake.calls()
                 .lines()
                 .last()
                 .unwrap_or_default(),
@@ -5723,21 +4195,11 @@ detach_timeout_secs = 1
     let volume = root.join("retained-volume-data");
     fs::write(&volume, "keep this data").expect("volume sentinel");
 
-    let stop = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("dev")
-        .arg("stop")
-        .envs(
-            base_env
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
+    let stop = effigy(&["dev", "stop"])
         .output_owned()
         .expect("run dev stop");
     let stop_deadline = Instant::now() + Duration::from_secs(120);
-    let mut runtime_calls_at_stop = fs::read_to_string(&colima_args).unwrap_or_default();
-    runtime_calls_at_stop.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
+    let runtime_calls_at_stop = fake.calls();
     assert!(
         stop.status.success(),
         "stop failed: stdout={} stderr={}\nhold state: {:?}\nprocesses:\n{}\nrecorded pgid {pgid}\nruntime calls:\n{}",
@@ -5775,7 +4237,7 @@ detach_timeout_secs = 1
         "the stopped run exits cleanly: stdout={} stderr={} colima={}",
         String::from_utf8_lossy(&first_exit.stdout),
         String::from_utf8_lossy(&first_exit.stderr),
-        fs::read_to_string(&colima_args).unwrap_or_default()
+        fake.calls()
     );
     assert!(
         !effigy_process::process_is_running(pgid),
@@ -5786,8 +4248,7 @@ detach_timeout_secs = 1
         Some("running"),
         "the run's stop ended the remote holder, releasing its gate"
     );
-    let mut runtime_calls = fs::read_to_string(&colima_args).expect("read colima args");
-    runtime_calls.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
+    let runtime_calls = fake.calls();
     assert!(
         runtime_calls.contains(&format!("kill -TERM -- -{pgid}"))
             || runtime_calls.contains(&format!("barge-stop {pgid}")),
@@ -5806,16 +4267,7 @@ detach_timeout_secs = 1
     // An immediate restart has no lock conflict: it reaches running and
     // keeps a live remote holder, then settles cleanly through the same
     // stop path.
-    let mut second = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("dev")
-        .arg("--headless")
-        .envs(
-            base_env
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
+    let mut second = effigy(&["dev", "--headless"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_owned()
@@ -5836,16 +4288,7 @@ detach_timeout_secs = 1
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let restart_stop = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("dev")
-        .arg("stop")
-        .envs(
-            base_env
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        )
+    let restart_stop = effigy(&["dev", "stop"])
         .output_owned()
         .expect("run restart dev stop");
     assert!(
@@ -5891,18 +4334,14 @@ fn cli_forward_handover_waits_for_owner_whose_stop_cascade_is_slow() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::workspace("effigy-handover-slow-down-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+    let mut fake = FakeContainers::new("effigy-handover-slow-down-", Backend::DetectedColima)
+        .tracking_service();
+    let root = fake.root.clone();
     // A short private HOME: the run's control socket must fit the platform's
     // Unix socket limit.
     let home = effigy_test_support::Fixture::short_home("e235f.").expect("short private home");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
-    )
-    .expect("write compose file");
+    fake.home = home.path().to_path_buf();
+    write_compose_file(&root);
     let root_display = root.display();
     fs::write(
         root.join("effigy.toml"),
@@ -5982,94 +4421,23 @@ detach_timeout_secs = 1
     )
     .expect("write handover manifest");
     crate::compose_migration::migrate_declared(&root);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let binary = env!("CARGO_BIN_EXE_effigy");
-    let wrapper = root.join("effigy-path-wrapper.sh");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKEBIN='{}'\nREAL='{}'\nPATH=\"$FAKEBIN:$PATH\"\nexport PATH\nexec \"$REAL\" \"$@\"\n",
-            bin_dir.display(),
-            binary
-        ),
-    )
-    .expect("write path wrapper");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&wrapper).expect("stat wrapper").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&wrapper, perms).expect("chmod wrapper");
-    }
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let service_state = root.join("service-running");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
     // A fixture-owned gateway: both environments below claim one route domain,
     // and a fixture process never starts, stops or replaces the operator's
     // machine gateway (effigy#382). Its state root, CA and loopback ports are
     // disposable and it stops through its own control path when this test ends.
-    let gateway = FixturePrivateGateway::start(&root, home.path(), &path);
+    let gateway = FixturePrivateGateway::start(&fake);
     // Route registration probes the published host ports for a foreign
     // listener; this fixture owns none, and the operator's machine is never
     // consulted for one.
-    write_quiet_listener_probe(&bin_dir.join("lsof"));
-    let mut base_env: Vec<(String, String)> = vec![
-        ("NO_COLOR".to_owned(), "1".to_owned()),
-        (
-            "EFFIGY_EXECUTABLE".to_owned(),
-            wrapper.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF".to_owned(),
-            "1".to_owned(),
-        ),
-        ("HOME".to_owned(), home.path().display().to_string()),
-        (
-            "EFFIGY_TEST_CONTAINERS_HOME".to_owned(),
-            // Sealed environment objects live here; the sealed home removes them.
-            home.path().join(".effigy").display().to_string(),
-        ),
-        ("PATH".to_owned(), path.clone()),
-        (
-            "EFFIGY_TEST_DOCKER_ARGS_FILE".to_owned(),
-            docker_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_ARGS_FILE".to_owned(),
-            colima_args.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_COLIMA_STATE_FILE".to_owned(),
-            colima_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_SERVICE_STATE_FILE".to_owned(),
-            service_state.display().to_string(),
-        ),
-        (
-            "EFFIGY_TEST_LOG_FOLLOW_FILE".to_owned(),
-            log_follow.display().to_string(),
-        ),
-    ];
-    base_env.extend(gateway.env());
-    let spawn_headless = |task: &str, extra_env: &[(&str, &str)]| {
-        Command::new(binary)
-            .arg("--repo")
-            .arg(&root)
-            .arg(task)
-            .arg("--headless")
-            .envs(
-                base_env
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-            .envs(extra_env.iter().copied())
+    write_quiet_listener_probe(&fake.bin.join("lsof"));
+    let effigy = |args: &[&str]| {
+        let mut command = managed_command(&fake, args);
+        command.envs(gateway.env());
+        command
+    };
+    let spawn_headless = |task: &str, down_delay: &str| {
+        effigy(&[task, "--headless"])
+            .env("EFFIGY_TEST_DOWN_DELAY_SECS", down_delay)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn_owned()
@@ -6079,27 +4447,13 @@ detach_timeout_secs = 1
     // The owner: headless devc bound to `stack`, alive on a looping host
     // child until the handover ends it. Its own stop cascade's downs are
     // equally slow, so the settle wait covers a real `container down`.
-    let mut owner = spawn_headless(
-        "devc",
-        &[
-            ("EFFIGY_TEST_DOWN_DELAY_SECS", "25"),
-            ("EFFIGY_TEST_DOWN_REMOVES_SERVICE", "1"),
-        ],
-    );
+    let mut owner = spawn_headless("devc", "25");
     let owner_client = owner.id();
     // The managed status projection: the run journal plus its environment. Each
     // read is a fixture child of its own, reported with its pid and exit.
     let status = |task: &str| -> Value {
-        let mut command = Command::new(binary);
+        let mut command = effigy(&[task, "status", "--json"]);
         command
-            .arg("--repo")
-            .arg(&root)
-            .args([task, "status", "--json"])
-            .envs(
-                base_env
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -6167,7 +4521,7 @@ detach_timeout_secs = 1
     // waits for the owner's 25s stop cascade, which is the timed down under
     // test. The incoming run downs nothing on `stack`, so its own cleanup
     // needs no delay.
-    let mut incoming = spawn_headless("devh", &[("EFFIGY_TEST_DOWN_REMOVES_SERVICE", "1")]);
+    let mut incoming = spawn_headless("devh", "");
     let incoming_client = incoming.id();
     let incoming_deadline = Instant::now() + Duration::from_secs(240);
     let incoming_exit = loop {
@@ -6189,7 +4543,7 @@ detach_timeout_secs = 1
         "the forward handover refused: stdout={} stderr={} colima={}",
         String::from_utf8_lossy(&incoming_exit.stdout),
         String::from_utf8_lossy(&incoming_exit.stderr),
-        fs::read_to_string(&colima_args).unwrap_or_default()
+        fake.calls()
     );
     assert!(
         !String::from_utf8_lossy(&incoming_exit.stderr).contains("did not settle"),
@@ -6227,8 +4581,7 @@ detach_timeout_secs = 1
     // stack `down` the fake observed must start before the owner process
     // exits (its whole cascade, cleanup down included); a handover-time
     // down would start after. Only the owner's settle downs `stack`.
-    let mut runtime_calls = fs::read_to_string(&colima_args).expect("read colima args");
-    runtime_calls.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
+    let runtime_calls = fake.calls();
     let mut stack_downs = 0;
     for line in runtime_calls.lines() {
         if !(line.contains(" down") && line.contains("fixture-stack-dev")) {
@@ -6293,61 +4646,50 @@ detach_timeout_secs = 1
     assert_fixture_processes_absent("incoming `devh`", &started_pids(&incoming_exit.stdout));
 }
 
+/// Start an attached `container up`, interrupt it with Ctrl+C once the fake
+/// runtime wrote `marker`, and return its settled output.
+fn interrupt_attached_up(
+    fake: &FakeContainers,
+    env: &[(&str, &str)],
+    marker: &str,
+) -> std::process::Output {
+    let mut child = fake
+        .command(&["container", "up"])
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_owned()
+        .expect("spawn effigy");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fake.root.join(marker).exists() {
+        if child.try_wait().expect("poll attached up").is_some() {
+            panic!("no {marker}: {:?}", child.wait_with_output());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{marker} was not created in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .expect("send sigint");
+    child.wait_with_output().expect("wait output")
+}
+
 #[test]
 fn cli_container_attached_session_stops_environment_on_sigint() {
     // All resources and HOME are private; no shared lock file is touched.
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::new("effigy-158-attached-")
-        .expect("exclusive private fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical private fixture");
-    write_container_fixture_without_host_ports(&root, None, "./app:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    let child = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_owned()
-        .expect("spawn effigy");
-
-    wait_for_path_exists(
-        &log_follow,
-        Duration::from_secs(60),
-        "attached log follow marker",
-    );
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id() as i32),
-        nix::sys::signal::Signal::SIGINT,
-    )
-    .expect("send sigint");
-
-    let output = child.wait_with_output().expect("wait output");
+    let fake = FakeContainers::new("effigy-158-attached-", Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "./app:/workspace");
+    let output = interrupt_attached_up(&fake, &[], "log-follow.marker");
     assert!(output.status.success(), "attached up failed: {output:?}");
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let colima_invocations = fake.calls();
     assert!(
         colima_invocations.contains("logs --no-color --follow --tail=100 app")
             || colima_invocations.contains("logs --follow"),
@@ -6362,53 +4704,13 @@ fn cli_container_attached_stream_session_reports_operator_overview() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::new("effigy-158-attached-")
-        .expect("exclusive private fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical private fixture");
-    write_container_fixture_without_host_ports(&root, None, "./app:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
+    let fake = FakeContainers::new("effigy-158-attached-", Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "./app:/workspace");
+    let output = interrupt_attached_up(
+        &fake,
+        &[("EFFIGY_CONTAINER_STREAM", "1")],
+        "log-follow.marker",
     );
-
-    let child = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_CONTAINER_STREAM", "1")
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", root.join("docker-args.log"))
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_owned()
-        .expect("spawn effigy");
-
-    wait_for_path_exists(
-        &log_follow,
-        Duration::from_secs(60),
-        "attached stream log follow marker",
-    );
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id() as i32),
-        nix::sys::signal::Signal::SIGINT,
-    )
-    .expect("send sigint");
-
-    let output = child.wait_with_output().expect("wait output");
     assert!(
         output.status.success(),
         "attached stream failed: {output:?}"
@@ -6427,72 +4729,26 @@ fn cli_container_attached_session_handles_sigint_during_startup() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture_without_host_ports(&root, None, "./app:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let colima_startup_active = root.join("colima-startup-active.marker");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "./app:/workspace");
+    let output = interrupt_attached_up(
+        &fake,
+        &[
+            ("EFFIGY_CONTAINER_STREAM", "1"),
+            ("EFFIGY_TEST_COLIMA_START_DELAY_SECS", "15"),
+        ],
+        "colima-startup.pid",
     );
-
-    let child = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_CONTAINER_STREAM", "1")
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env(
-            "EFFIGY_TEST_COLIMA_STARTUP_ACTIVE_FILE",
-            &colima_startup_active,
-        )
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_COLIMA_START_DELAY_SECS", "15")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_owned()
-        .expect("spawn effigy");
-
-    let _startup_pid = wait_for_positive_pid(
-        &colima_startup_active,
-        Duration::from_secs(60),
-        "startup colima child active marker",
-    );
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id() as i32),
-        nix::sys::signal::Signal::SIGINT,
-    )
-    .expect("send sigint");
-
-    let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "startup sigint failed: {output:?}");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
         stdout.contains("attached bring-up interrupted by Ctrl+C; stopped cleanly"),
         "got: {stdout}"
     );
-    let docker_invocations = fs::read_to_string(&docker_args).unwrap_or_default();
+    let invocations = fake.calls();
     assert!(
-        !docker_invocations.contains("logs --no-color --follow")
-            && !docker_invocations.contains("logs --follow"),
-        "startup stop should happen before log attach: {docker_invocations}"
+        !invocations.contains("logs --no-color --follow") && !invocations.contains("logs --follow"),
+        "startup stop should happen before log attach: {invocations}"
     );
 }
 
@@ -6501,34 +4757,11 @@ fn cli_workspace_binding_handoff_stops_environment_after_return() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let root = temp_execution_workspace("task-workspace-binding");
-    write_container_fixture_with_task(&root, None, "./app:/workspace", true, false);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let canonical_root = fs::canonicalize(&root).expect("canonical handoff checkout");
-    let inspect = write_owned_runtime_inspect(&canonical_root);
-    let colima_args = root.join("colima-args.log");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("workspace")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_SERVICE_STATE_FILE", root.join("service-state"))
-        .env("EFFIGY_TEST_OWNED_INSPECT_FILE", &inspect)
-        .env("EFFIGY_TEST_OWNED_CHECKOUT", &canonical_root)
+    let fake =
+        FakeContainers::new("task-workspace-binding-", Backend::DetectedColima).tracking_service();
+    write_container_fixture_with_task(&fake.root, None, "./app:/workspace", true, false);
+    let output = fake
+        .command(&["workspace"])
         .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
         .env("EFFIGY_CONTAINER_IDLE_TIMEOUT_SECS", "0")
         .output_owned()
@@ -6537,14 +4770,14 @@ fn cli_workspace_binding_handoff_stops_environment_after_return() {
         output.status.success(),
         "workspace container session failed: {output:?}"
     );
-    let docker_invocations = fs::read_to_string(&colima_args).expect("read Colima args");
+    let invocations = fake.calls();
     assert!(
-        docker_invocations.contains("EFFIGY_INTERNAL_CONTAINER_HANDOFF"),
-        "expected workspace handoff shell invocation in Colima args: {docker_invocations}"
+        invocations.contains("EFFIGY_INTERNAL_CONTAINER_HANDOFF"),
+        "expected workspace handoff shell invocation in Colima args: {invocations}"
     );
     assert!(
-        docker_invocations.contains("down --remove-orphans"),
-        "expected workspace shutdown via compose down: {docker_invocations}"
+        invocations.contains("down --remove-orphans"),
+        "expected workspace shutdown via compose down: {invocations}"
     );
 }
 
@@ -6565,9 +4798,9 @@ fn cli_container_idle_linger_reuses_the_stack_and_reaps_after_the_last_run() {
     // The second release is the one that exercises the two-second real timer.
     const FIRST_IDLE_SECONDS: &str = "60";
     const SECOND_IDLE_SECONDS: &str = "2";
-    let fixture = effigy_test_support::Fixture::workspace("effigy-container-idle-linger-")
-        .expect("private idle linger checkout");
-    let root = fs::canonicalize(fixture.path()).expect("canonical checkout");
+    let fake =
+        FakeContainers::new("effigy-container-idle-linger-", Backend::Colima).tracking_service();
+    let root = fake.root.clone();
     fs::create_dir(root.join(".git")).expect("checkout marker");
     write_container_fixture_with_task(&root, None, "./app:/workspace", true, false);
     let mut manifest = fs::OpenOptions::new()
@@ -6579,59 +4812,15 @@ fn cli_container_idle_linger_reuses_the_stack_and_reaps_after_the_last_run() {
         "\n[defer]\nrun_in = \"container\"\nrun = \"printf '%s' {{request}}\""
     )
     .expect("write one-shot deferred container task");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
     let barriers = root.join("idle-barriers");
     fs::create_dir(&barriers).expect("create fixture barriers");
-    let colima = bin_dir.join("colima");
-    fs::rename(&colima, bin_dir.join("colima-fixture")).expect("preserve fake runtime");
-    write_executable(
-        &colima,
-        r#"#!/bin/sh
-set -eu
-if [ -n "${EFFIGY_TEST_IDLE_BARRIERS:-}" ]; then
-  case " $* " in
-    *" exec "*idle-test*) phase=exec ;;
-    *" down --remove-orphans "*) phase=down ;;
-    *) phase= ;;
-  esac
-  if [ -n "$phase" ]; then
-    : > "$EFFIGY_TEST_IDLE_BARRIERS/$phase.started"
-    while [ ! -f "$EFFIGY_TEST_IDLE_BARRIERS/$phase.release" ]; do sleep 0.02; done
-  fi
-fi
-exec "${0%/*}/colima-fixture" "$@"
-"#,
-    );
-    let inspect = write_owned_runtime_inspect(&root);
-    let colima_args = root.join("colima-args.log");
-    let service_state = root.join("service-running");
-    let home = private_home(&root);
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
+    let service_state = fake.service();
+    let home = fake.home.clone();
     let task_command = |idle_seconds| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = fake.effigy();
         command
             .current_dir(&root)
             .arg("idle-test")
-            .env("NO_COLOR", "1")
-            .env("HOME", &home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
-            .env("EFFIGY_COMPOSE_BACKEND", "colima")
-            .env("PATH", &path)
-            .env("EFFIGY_TEST_DOCKER_ARGS_FILE", root.join("docker-args.log"))
-            .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-            .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-            .env("EFFIGY_TEST_SERVICE_STATE_FILE", &service_state)
-            .env("EFFIGY_TEST_DOWN_REMOVES_SERVICE", "1")
-            .env(
-                "EFFIGY_TEST_LOG_FOLLOW_FILE",
-                root.join("log-follow.marker"),
-            )
-            .env("EFFIGY_TEST_OWNED_INSPECT_FILE", &inspect)
-            .env("EFFIGY_TEST_OWNED_CHECKOUT", &root)
             .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
             .env("EFFIGY_CONTAINER_IDLE_TIMEOUT_SECS", idle_seconds)
             .env_remove("EFFIGY_DISABLE_HOST_CONTAINER_LEASE")
@@ -6828,7 +5017,7 @@ exec "${0%/*}/colima-fixture" "$@"
         !service_state.exists(),
         "the reaper stopped the fake service"
     );
-    let log = fs::read_to_string(colima_args).expect("fake runtime calls");
+    let log = fake.calls();
     assert_eq!(log.matches("down --remove-orphans").count(), 1, "{log}");
     let last_exec = log
         .rfind(" exec ")
@@ -6848,16 +5037,10 @@ fn cli_container_attached_session_terminates_log_process_group() {
     let _guard = CLI_PROCESS_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let private = effigy_test_support::Fixture::new("effigy-158-attached-")
-        .expect("exclusive private fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical private fixture");
-    write_container_fixture_without_host_ports(&root, None, "./app:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let orphan_file = root.join("orphaned.log");
-    let settled = root.join("owned-log-settled");
+    let fake = FakeContainers::new("effigy-158-attached-", Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "./app:/workspace");
+    let orphan_file = fake.root.join("orphaned.log");
+    let settled = fake.root.join("owned-log-settled");
     // An independent writer/session must survive the CLI's owned-group stop.
     let mut sentinel = Command::new("/bin/cat")
         .stdin(Stdio::piped())
@@ -6870,48 +5053,15 @@ fn cli_container_attached_session_terminates_log_process_group() {
     let mut before = String::new();
     sentinel_output.read_line(&mut before).unwrap();
     assert_eq!(before, "before-stop\n");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
+    let output = interrupt_attached_up(
+        &fake,
+        &[
+            ("EFFIGY_CONTAINER_STREAM", "1"),
+            ("EFFIGY_TEST_ORPHAN_FILE", orphan_file.to_str().unwrap()),
+            ("EFFIGY_TEST_LOG_SETTLED_FILE", settled.to_str().unwrap()),
+        ],
+        "log-follow.marker",
     );
-
-    let child = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_CONTAINER_STREAM", "1")
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_ORPHAN_FILE", &orphan_file)
-        .env("EFFIGY_TEST_LOG_SETTLED_FILE", &settled)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_owned()
-        .expect("spawn effigy");
-
-    wait_for_path_exists(
-        &log_follow,
-        Duration::from_secs(60),
-        "attached process-group log follow marker",
-    );
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(child.id() as i32),
-        nix::sys::signal::Signal::SIGINT,
-    )
-    .expect("send sigint");
-
-    let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "attached up failed: {output:?}");
     let receipt = fs::read_to_string(&settled).expect("owned log parent reports actual child wait");
     assert!(
@@ -6939,93 +5089,34 @@ fn cli_container_attached_session_terminates_log_process_group() {
 
 #[test]
 fn cli_container_falls_back_to_colima_nerdctl_when_docker_is_missing() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
+    let fake =
+        FakeContainers::new("effigy-158-private-", Backend::DetectedColima).tracking_service();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
     let port = listener.local_addr().expect("addr").port();
     write_container_fixture_without_host_ports(
-        &root,
+        &fake.root,
         Some(&format!("tcp://127.0.0.1:{port}")),
         "./app:/workspace",
     );
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    fs::remove_file(bin_dir.join("docker")).expect("remove docker shim");
-    let colima_args = root.join("colima-args.log");
-    let docker_args = root.join("docker-args.log");
-    let log_follow = root.join("log-follow.marker");
-
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--detach")
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", bin_dir.display().to_string())
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_SERVICE_STATE_FILE", root.join("service-state"))
+    fs::remove_file(fake.bin.join("docker")).expect("remove docker shim");
+    let output = fake
+        .command(&["container", "up", "--detach", "--json"])
         .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
+        .env("PATH", &fake.bin)
         .output_owned()
         .expect("run effigy");
-
-    assert!(output.status.success(), "fallback up failed: {output:?}",);
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.up.v1");
-    let invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let up = json_result(&output);
+    assert_eq!(up["schema"], "effigy.container.up.v1");
+    let invocations = fake.calls();
     assert!(invocations.contains("start --profile dev"));
     assert!(invocations.contains("nerdctl --profile dev -- compose"));
 }
 
 #[test]
 fn cli_container_shell_command_runs_via_sh_lc() {
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture_without_host_ports(&root, None, "./:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("web")
-        .arg("shell")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--command")
-        .arg("printf shell-ok")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
+    let fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima).running();
+    write_container_fixture_without_host_ports(&fake.root, None, "./:/workspace");
+    let output = fake.run(&["container", "web", "shell", "--command", "printf shell-ok"]);
 
     assert!(output.status.success(), "shell failed: {output:?}");
     let stdout = String::from_utf8(output.stdout).expect("utf8 shell output");
@@ -7040,7 +5131,7 @@ fn cli_container_shell_command_runs_via_sh_lc() {
         ]),
         "shell route output: {stdout}"
     );
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let colima_invocations = fake.calls();
     let shell_invocations = colima_invocations
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, command)| command))
@@ -7056,42 +5147,10 @@ fn cli_container_shell_command_runs_via_sh_lc() {
 
 #[test]
 fn cli_container_shell_command_keeps_exit_status_and_both_streams() {
-    let private = effigy_test_support::Fixture::workspace("effigy-1463-shell-io-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    write_container_fixture_without_host_ports(&root, None, "./:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    fs::write(&colima_state, "running\n").expect("seed colima state");
-
+    let fake = FakeContainers::new("effigy-1463-shell-io-", Backend::DetectedColima).running();
+    write_container_fixture_without_host_ports(&fake.root, None, "./:/workspace");
     let run = |cmd: &str, out: &str, err: &str, code: &str| {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("container")
-            .arg("web")
-            .arg("shell")
-            .arg("--repo")
-            .arg(&root)
-            .arg("--command")
-            .arg(cmd)
-            .env("NO_COLOR", "1")
-            .env("HOME", private_home(&root))
-            .env(
-                "EFFIGY_TEST_CONTAINERS_HOME",
-                private_home(&root).join(".effigy"),
-            )
-            .env("PATH", &path)
-            .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-            .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-            .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-            .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
+        fake.command(&["container", "web", "shell", "--command", cmd])
             .env("EFFIGY_TEST_EXEC_STDOUT", out)
             .env("EFFIGY_TEST_EXEC_STDERR", err)
             .env("EFFIGY_TEST_EXEC_EXIT", code)
@@ -7150,7 +5209,7 @@ fn cli_container_shell_command_keeps_exit_status_and_both_streams() {
         "failure stderr missing inner exit status: {fail_stderr}"
     );
 
-    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let colima_invocations = fake.calls();
     let shell_invocations = colima_invocations
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, command)| command))
@@ -7162,20 +5221,15 @@ fn cli_container_shell_command_keeps_exit_status_and_both_streams() {
 #[test]
 fn cli_container_shell_command_delivers_managed_secret_without_leak() {
     const SECRET: &str = "super-secret-shell-'quoted'-value";
-    for colima in [false, true] {
-        let private = effigy_test_support::Fixture::workspace("effigy-1463-shell-secret-")
-            .expect("exclusive fake runtime fixture");
-        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-        fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-        write_container_fixture_without_host_ports(&root, None, "./:/workspace");
-        let home = private_home(&root);
-        fs::create_dir_all(home.join(".colima")).expect("mkdir .colima");
-        let inspect = write_owned_runtime_inspect(&root);
-        let bin_dir = root.join("bin");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    for backend in [Backend::Docker, Backend::Colima] {
+        let fake = FakeContainers::new("effigy-1463-shell-secret-", backend);
+        let root = &fake.root;
+        write_container_fixture_without_host_ports(root, None, "./:/workspace");
         let argv_log = root.join("argv.jsonl");
         let marker = root.join("delivered-secret.txt");
 
+        // Unlike the shared fake, this runtime runs the command it is given, so
+        // the guest shell itself proves what was delivered.
         let runtime = r#"#!/usr/bin/python3
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ["PROOF_ROOT"])
@@ -7247,9 +5301,9 @@ if args[:1] == ["exec"]:
 raise AssertionError(f"unexpected {name} args: {args}")
 "#;
         for tool in ["colima", "docker", "nerdctl", "sudo"] {
-            write_executable(&bin_dir.join(tool), runtime);
+            write_executable(&fake.bin.join(tool), runtime);
         }
-        let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let path = format!("{}:/usr/bin:/bin", fake.bin.display());
         let shell_cmd = format!(
             "printf '%s' \"$API_SECRET\" > '{}' && printf guest-ran",
             marker.display()
@@ -7258,24 +5312,11 @@ raise AssertionError(f"unexpected {name} args: {args}")
             "set +xv\nexport API_SECRET='{}'\n",
             SECRET.replace('\'', "'\\''")
         );
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("container")
-            .arg("web")
-            .arg("shell")
-            .arg("--repo")
-            .arg(&root)
-            .arg("--command")
-            .arg(&shell_cmd)
-            .env("NO_COLOR", "1")
-            .env("HOME", &home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
+        let output = fake
+            .command(&["container", "web", "shell", "--command", &shell_cmd])
             .env("PATH", &path)
-            .env(
-                "EFFIGY_COMPOSE_BACKEND",
-                if colima { "colima" } else { "docker" },
-            )
-            .env("PROOF_ROOT", &root)
-            .env("PROOF_INSPECT", &inspect)
+            .env("PROOF_ROOT", root)
+            .env("PROOF_INSPECT", root.join("owned-container-inspect.json"))
             .env("EFFIGY_INTERNAL_MANAGED_ENV_NAMES", "API_SECRET")
             .env("EFFIGY_INTERNAL_MANAGED_ENV_SCRIPT", &script)
             .env_remove("EFFIGY_INTERNAL_MANAGED_ENV_DIRECTORY")
@@ -7285,7 +5326,7 @@ raise AssertionError(f"unexpected {name} args: {args}")
 
         assert!(
             output.status.success(),
-            "colima={colima} shell failed: stdout={} stderr={}",
+            "{backend:?} shell failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -7293,29 +5334,29 @@ raise AssertionError(f"unexpected {name} args: {args}")
         let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
         assert!(
             stdout.contains("guest-ran"),
-            "colima={colima} stdout missing guest marker: {stdout}"
+            "{backend:?} stdout missing guest marker: {stdout}"
         );
         assert!(
             stdout.contains("[ok] finished container shell for `web` service `app`"),
-            "colima={colima} stdout missing completion line: {stdout}"
+            "{backend:?} stdout missing completion line: {stdout}"
         );
         assert_eq!(
             fs::read_to_string(&marker).expect("read delivered secret marker"),
             SECRET,
-            "colima={colima} guest did not receive the managed secret"
+            "{backend:?} guest did not receive the managed secret"
         );
         let argv_trace = fs::read_to_string(&argv_log).expect("read argv trace");
         assert!(
             argv_trace.contains("\"-e\", \"API_SECRET\""),
-            "colima={colima} expected name-only -e API_SECRET forwarding: {argv_trace}"
+            "{backend:?} expected name-only -e API_SECRET forwarding: {argv_trace}"
         );
         assert!(
             !argv_trace.contains(SECRET) && !argv_trace.contains("export API_SECRET="),
-            "colima={colima} secret leaked into runtime argv: {argv_trace}"
+            "{backend:?} secret leaked into runtime argv: {argv_trace}"
         );
         assert!(
             !stdout.contains(SECRET) && !stderr.contains(SECRET),
-            "colima={colima} secret leaked into CLI output"
+            "{backend:?} secret leaked into CLI output"
         );
     }
 }
@@ -7326,37 +5367,10 @@ fn cli_container_rejects_mounts_that_escape_repo_root() {
         .expect("exclusive fake runtime fixture");
     let root = private.path().join("repo");
     fs::create_dir(&root).expect("owned checkout");
-    let root = fs::canonicalize(root).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
     fs::create_dir(private.path().join("outside")).expect("owned rejected mount");
-    write_container_fixture_without_host_ports(&root, None, "../outside:/workspace");
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("status")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .output_owned()
-        .expect("run effigy");
+    let fake = FakeContainers::at(&root, Backend::DetectedColima);
+    write_container_fixture_without_host_ports(&fake.root, None, "../outside:/workspace");
+    let output = fake.run(&["container", "status"]);
 
     assert!(!output.status.success(), "expected invalid mount failure");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
@@ -7486,28 +5500,28 @@ struct FixturePrivateGateway {
     home: PathBuf,
     mkcert: PathBuf,
     ca: PathBuf,
-    path: String,
+    path: std::ffi::OsString,
     /// The daemon's own recorded pid: the exact identity teardown proves gone.
     pid: Option<u32>,
 }
 
 impl FixturePrivateGateway {
-    fn start(root: &std::path::Path, home: &std::path::Path, path: &str) -> Self {
+    fn start(fake: &FakeContainers) -> Self {
         let gateway_root = effigy_test_support::Fixture::short_home("handover-gw-")
             .expect("private gateway control directory");
         // The fixture CA stands in for the operator's `CAROOT`: the gateway's
         // private TLS setup creates its own CA under its private state root and
         // must never read or write the host's trust material.
-        let ca = root.join("private-ca");
+        let ca = fake.root.join("private-ca");
         private_fixture_directory(&ca);
-        let mkcert = root.join("fixture-mkcert");
+        let mkcert = fake.root.join("fixture-mkcert");
         write_fixture_mkcert(&mkcert);
         let mut gateway = Self {
             root: gateway_root,
-            home: home.to_path_buf(),
+            home: fake.home.clone(),
             mkcert,
             ca,
-            path: path.to_owned(),
+            path: path_with(&fake.bin),
             pid: None,
         };
         let tls = gateway.run("setup-tls", &[]);

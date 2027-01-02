@@ -15,6 +15,9 @@ mod core_output_tests;
 #[cfg(unix)]
 #[path = "cli_output_tests/down_project_tests.rs"]
 mod down_project_tests;
+#[cfg(unix)]
+#[path = "support/fake_containers.rs"]
+mod fake_containers;
 #[path = "cli_output_tests/flat_command_execution_tests.rs"]
 mod flat_command_execution_tests;
 #[cfg(unix)]
