@@ -659,7 +659,7 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
     fs::write(
         checkout.join("server.py"),
         format!(
-            "{}\nimport threading, time, socket\ncontrol = socket.create_connection(({:?}, {}))\nstate = {{\"server\": http.server.HTTPServer((host, int(port)), Handler)}}\ndef serve():\n    state[\"server\"].serve_forever()\ndef outage():\n    control.sendall(b'i')\n    assert control.recv(1) == b's'\n    state[\"server\"].shutdown()\n    state[\"server\"].server_close()\n    time.sleep(6)\n    state[\"server\"] = http.server.HTTPServer((host, int(port)), Handler)\n    threading.Thread(target=serve, daemon=True).start()\n    control.sendall(b'r')\n    assert control.recv(1) == b'x'\n    state[\"server\"].shutdown()\n    state[\"server\"].server_close()\n    control.sendall(b'x')\n    assert control.recv(1) == b'r'\n    state[\"server\"] = http.server.HTTPServer((host, int(port)), Handler)\n    threading.Thread(target=serve, daemon=True).start()\nthreading.Thread(target=outage, daemon=True).start()\nserve()\nwhile True:\n    time.sleep(1)\n",
+            "{}\nimport threading, time, socket\ncontrol = socket.create_connection(({:?}, {}))\nstate = {{\"server\": http.server.HTTPServer((host, int(port)), Handler)}}\ndef serve(srv):\n    srv.serve_forever()\ndef outage():\n    control.sendall(b'i')\n    assert control.recv(1) == b's'\n    state[\"server\"].shutdown()\n    state[\"server\"].server_close()\n    time.sleep(6)\n    state[\"server\"] = http.server.HTTPServer((host, int(port)), Handler)\n    threading.Thread(target=serve, args=(state[\"server\"],), daemon=True).start()\n    control.sendall(b'r')\n    assert control.recv(1) == b'x'\n    state[\"server\"].shutdown()\n    state[\"server\"].server_close()\n    control.sendall(b'x')\n    assert control.recv(1) == b'r'\n    state[\"server\"] = http.server.HTTPServer((host, int(port)), Handler)\n    threading.Thread(target=serve, args=(state[\"server\"],), daemon=True).start()\nthreading.Thread(target=outage, daemon=True).start()\nserve(state[\"server\"])\nwhile True:\n    time.sleep(1)\n",
             plain_server("steady"),
             control_address.ip().to_string(),
             control_address.port(),
@@ -690,9 +690,12 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
         .read_exact(&mut ready_byte)
         .expect("server outage admission boundary");
     assert_eq!(&ready_byte, b"i");
-    assert_eq!(setup.verified_https(domain), "steady");
 
     // 1. Short outage (6s, at most two 5s probes): no withdrawal, no restart.
+    // Start the short outage immediately after `up` (before the first 5s
+    // liveness probe) so macOS runner scheduling jitter cannot push a 6s sleep
+    // across three probes. Verified HTTPS runs right after recovery and again
+    // after republication.
     control
         .write_all(b"s")
         .expect("begin controlled six-second outage");
