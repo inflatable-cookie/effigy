@@ -767,7 +767,7 @@ fn a_full_run_prepares_certifies_publishes_and_writes_a_receipt() {
             &fixture.remote,
             &["for-each-ref", "--format=%(contents)", "refs/tags/v0.2.5"]
         ),
-        ANNOTATED_TAG_MESSAGE.replace("{tag}", "v0.2.5")
+        "Release v0.2.5"
     );
     assert_eq!(
         outcome.record.target("tags").expect("tag target").state,
