@@ -2,6 +2,10 @@ use super::*;
 use crate::fragment::{CatalogFragment, FragmentSource};
 use crate::schema::ServiceSchema;
 
+#[path = "../../tests/integration/builder.rs"]
+mod builder;
+use builder::svc;
+
 #[test]
 fn sibling_map_builds_correctly() {
     let schema_str = r#"
@@ -14,14 +18,7 @@ default = [3306]
     let schema = ServiceSchema::parse(schema_str, "mariadb").unwrap();
 
     let mut fragments = IndexMap::new();
-    let decl = ServiceDeclaration {
-        shm_size: None,
-        name: "db".to_string(),
-        catalog: "mariadb".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    };
+    let decl = svc("db", "mariadb", "", None, None);
     let fragment = CatalogFragment {
         name: "mariadb".to_string(),
         schema,
@@ -193,39 +190,21 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
     let php_fpm = resolver.resolve("baseline/php-fpm").unwrap();
 
     let mut fragments = IndexMap::new();
-    let db_decl = ServiceDeclaration {
-        shm_size: None,
-        name: "db".to_string(),
-        catalog: "baseline/mariadb".to_string(),
-        params: HashMap::from([(
-            "databases".to_string(),
-            toml::Value::Array(vec![
-                toml::Value::String("primary".to_string()),
-                toml::Value::String("analytics".to_string()),
-            ]),
-        )]),
-        variant: None,
-        config: None,
-    };
-    let pg_decl = ServiceDeclaration {
-        shm_size: None,
-        name: "pg".to_string(),
-        catalog: "acme/postgres".to_string(),
-        params: HashMap::from([(
-            "database".to_string(),
-            toml::Value::String("custom_pg".to_string()),
-        )]),
-        variant: None,
-        config: None,
-    };
-    let php_decl = ServiceDeclaration {
-        shm_size: None,
-        name: "app".to_string(),
-        catalog: "baseline/php-fpm".to_string(),
-        params: HashMap::new(),
-        variant: None,
-        config: None,
-    };
+    let db_decl = svc(
+        "db",
+        "baseline/mariadb",
+        r#"databases = ["primary", "analytics"]"#,
+        None,
+        None,
+    );
+    let pg_decl = svc(
+        "pg",
+        "acme/postgres",
+        r#"database = "custom_pg""#,
+        None,
+        None,
+    );
+    let php_decl = svc("app", "baseline/php-fpm", "", None, None);
 
     let db_params = ComposeAssembler::resolve_service_params(&db_decl, &mariadb);
     assert_eq!(
@@ -258,33 +237,15 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
     let assembled = assembler
         .assemble(
             &[
-                ServiceDeclaration {
-                    shm_size: None,
-                    name: "php".to_string(),
-                    catalog: "baseline/php-fpm".to_string(),
-                    params: HashMap::new(),
-                    variant: None,
-                    config: None,
-                },
-                ServiceDeclaration {
-                    shm_size: None,
-                    name: "db".to_string(),
-                    catalog: "baseline/mariadb".to_string(),
-                    params: HashMap::from([(
-                        "databases".to_string(),
-                        toml::Value::Array(vec![toml::Value::String("app_db".to_string())]),
-                    )]),
-                    variant: None,
-                    config: None,
-                },
-                ServiceDeclaration {
-                    shm_size: None,
-                    name: "web".to_string(),
-                    catalog: "baseline/nginx".to_string(),
-                    params: HashMap::new(),
-                    variant: Some("default".to_string()),
-                    config: None,
-                },
+                svc("php", "baseline/php-fpm", "", None, None),
+                svc(
+                    "db",
+                    "baseline/mariadb",
+                    r#"databases = ["app_db"]"#,
+                    None,
+                    None,
+                ),
+                svc("web", "baseline/nginx", "", Some("default"), None),
             ],
             "test",
             ".",
@@ -333,14 +294,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
         let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
         let assembled = assembler
             .assemble(
-                &[ServiceDeclaration {
-                    shm_size: None,
-                    name: "db".to_string(),
-                    catalog: "project/db".to_string(),
-                    params: HashMap::new(),
-                    variant: Some(selector.to_string()),
-                    config: None,
-                }],
+                &[svc("db", "project/db", "", Some(selector), None)],
                 "test",
                 ".",
                 ".effigy-catalog",
@@ -358,14 +312,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
     let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
     let assembled = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: Some("custom".to_string()),
-                config: None,
-            }],
+            &[svc("db", "project/db", "", Some("custom"), None)],
             "test",
             ".",
             ".effigy-catalog",
@@ -384,14 +331,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
     let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
     let err = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: Some("my".to_string()),
-                config: None,
-            }],
+            &[svc("db", "project/db", "", Some("my"), None)],
             "test",
             ".",
             ".effigy-catalog",
@@ -429,14 +369,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     // as the default configuration.
     let no_variant = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: None,
-                config: None,
-            }],
+            &[svc("db", "project/db", "", None, None)],
             "test",
             ".",
             ".effigy-catalog",
@@ -453,14 +386,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     // Explicit `default.staging` and `production.v1` must still resolve.
     let staging = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: Some("default.staging".to_string()),
-                config: None,
-            }],
+            &[svc("db", "project/db", "", Some("default.staging"), None)],
             "test",
             ".",
             ".effigy-catalog",
@@ -475,14 +401,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
 
     let prod_v1 = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: Some("production.v1".to_string()),
-                config: None,
-            }],
+            &[svc("db", "project/db", "", Some("production.v1"), None)],
             "test",
             ".",
             ".effigy-catalog",
@@ -498,14 +417,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     // Selecting `production` must fail rather than aliasing `production.v1.conf`.
     let prod_err = assembler
         .assemble(
-            &[ServiceDeclaration {
-                shm_size: None,
-                name: "db".to_string(),
-                catalog: "project/db".to_string(),
-                params: HashMap::new(),
-                variant: Some("production".to_string()),
-                config: None,
-            }],
+            &[svc("db", "project/db", "", Some("production"), None)],
             "test",
             ".",
             ".effigy-catalog",
