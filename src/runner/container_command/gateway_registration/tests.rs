@@ -774,27 +774,6 @@ fn resolves_multiple_gateway_routes_from_their_own_published_ports() {
 }
 
 #[test]
-fn validates_gateway_route_against_matching_runtime_port() {
-    let policy = test_policy();
-    let repo_root = PathBuf::from("/tmp/repo");
-    let rows = vec![runtime_row(
-        "demo-web-dev-app-1\tUp 10 seconds\t0.0.0.0:8080->80/tcp, :::8080->80/tcp\tdemo-web-dev\t\tapp\tfalse",
-    )];
-    let routes = resolve_gateway_routes_against_rows(&repo_root, &policy, &rows)
-        .expect("routes")
-        .expect("published");
-
-    validate_gateway_routes_against_rows(&repo_root, &policy, &routes, &rows)
-        .expect("matching published port should validate");
-    let mut wrong = routes.clone();
-    wrong[0].target = Some("127.0.0.1:1".into());
-    assert!(matches!(
-        validate_gateway_routes_against_rows(&repo_root, &policy, &wrong, &rows),
-        Err(RunnerError::GatewayRuntimeTarget { .. })
-    ));
-}
-
-#[test]
 fn gateway_readiness_waits_for_declared_service_ports_before_returning_rows() {
     let policy = test_policy();
     let repo_root = PathBuf::from("/tmp");
@@ -1142,26 +1121,6 @@ fn gateway_readiness_permanent_port_failure_is_bounded_and_diagnostic() {
 }
 
 #[test]
-fn validates_gateway_route_against_matching_runtime_service_when_declared() {
-    let mut policy = test_policy();
-    policy.dns_routes[0].service = Some("app".to_owned());
-    let repo_root = PathBuf::from("/tmp/repo");
-    let rows = published_rows(&policy, &[(8080, 80)], None);
-    let routes = resolve_gateway_routes_against_rows(&repo_root, &policy, &rows)
-        .expect("routes")
-        .expect("published");
-
-    validate_gateway_routes_against_rows(&repo_root, &policy, &routes, &rows)
-        .expect("matching service should validate");
-    let mut wrong = routes.clone();
-    wrong[0].target = Some("127.0.0.1:1".into());
-    assert!(matches!(
-        validate_gateway_routes_against_rows(&repo_root, &policy, &wrong, &rows),
-        Err(RunnerError::GatewayRuntimeTarget { .. })
-    ));
-}
-
-#[test]
 fn rejects_gateway_route_when_declared_service_does_not_match_runtime_service() {
     let mut policy = test_policy();
     policy.dns_routes[0].service = Some("admin".to_owned());
@@ -1192,76 +1151,6 @@ fn rejects_gateway_route_when_runtime_does_not_publish_selected_port() {
         Some("127.0.0.1:9090"),
         "the route follows the port the container actually publishes"
     );
-    validate_gateway_routes_against_rows(&repo_root, &policy, &routes, &rows)
-        .expect("the published port validates");
-}
-
-#[test]
-fn parse_published_host_port_supports_ipv6_and_ipv4_bindings() {
-    assert_eq!(
-        parse_published_host_port_range("0.0.0.0:8080->80/tcp").expect("ipv4 host port"),
-        (8080, 8080)
-    );
-    assert_eq!(
-        parse_published_host_port_range(":::8080->80/tcp").expect("ipv6 host port"),
-        (8080, 8080)
-    );
-    assert_eq!(
-        parse_published_host_port_range("0.0.0.0:41001-41003->41001-41003/tcp")
-            .expect("host port range"),
-        (41001, 41003)
-    );
-}
-
-#[test]
-fn listener_command_runtime_detection_is_narrow() {
-    assert!(listener_command_looks_runtime_managed("docker-proxy"));
-    assert!(listener_command_looks_runtime_managed("colima"));
-    assert!(!listener_command_looks_runtime_managed("Python"));
-}
-
-#[test]
-fn colima_ssh_mux_listener_is_runtime_managed_but_a_plain_ssh_forward_is_not() {
-    // The full command line macOS reports for Colima/Lima's own ControlMaster:
-    // OpenSSH's setproctitle rewrites argv[0] to this title. Before the kernel
-    // read, a sandboxed run could only fall back to lsof's short `ssh` column
-    // and refused the container's own port forwarder as an unrelated listener.
-    assert!(listener_command_looks_runtime_managed(
-        "ssh: /Users/tom/.colima/_lima/colima-effigy/ssh.sock [mux]"
-    ));
-    // Neither the short name nor an unrelated forward carries a runtime marker.
-    assert!(!listener_command_looks_runtime_managed("ssh"));
-    assert!(!listener_command_looks_runtime_managed(
-        "ssh -N -L 49178:127.0.0.1:80 user@host"
-    ));
-}
-
-#[test]
-fn parse_runtime_port_binding_range_tracks_host_and_container_ports() {
-    assert_eq!(
-        parse_runtime_port_binding_range("0.0.0.0:41001->80/tcp").expect("binding"),
-        ((41001, 41001), (80, 80))
-    );
-    assert_eq!(
-        parse_runtime_port_binding_range("0.0.0.0:41001-41003->80-82/tcp").expect("binding range"),
-        ((41001, 41003), (80, 82))
-    );
-}
-
-#[test]
-fn parse_runtime_port_binding_range_uses_typed_route_shape_error() {
-    let error = parse_runtime_port_binding_range("invalid-binding")
-        .expect_err("invalid binding should fail");
-    match error {
-        RunnerError::GatewayRouteShape { phase, detail } => {
-            assert_eq!(phase, "validation");
-            assert!(
-                detail.contains("published-port"),
-                "unexpected detail: {detail}"
-            );
-        }
-        other => panic!("unexpected error variant: {other}"),
-    }
 }
 
 #[test]

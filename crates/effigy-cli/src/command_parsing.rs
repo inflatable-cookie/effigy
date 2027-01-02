@@ -121,7 +121,7 @@ where
             "`effigy draft <task>` was removed in v0.15; run `effigy <task>` directly (see CHANGELOG.md)".to_owned(),
         )),
         "script" => parse_internal_script_command(args),
-        "__gateway-run" | "__gateway-user-run" => parse_internal_gateway_command(args),
+        "__gateway-run" => parse_internal_gateway_command(args),
         "__guest-identity" => {
             if args.next().is_some() { return Err(CliParseError::InvalidArguments("__guest-identity accepts no arguments".into())); }
             Ok(Command::InternalGuestProbe(crate::GuestProbeArgs::Identity))
@@ -139,21 +139,11 @@ where
 {
     let mut args = args.into_iter();
     let mut state_root = None;
-    let mut idle_grace_secs = None;
     let mut dns_addr = None;
     let mut proxy_addr = None;
     let mut https_addr = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--idle-grace-secs" if idle_grace_secs.is_none() => {
-                let value =
-                    next_required_value(&mut args, CliParseError::MissingFlagValue { flag: arg })?;
-                idle_grace_secs = Some(value.parse().map_err(|_| {
-                    CliParseError::InvalidArguments(
-                        "--idle-grace-secs expects an unsigned integer".to_owned(),
-                    )
-                })?);
-            }
             "--private-state-root" if state_root.is_none() => {
                 state_root = Some(PathBuf::from(next_required_value(
                     &mut args,
@@ -210,10 +200,7 @@ where
             ));
         }
     };
-    Ok(Command::InternalGateway(InternalGatewayArgs {
-        private,
-        idle_grace_secs,
-    }))
+    Ok(Command::InternalGateway(InternalGatewayArgs { private }))
 }
 
 fn parse_skill_command<I>(args: I) -> Result<Command, CliParseError>

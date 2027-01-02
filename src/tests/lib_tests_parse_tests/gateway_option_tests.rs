@@ -171,24 +171,22 @@ fn parse_gateway_retired_listener_handoff_commands_refuse_actionably() {
     }
 }
 
-/// The internal host accepts an idle budget and rejects retired handoff flags.
+/// The internal host rejects retired aliases and flags.
 #[test]
 fn parse_internal_gateway_run_takes_no_listener_handoff_flag() {
     assert_eq!(
         parse_command([String::from("__gateway-run")]).expect("parse should succeed"),
-        Command::InternalGateway(InternalGatewayArgs {
-            private: None,
-            idle_grace_secs: None,
-        }),
+        Command::InternalGateway(InternalGatewayArgs { private: None }),
     );
-    assert_eq!(
-        parse_command(["__gateway-user-run", "--idle-grace-secs", "30"].map(String::from))
-            .expect("parse idle grace"),
-        Command::InternalGateway(InternalGatewayArgs {
-            private: None,
-            idle_grace_secs: Some(30),
-        }),
+    assert!(
+        matches!(
+            parse_command([String::from("__gateway-user-run")]).expect("parses as task selector"),
+            Command::Task(invocation) if invocation.name == "__gateway-user-run"
+        ),
+        "the retired __gateway-user-run alias must no longer route to InternalGateway"
     );
+    parse_command(["__gateway-run", "--idle-grace-secs", "30"].map(String::from))
+        .expect_err("the retired --idle-grace-secs flag must be refused");
     parse_command([
         String::from("__gateway-run"),
         String::from("--listener-handoff"),

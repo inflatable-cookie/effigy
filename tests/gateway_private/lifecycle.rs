@@ -18,7 +18,6 @@ fn fixture_commands_without_a_private_root_refuse_operator_mutations() {
         vec!["gateway", "down"],
         vec!["gateway", "setup", "--remove"],
         vec!["__gateway-run"],
-        vec!["__gateway-user-run"],
     ] {
         let output = Command::new(EFFIGY)
             .args(args)

@@ -2,10 +2,10 @@
 
 Owner: Platform maintainers
 
-Effigy commits desired routes and their endpoint claims together through the
-machine-facts gate. It presents those routes to the shared Barge gateway over
-its authenticated control socket. [Architecture 035](../architecture/035-gateway-endpoint-store.md)
-owns storage, ownership and reconciliation.
+Effigy commits desired routes through the machine-facts gate. It presents those
+routes to the shared Barge gateway over its authenticated control socket.
+[Architecture 035](../architecture/035-gateway-endpoint-store.md) owns storage,
+ownership and reconciliation.
 
 1. A refused desired-route read preserves the gateway's current routes. A
    verified missing store or row means there are no desired Effigy routes.

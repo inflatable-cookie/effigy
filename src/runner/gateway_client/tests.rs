@@ -21,7 +21,7 @@ use super::desired::{
     checkout_is_gone, load_desired_routes, remove_desired_routes, tcp_bind_conflicts,
     unbound_tcp_aliases, upsert_desired_routes, AliasBind, DesiredRoute,
 };
-use super::paths::{host_config, private_paths, production_paths, HostOptions};
+use super::paths::{host_config, private_paths, production_paths};
 use super::{
     deregister_routes_sync, ensure_connected_and_reconcile, list_routes_sync,
     reconcile_desired_routes, register_routes_sync, serve_host, HostOutcome,
@@ -122,7 +122,7 @@ impl RunningHost {
             "the fixture control socket {} does not fit sun_path",
             control.display()
         );
-        let config = host_config(paths, Some(state), HostOptions::default())
+        let config = host_config(paths, Some(state))
             .expect("private host configuration")
             .with_issuer(TestCa::new());
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -458,22 +458,55 @@ fn remove_desired_routes_drops_only_the_named_domains() {
 }
 
 #[test]
-fn a_fully_qualified_domain_keeps_its_endpoint_claim() {
+fn a_fully_qualified_domain_normalizes_without_writing_endpoint_claims() {
     let home = gateway_state("gw-fqdn");
     let wanted = route(home.path(), "App.Test.", "checkout");
     upsert_desired_routes(home.path(), &[wanted]).expect("record a fully qualified route");
     assert!(stored_routes(home.path()).contains_key("app.test"));
 
-    let endpoint = ResourceId::endpoint(EndpointKind::Domain, "app.test").unwrap();
-    let state: String = rusqlite::Connection::open(database(home.path()))
+    let claims: i64 = rusqlite::Connection::open(database(home.path()))
         .unwrap()
-        .query_row(
-            "SELECT state FROM claims WHERE resource = ?1",
-            [endpoint.name().to_string()],
-            |row| row.get(0),
-        )
-        .expect("the normalized domain has a claim");
-    assert_eq!(state, "live");
+        .query_row("SELECT count(*) FROM claims", [], |row| row.get(0))
+        .expect("read claims count");
+    assert_eq!(claims, 0, "route writes no longer publish endpoint claims");
+}
+
+#[test]
+fn a_database_with_existing_endpoint_claims_still_opens_and_updates() {
+    let home = gateway_state("gw-legacy-claims");
+    let first = route(home.path(), "app.test", "checkout");
+    upsert_desired_routes(home.path(), std::slice::from_ref(&first)).expect("seed route");
+
+    // Simulate a database written by an older release that populated an
+    // endpoint resource row and live claim beside the route table.
+    let endpoint = ResourceId::endpoint(EndpointKind::Domain, "app.test").unwrap();
+    let owner = ResourceId::store(Scope::Machine, ROW).unwrap();
+    let conn = rusqlite::Connection::open(database(home.path())).unwrap();
+    conn.execute(
+        "INSERT INTO resources(name, canonical, kind, scope, label, authority, generation, updated_at) VALUES (?1, ?2, ?3, 'machine', ?4, 'claims', 1, 0)",
+        rusqlite::params![
+            endpoint.name().to_string(),
+            endpoint.canonical(),
+            endpoint.kind() as i64,
+            endpoint.label()
+        ],
+    )
+    .expect("insert legacy endpoint resource");
+    conn.execute(
+        "INSERT INTO claims(resource, holder, run_id, reservation_token, state, generation, revision, details) VALUES (?1, ?2, NULL, NULL, 'live', 1, 1, '{}')",
+        rusqlite::params![endpoint.name().to_string(), owner.name().to_string()],
+    )
+    .expect("insert legacy claim");
+    drop(conn);
+
+    let loaded = load_desired_routes(home.path()).expect("read db holding claims");
+    assert_eq!(loaded, vec![first.clone()]);
+
+    let second = route(home.path(), "api.test", "checkout");
+    upsert_desired_routes(home.path(), std::slice::from_ref(&second))
+        .expect("update db holding claims");
+    let loaded = load_desired_routes(home.path()).expect("re-read updated db");
+    assert_eq!(loaded, vec![second, first]);
 }
 
 #[test]
@@ -707,19 +740,12 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
 
     let paths = production_paths().expect("Barge resolves the machine gateway");
     assert_eq!(paths.state, state_dir.join("gateway"));
-    let config = host_config(
-        paths,
-        None,
-        HostOptions {
-            idle_grace: Some(Duration::from_secs(5)),
-        },
-    )
-    .expect("production host configuration");
+    let config = host_config(paths, None).expect("production host configuration");
     assert_eq!(config.identity, "effigy");
     assert!(config.control_shutdown);
     assert_eq!(config.status_prefix.as_deref(), Some("/_effigy"));
     assert_eq!(config.local_tlds, vec!["test".to_owned()]);
-    assert_eq!(config.idle_grace, Some(Duration::from_secs(5)));
+    assert_eq!(config.idle_grace, None);
 
     let state = state_dir.join("gateway");
     std::fs::create_dir_all(&state).expect("gateway state");
@@ -729,8 +755,7 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
     )
     .expect("installation receipt");
     let paths = production_paths().expect("Barge resolves the machine gateway");
-    let config =
-        host_config(paths, None, HostOptions::default()).expect("production host configuration");
+    let config = host_config(paths, None).expect("production host configuration");
     assert_eq!(
         config.local_tlds,
         vec!["test".to_owned(), "dev.example".to_owned()]
@@ -741,8 +766,7 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
     // defaults still describe a working gateway.
     std::fs::write(state.join("installation.json"), b"not json").expect("broken receipt");
     let paths = production_paths().expect("Barge resolves the machine gateway");
-    let config = host_config(paths, None, HostOptions::default())
-        .expect("a broken receipt keeps the defaults");
+    let config = host_config(paths, None).expect("a broken receipt keeps the defaults");
     assert_eq!(config.local_tlds, vec!["test".to_owned()]);
 }
 
@@ -852,12 +876,8 @@ fn effigy_setup_receipt_honors_adopted_ca_and_legacy_defaults() {
 #[test]
 fn a_private_host_is_ephemeral_and_identified_as_effigy() {
     let fixture = Fixture::short_home("ef-gw-private-").expect("fixture home");
-    let config = host_config(
-        private_paths(fixture.path()),
-        Some(fixture.path()),
-        HostOptions::default(),
-    )
-    .expect("private host configuration");
+    let config = host_config(private_paths(fixture.path()), Some(fixture.path()))
+        .expect("private host configuration");
     assert_eq!(config.identity, "effigy");
     assert!(config.control_shutdown);
     assert_eq!(config.dns_bind.port(), 0);
@@ -1220,8 +1240,7 @@ fn a_running_host_is_never_taken_over_by_the_client() {
         let state = gateway.path().to_path_buf();
         let host = RunningHost::spawn(&state).ready().await;
         let paths = private_paths(&state);
-        let config = host_config(paths.clone(), Some(&state), HostOptions::default())
-            .expect("private host configuration");
+        let config = host_config(paths.clone(), Some(&state)).expect("private host configuration");
         let outcome = serve_host(
             config,
             None,

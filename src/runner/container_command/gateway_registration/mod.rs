@@ -4,8 +4,6 @@ pub(super) use ownership::mark_owned;
 
 use super::support::exec_error_means_runtime_not_running;
 use effigy_containers::exec::ContainerLifecycle;
-#[cfg(test)]
-use effigy_containers::exec::PublishedPort;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
@@ -560,7 +558,6 @@ fn resolve_gateway_routes_unchecked(
     )?;
     routes.extend(project_alias_routes);
     routes.extend(shared_alias_routes);
-    validate_gateway_routes_against_rows(repo_root, policy, &routes, rows)?;
     Ok(routes)
 }
 
@@ -1042,14 +1039,11 @@ fn gateway_routes_readiness_detail(
     policy: &EffectiveContainerPolicy,
     rows: &[RunningComposeContainer],
 ) -> Result<Option<String>, RunnerError> {
-    let Some(routes) = resolve_gateway_routes_against_rows(repo_root, policy, rows)? else {
+    if resolve_gateway_routes_against_rows(repo_root, policy, rows)?.is_none() {
         return Ok(Some(format!(
             "container `{}` has not published a host port for every declared gateway route yet",
             policy.name
         )));
-    };
-    if let Err(error) = validate_gateway_routes_against_rows(repo_root, policy, &routes, rows) {
-        return Ok(Some(error.to_string()));
     }
 
     let project_alias_routes =
@@ -1847,54 +1841,6 @@ fn first_runtime_http_host_port(row: &RunningComposeContainer) -> Result<Option<
     Ok(first_binding)
 }
 
-fn validate_gateway_routes_against_rows(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    routes: &[RegisteredGatewayRoute],
-    rows: &[RunningComposeContainer],
-) -> Result<(), RunnerError> {
-    for route in routes {
-        if route.external_target {
-            // The route declared `target_host` directly in the manifest, so it
-            // points at a host listener owned by something outside the
-            // container project (e.g. a sidecar autossh tunnel started from
-            // the dev task). Skip the runtime-binding check — the next
-            // validator covers host-listener collisions.
-            continue;
-        }
-        let Some(target_port) = route
-            .target
-            .as_deref()
-            .map(parse_target_host_port)
-            .transpose()?
-        else {
-            continue;
-        };
-        if rows
-            .iter()
-            .filter(|row| row_matches_policy_project(row, repo_root, policy))
-            .filter(|row| row_matches_route_service(row, route))
-            .any(|row| row_publishes_host_port(row, target_port))
-        {
-            continue;
-        }
-        return Err(gateway_runtime_target_error(format!(
-            "container `{}` selected gateway target `{}` for domain `{}` but no running container in project `{}`{} publishes host port {}; gateway registration refuses to target an unrelated runtime binding",
-            policy.name,
-            route.target.as_deref().unwrap_or("<dns-only>"),
-            route.domain,
-            policy.project_name,
-            route
-                .service
-                .as_deref()
-                .map(|service| format!(" service `{service}`"))
-                .unwrap_or_default(),
-            target_port
-        )));
-    }
-    Ok(())
-}
-
 fn route_host_target(route: &RegisteredGatewayRoute) -> Option<&str> {
     route.target.as_deref().or(route.tcp_target.as_deref())
 }
@@ -2049,13 +1995,6 @@ fn row_matches_policy_project(
         })
 }
 
-fn row_publishes_host_port(row: &RunningComposeContainer, target_port: u16) -> bool {
-    row.ports.iter().any(|port| {
-        port.binding()
-            .is_ok_and(|binding| (binding.host.0..=binding.host.1).contains(&target_port))
-    })
-}
-
 fn row_matches_route_service(
     row: &RunningComposeContainer,
     route: &RegisteredGatewayRoute,
@@ -2068,22 +2007,6 @@ fn row_matches_route_service(
 
 fn gateway_route_shape_error(detail: impl std::fmt::Display) -> RunnerError {
     RunnerError::gateway_route_shape("validation", detail.to_string())
-}
-
-#[cfg(test)]
-fn parse_published_host_port_range(raw: &str) -> Result<(u16, u16), RunnerError> {
-    parse_runtime_port_binding_range(raw).map(|(host, _)| host)
-}
-
-#[cfg(test)]
-type PortRange = (u16, u16);
-
-#[cfg(test)]
-fn parse_runtime_port_binding_range(raw: &str) -> Result<(PortRange, PortRange), RunnerError> {
-    PublishedPort::from(raw)
-        .binding()
-        .map(|binding| (binding.host, binding.container))
-        .map_err(gateway_route_shape_error)
 }
 
 fn non_runtime_listener_for_port(port: u16) -> Result<Option<String>, RunnerError> {
@@ -2111,15 +2034,12 @@ fn non_runtime_listener_for_port(port: u16) -> Result<Option<String>, RunnerErro
         let full_command = pid
             .and_then(effigy_process::process_command_line)
             .unwrap_or_else(|| command.to_owned());
-        if !listener_command_looks_runtime_managed(&full_command) {
+        if !effigy_containers::policy::ports::listener_command_looks_runtime_managed(&full_command)
+        {
             return Ok(Some(command.to_owned()));
         }
     }
     Ok(None)
-}
-
-fn listener_command_looks_runtime_managed(command: &str) -> bool {
-    effigy_containers::policy::ports::listener_command_looks_runtime_managed(command)
 }
 
 #[cfg(test)]

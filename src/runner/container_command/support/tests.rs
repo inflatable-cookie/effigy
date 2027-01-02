@@ -1171,9 +1171,10 @@ fn pending_tls_exposure_is_in_the_route_status_and_emits_one_warning() {
     assert_eq!(report.success_text.matches("[warn]").count(), 1);
     assert!(report.success_text.contains("app.demo.test"));
     assert!(report.success_text.contains("effigy gateway status"));
+    assert!(report.success_text.contains("effigy gateway restart"));
     assert!(report
         .success_text
-        .contains("effigy gateway down` and `effigy gateway up"));
+        .contains("barge gateway start --replace"));
 }
 
 /// A private checkout whose runtime is a script recording every call. The

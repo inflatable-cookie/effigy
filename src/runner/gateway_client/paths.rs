@@ -11,7 +11,6 @@
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::SocketAddr as UnixSocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use barge_gateway::{Config, Mkcert, Paths};
 use serde::{Deserialize, Serialize};
@@ -128,13 +127,6 @@ const STATUS_PREFIX: &str = "/_effigy";
 /// Effigy-hosted gateway agrees with the one Barge installed.
 pub(in crate::runner) const INSTALLATION_RECEIPT: &str = "installation.json";
 
-/// Caller choices for one host configuration that are not Barge defaults.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct HostOptions {
-    /// Exit after the route table stays empty for this long. Off by default.
-    pub(crate) idle_grace: Option<Duration>,
-}
-
 /// The machine-wide gateway's paths, resolved by Barge.
 pub(crate) fn production_paths() -> Result<Paths, GatewayClientError> {
     Paths::production().map_err(|error| {
@@ -157,26 +149,23 @@ pub(crate) fn private_paths(root: &Path) -> Paths {
 pub(crate) fn host_config(
     paths: Paths,
     private_root: Option<&Path>,
-    options: HostOptions,
 ) -> Result<Config, GatewayClientError> {
     let Some(root) = private_root else {
-        return production_config(paths, options);
+        return production_config(paths);
     };
     let mut config = Config::private(root);
     config.identity = IDENTITY.to_owned();
     config.control_shutdown = true;
     config.status_prefix = Some(STATUS_PREFIX.to_owned());
-    config.idle_grace = options.idle_grace;
     Ok(config.with_issuer(private_issuer(root)?))
 }
 
-fn production_config(paths: Paths, options: HostOptions) -> Result<Config, GatewayClientError> {
+fn production_config(paths: Paths) -> Result<Config, GatewayClientError> {
     let state = paths.state.clone();
     let mut config = Config::new(paths);
     config.identity = IDENTITY.to_owned();
     config.control_shutdown = true;
     config.status_prefix = Some(STATUS_PREFIX.to_owned());
-    config.idle_grace = options.idle_grace;
     #[cfg(target_os = "macos")]
     {
         // The installed host obtains its conventional HTTP(S) descriptors from

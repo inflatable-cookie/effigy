@@ -11,8 +11,9 @@ machine-facts row of `~/.effigy/state/machine.db`:
 - `documents.routes.routes` maps each domain to its checkout, upstream and
   optional TLS, TCP alias, container ownership and managed-listener metadata.
 - The machine-facts gate serializes alias allocation, ownership checks and
-  writes. The kernel commits the payload and its endpoint claims together
-  under one generation.
+  writes. The kernel commits the payload under one advancing generation without
+  writing separate endpoint claims; existing databases that still hold claim
+  rows remain readable.
 - Reads take no mutation gate. A missing store or row means no desired routes.
   An unreadable record refuses reconciliation and preserves the live host's
   routes. Existing snapshots retain their format and unknown fields.
