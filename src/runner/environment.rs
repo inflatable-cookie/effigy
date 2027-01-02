@@ -1855,7 +1855,7 @@ mod tests {
             run_id_str
         };
 
-        let expected_hint = format!("effigy run acknowledge {run_id_str}");
+        let expected_hint = format!("effigy run stop {run_id_str}");
 
         // `container up` (`EnvRun::begin`) refuses with the exact acknowledge hint.
         let up_err = EnvRun::begin(&ctx, &env, Operation::Up, Wait::FailFast)
@@ -1890,14 +1890,16 @@ mod tests {
         let ack_json = crate::runner::run_control::run_runs(effigy_cli::RunsArgs {
             repo_override: Some(fixture.repo_root.clone()),
             output_json: true,
-            action: effigy_cli::RunsAction::Acknowledge {
+            action: effigy_cli::RunsAction::Stop {
                 run: run_id_str.clone(),
+                wait_ms: None,
+                abandon_pipe_holders: false,
             },
         })
-        .expect("effigy run acknowledge succeeds");
+        .expect("effigy run stop clears verified-dead residue");
         let parsed: serde_json::Value = serde_json::from_str(&ack_json).unwrap();
-        assert_eq!(parsed["acknowledged"], true);
-        assert_eq!(parsed["run"], run_id_str);
+        assert_eq!(parsed["stop"], "cleared-residue");
+        assert_eq!(parsed["run"]["run_id"], run_id_str);
         assert!(
             file_path.exists(),
             "the legacy compose-env file stays for manual cleanup"

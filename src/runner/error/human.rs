@@ -556,7 +556,7 @@ fn detached_activation_failed(container: Option<&str>, cause: &RunnerError) -> H
         let mut human = HumanError::new(headline)
             .explain(child.what_failed())
             .next_action(format!(
-                "Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run acknowledge {run}`"
+                "Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run stop {run}`"
             ));
         for line in child.explanation_lines() {
             human = human.explain(line);
@@ -797,7 +797,7 @@ fn predecessor_unsettled(run: &str, effects: usize, context: Option<&str>) -> Hu
             "Run {run} closed with incomplete cleanup ({effects} unresolved effect(s))."
         ))
         .next_action(format!(
-            "Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run acknowledge {run}`"
+            "Inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run stop {run}`"
         ))
         .detail("run", run)
         .detail("unresolved_effects", effects.to_string())

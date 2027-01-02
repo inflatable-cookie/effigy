@@ -1,4 +1,4 @@
-//! `effigy runs` and `effigy run status|logs|stop|release <run>`: generic run
+//! `effigy runs` and `effigy run status|logs|stop <run>`: generic run
 //! control for every run (Q-006), on the kernel run journal.
 //!
 //! A follower binds to one exact run id and reads each stream's log by byte
@@ -19,7 +19,7 @@ use effigy_cli::{RunsAction, RunsArgs};
 use effigy_kernel::custody::Stream;
 use effigy_kernel::id::RunId;
 use effigy_kernel::observe::Observed;
-use effigy_kernel::supervise::park::ParkedHolder;
+use effigy_kernel::supervise::park::{ParkedHolder, PipePolicy, ReleaseOutcome};
 use serde::Serialize;
 
 use super::command_context::resolve_active_command_context;
@@ -68,19 +68,21 @@ pub(in crate::runner) fn run_runs(args: RunsArgs) -> Result<String, RunnerError>
             },
             json,
         ),
-        RunsAction::Stop { run, wait_ms } => stop(
+        RunsAction::Stop {
+            run,
+            wait_ms,
+            abandon_pipe_holders,
+        } => stop(
             &checkout(repo_override)?,
             &run,
             wait_ms.map_or(STOP_WAIT_DEFAULT, Duration::from_millis),
+            if abandon_pipe_holders {
+                PipePolicy::AbandonEscaped
+            } else {
+                PipePolicy::RefuseEscaped
+            },
             json,
         ),
-        RunsAction::Release { run, wait_ms } => release(
-            &checkout(repo_override)?,
-            &run,
-            wait_ms.map_or(STOP_WAIT_DEFAULT, Duration::from_millis),
-            json,
-        ),
-        RunsAction::Acknowledge { run } => acknowledge(&checkout(repo_override)?, &run, json),
     }
 }
 
@@ -191,7 +193,7 @@ fn status(checkout: &Path, selector: &str, json: bool) -> Result<String, RunnerE
         lines.push(format!("holder   {}", holder.named()));
         lines.push(format!(
             "next     {}  (parked sentinel; never signals task processes)",
-            holder.release_command()
+            holder.stop_command()
         ));
     } else if record.view.state == "interrupted" {
         if record.foreground() {
@@ -207,34 +209,71 @@ fn status(checkout: &Path, selector: &str, json: bool) -> Result<String, RunnerE
                 record.task, record.view.run_id
             ));
         }
-    } else if record.summary().is_some_and(|summary| {
-        summary.phase == effigy_kernel::run::Phase::Closed
-            && summary.cleanup_complete == Some(false)
-            && !summary.acknowledged
-    }) {
+    } else if is_unacknowledged_residue(&record) {
         lines.push(format!(
-            "next     effigy run acknowledge {}  (after verifying no processes from this run remain)",
+            "next     effigy run stop {}  (after verifying no processes from this run remain)",
             record.view.run_id
         ));
     }
     Ok(lines.join("\n"))
 }
 
+fn is_unacknowledged_residue(record: &RunRecord) -> bool {
+    record.summary().is_some_and(|summary| {
+        summary.phase == effigy_kernel::run::Phase::Closed
+            && summary.cleanup_complete == Some(false)
+            && !summary.acknowledged
+    })
+}
+
 fn stop(
     checkout: &Path,
     selector: &str,
     wait: Duration,
+    policy: PipePolicy,
     json: bool,
 ) -> Result<String, RunnerError> {
-    let record = find(checkout, selector)?;
+    let record = match resolve_in(checkout, selector)? {
+        Lookup::Found(record) => *record,
+        Lookup::NotFound => {
+            if parked_holder(checkout, selector).is_some() {
+                return stop_parked(checkout, selector, None, wait, policy, json);
+            }
+            return Err(not_found(selector));
+        }
+        Lookup::Unknown(reason) => return Err(unknown(selector, &reason)),
+    };
     if record.foreground() {
-        return stop_foreground(&record, wait, json);
+        return stop_foreground(checkout, &record, wait, policy, json);
     }
     if record.is_terminal_record() {
+        if parked_holder(checkout, &record.view.run_id).is_some() {
+            return stop_parked(
+                checkout,
+                &record.view.run_id,
+                Some(&record),
+                wait,
+                policy,
+                json,
+            );
+        }
         return Err(RunnerError::task_invocation(format!(
             "run {} is settled ({}) from its foreground terminal record; there is no live owner to stop and its reported identity grants no signal",
             record.id, record.view.state
         )));
+    }
+    if parked_holder(checkout, &record.view.run_id).is_some() {
+        return stop_parked(
+            checkout,
+            &record.view.run_id,
+            Some(&record),
+            wait,
+            policy,
+            json,
+        );
+    }
+    if is_unacknowledged_residue(&record) {
+        return clear_residue(&record, json);
     }
     let started = Instant::now();
     let how = request_stop(&record)?;
@@ -271,12 +310,7 @@ fn stop(
                     wait.as_millis(),
                     record.view.run_id
                 ),
-                details_json: json_text(&RunStopPayload {
-                    schema: RUN_SCHEMA,
-                    schema_version: 1,
-                    run: RunJson::of(&record),
-                    stop: "pending",
-                }),
+                details_json: json_text(&RunStopPayload::simple(&record, "pending")),
             });
         }
         std::thread::sleep(RUN_POLL);
@@ -288,12 +322,7 @@ fn stop(
         StopStarted::Settled => "settled-interrupted",
     };
     if json {
-        return Ok(json_text(&RunStopPayload {
-            schema: RUN_SCHEMA,
-            schema_version: 1,
-            run: RunJson::of(&settled),
-            stop: how,
-        }));
+        return Ok(json_text(&RunStopPayload::simple(&settled, how)));
     }
     Ok(format!(
         "run {} is {} (stop: {how})",
@@ -301,7 +330,13 @@ fn stop(
     ))
 }
 
-fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<String, RunnerError> {
+fn stop_foreground(
+    checkout: &Path,
+    record: &RunRecord,
+    wait: Duration,
+    policy: PipePolicy,
+    json: bool,
+) -> Result<String, RunnerError> {
     // The only foreground signal target is a freshly verified live owner.
     if record.view.state == "running" {
         if !signal_owner(record) {
@@ -341,11 +376,22 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
             record.id
         ));
     }
+    if matches!(
+        record.parked_snapshot_observed(),
+        ParkedSnapshot::Present(_)
+    ) {
+        return stop_parked(
+            checkout,
+            &record.view.run_id,
+            Some(record),
+            wait,
+            policy,
+            json,
+        );
+    }
     if record.view.state != "interrupted" {
         // Nothing was verified about the owner, so nothing may be signalled and
-        // no settlement can be claimed. A parked snapshot still names the
-        // holder and the release command (effigy#1034): Unknown owner
-        // observation used to skip parked_or_unknown and omit both.
+        // no settlement can be claimed.
         return Err(parked_or_unknown(
             record,
             "foreground owner is no longer verified; no signal was sent",
@@ -357,6 +403,19 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
     // inferred success (effigy#986).
     let started = Instant::now();
     while !record.foreground_released() {
+        if matches!(
+            record.parked_snapshot_observed(),
+            ParkedSnapshot::Present(_)
+        ) {
+            return stop_parked(
+                checkout,
+                &record.view.run_id,
+                Some(record),
+                wait.saturating_sub(started.elapsed()),
+                policy,
+                json,
+            );
+        }
         if started.elapsed() >= wait {
             return Err(parked_or_unknown(
                 record,
@@ -846,53 +905,116 @@ impl StreamJson {
     }
 }
 
-/// `effigy run release <run>`: re-inventory a parked sentinel's groups and,
-/// only when they are empty, ask that sentinel to drop its gates. Never
-/// signals a task process (effigy#1034).
-fn release(
+/// Handle a parked sentinel inside `effigy run stop <run>`: re-inventory its
+/// process groups and, only when they are proven empty, clear a dead sentinel's
+/// snapshot or ask a live sentinel to drop its gates. Never signals task
+/// processes.
+fn stop_parked(
     checkout: &Path,
-    selector: &str,
+    run_id: &str,
+    record: Option<&RunRecord>,
     wait: Duration,
+    policy: PipePolicy,
     json: bool,
 ) -> Result<String, RunnerError> {
     let root = checkout_effects_root(checkout)?;
-    let run = match resolve_in(checkout, selector) {
-        Ok(Lookup::Found(record)) => record.view.run_id.clone(),
-        Ok(Lookup::NotFound) | Ok(Lookup::Unknown(_)) | Err(_) => selector.to_owned(),
-    };
-    match effigy_kernel::supervise::park::request_release(root, &run) {
-        Ok(outcome) => {
-            if effigy_kernel::supervise::park::wait_released(root, &outcome.run, wait) {
+    match effigy_kernel::supervise::park::request_release(root, run_id, policy) {
+        Ok(ReleaseOutcome::ClearedDeadSentinel {
+            run,
+            task,
+            checkout: _,
+            sentinel_pid,
+        }) => {
+            if let Some(record) = record {
+                let refreshed = match record.refresh() {
+                    Lookup::Found(now) => Some(*now),
+                    _ => None,
+                };
+                let target = refreshed.as_ref().unwrap_or(record);
+                if is_unacknowledged_residue(target) {
+                    return clear_residue(target, json);
+                }
                 if json {
-                    return Ok(json_text(&ReleasedPayload {
+                    return Ok(json_text(&RunStopPayload::simple(
+                        target,
+                        "cleared-dead-sentinel",
+                    )));
+                }
+            } else if json {
+                return Ok(json_text(&ParkedStopPayload {
+                    schema: RUN_SCHEMA,
+                    schema_version: 1,
+                    run: ParkedRunJson {
+                        run_id: &run,
+                        task: &task,
+                        state: "cleared",
+                    },
+                    stop: "cleared-dead-sentinel",
+                    sentinel_pid,
+                    abandoned_pipe_holders: None,
+                }));
+            }
+            Ok(format!(
+                "run {run} cleared (task {task}, dead sentinel pid {sentinel_pid}); stale parked snapshot removed"
+            ))
+        }
+        Ok(ReleaseOutcome::Requested {
+            run,
+            task,
+            checkout: holder_checkout,
+            sentinel_pid,
+            abandoned_pipe_holders,
+        }) => {
+            if effigy_kernel::supervise::park::wait_released(root, &run, wait) {
+                if let Some(record) = record {
+                    let refreshed = match record.refresh() {
+                        Lookup::Found(now) => Some(*now),
+                        _ => None,
+                    };
+                    let target = refreshed.as_ref().unwrap_or(record);
+                    if is_unacknowledged_residue(target) {
+                        return clear_residue(target, json);
+                    }
+                    if json {
+                        return Ok(json_text(&RunStopPayload {
+                            schema: RUN_SCHEMA,
+                            schema_version: 1,
+                            run: RunJson::of(target),
+                            stop: "released-parked",
+                            abandoned_pipe_holders: abandoned_pipe_holders.then_some(true),
+                            acknowledged_at_epoch_ms: None,
+                            legacy_interpolation_notice: None,
+                        }));
+                    }
+                } else if json {
+                    return Ok(json_text(&ParkedStopPayload {
                         schema: RUN_SCHEMA,
                         schema_version: 1,
-                        run: &outcome.run,
-                        task: &outcome.task,
-                        checkout: &outcome.checkout,
-                        sentinel_pid: outcome.sentinel_pid,
-                        release: "released",
+                        run: ParkedRunJson {
+                            run_id: &run,
+                            task: &task,
+                            state: "released",
+                        },
+                        stop: "released-parked",
+                        sentinel_pid,
+                        abandoned_pipe_holders: abandoned_pipe_holders.then_some(true),
                     }));
                 }
                 return Ok(format!(
-                    "run {} released (task {}, sentinel pid {}); custody dropped",
-                    outcome.run, outcome.task, outcome.sentinel_pid
+                    "run {run} released (task {task}, sentinel pid {sentinel_pid}); custody dropped"
                 ));
             }
-            let holder = parked_holder(checkout, &outcome.run);
+            let holder = parked_holder(checkout, &run);
             let named = holder
                 .as_ref()
                 .map(|holder| holder.named())
                 .unwrap_or_else(|| {
-                    format!(
-                        "run {} sentinel pid {} still holds the gate",
-                        outcome.run, outcome.sentinel_pid
-                    )
+                    format!("run {run} sentinel pid {sentinel_pid} still holds the gate")
                 });
             let command = holder
                 .as_ref()
-                .map(effigy_kernel::supervise::park::ParkedHolder::release_command)
-                .unwrap_or_else(|| format!("effigy run release {}", outcome.run));
+                .map(ParkedHolder::stop_command)
+                .unwrap_or_else(|| format!("effigy run stop {run}"));
             Err(RunnerError::RunControl {
                 code: 1,
                 detail: format!(
@@ -900,16 +1022,16 @@ fn release(
                      that sentinel to drop its gates, or retry `{command}`. An older sentinel \
                      that never wrote a parked snapshot cannot handle the request"
                 ),
-                details_json: json_text(&ReleaseRequestedPayload {
+                details_json: json_text(&ParkedPendingPayload {
                     schema: RUN_SCHEMA,
                     schema_version: 1,
-                    run: &outcome.run,
-                    task: &outcome.task,
-                    checkout: &outcome.checkout,
-                    sentinel_pid: outcome.sentinel_pid,
-                    release: "requested",
+                    run: &run,
+                    task: &task,
+                    checkout: &holder_checkout,
+                    sentinel_pid,
+                    stop: "pending",
                     holder: holder.as_ref().map(HolderView::of),
-                    release_command: &command,
+                    stop_command: &command,
                 }),
             })
         }
@@ -917,27 +1039,27 @@ fn release(
     }
 }
 
-/// `effigy run acknowledge <run>`: verify a `closed` + `incomplete` run has no
-/// live recorded processes or process groups and record `runs.residue_ack`.
-fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, RunnerError> {
-    let record = find(checkout, selector)?;
-    let outcome = acknowledge_run(&record)?;
+/// Clear verified-dead `closed` + `incomplete` residue on a durable run inside
+/// `effigy run stop <run>` by recording `runs.residue_ack`. Never signals.
+fn clear_residue(record: &RunRecord, json: bool) -> Result<String, RunnerError> {
+    let outcome = acknowledge_run(record)?;
     let legacy_notice = outcome.legacy_interpolation_recorded.then_some(
         "the journal records retired Compose interpolation; run `effigy doctor` for manual cleanup instructions",
     );
+    let refreshed = match record.refresh() {
+        Lookup::Found(now) => Some(*now),
+        _ => None,
+    };
+    let target = refreshed.as_ref().unwrap_or(record);
     if json {
-        return Ok(json_text(&AcknowledgedPayload {
+        return Ok(json_text(&RunStopPayload {
             schema: RUN_SCHEMA,
             schema_version: 1,
-            run: outcome.run.to_string(),
-            task: &record.task,
-            acknowledged: true,
-            acknowledged_at_epoch_ms: outcome.acknowledged_at_ms,
-            removed_interpolation_files: [],
-            skipped_interpolation_files: legacy_notice
-                .map(|reason| SkippedCleanupView { path: None, reason })
-                .into_iter()
-                .collect(),
+            run: RunJson::of(target),
+            stop: "cleared-residue",
+            abandoned_pipe_holders: None,
+            acknowledged_at_epoch_ms: Some(outcome.acknowledged_at_ms),
+            legacy_interpolation_notice: legacy_notice,
         }));
     }
     let task_note = if record.task.is_empty() {
@@ -945,7 +1067,10 @@ fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, Ru
     } else {
         format!(" (task {})", record.task)
     };
-    let mut text = format!("run {}{} residue acknowledged", outcome.run, task_note);
+    let mut text = format!(
+        "run {}{} residue cleared (stop: cleared-residue)",
+        outcome.run, task_note
+    );
     if let Some(notice) = legacy_notice {
         text.push_str(&format!("\nwarning: {notice}"));
     }
@@ -996,15 +1121,15 @@ fn retained_custody_note(
         ParkedSnapshot::Absent => (
             "absent",
             format!(
-                "no parked snapshot was found, so `effigy run release {run}` applies only \
-                 once the sentinel has parked and published one"
+                "no parked snapshot was found, so parked release via `effigy run stop {run}` \
+                 applies only once the sentinel has parked and published one"
             ),
         ),
         ParkedSnapshot::Unreadable(error) => (
             "unreadable",
             format!(
-                "the parked snapshot could not be read ({error}), so `effigy run release \
-                 {run}` may apply if the sentinel has parked"
+                "the parked snapshot could not be read ({error}), so parked release via \
+                 `effigy run stop {run}` may apply if the sentinel has parked"
             ),
         ),
     };
@@ -1036,9 +1161,9 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
             code: 1,
             detail: format!(
                 "run `{run}`: outcome unknown, because runtime evidence cannot be verified ({reason}). \
-                 Holder: {}. No signal was sent. Release with `{}`",
+                 Holder: {}. No signal was sent. Recheck or release with `{}`",
                 holder.named(),
-                holder.release_command()
+                holder.stop_command()
             ),
             details_json: json_text(&UnknownHolderPayload {
                 schema: RUN_SCHEMA,
@@ -1047,7 +1172,7 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
                 state: "unknown",
                 reason,
                 holder: HolderView::of(holder),
-                release_command: holder.release_command(),
+                stop_command: holder.stop_command(),
             }),
         };
     }
@@ -1087,10 +1212,10 @@ fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -
                 "run `{run}`: outcome unknown, because runtime evidence cannot be verified ({reason}). \
                  The stop signal was delivered to the verified foreground owner, but custody has not \
                  released its gate within {} ms; recheck cancellation with `effigy run status {run}`. \
-                 Holder: {}. Release with `{}`",
+                 Holder: {}. Recheck or release with `{}`",
                 wait.as_millis(),
                 holder.named(),
-                holder.release_command()
+                holder.stop_command()
             ),
             details_json: json_text(&UnknownHolderPayload {
                 schema: RUN_SCHEMA,
@@ -1099,7 +1224,7 @@ fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -
                 state: "unknown",
                 reason,
                 holder: HolderView::of(holder),
-                release_command: holder.release_command(),
+                stop_command: holder.stop_command(),
             }),
         };
     }
@@ -1266,6 +1391,26 @@ struct RunStopPayload<'a> {
     schema_version: u8,
     run: RunJson<'a>,
     stop: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abandoned_pipe_holders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acknowledged_at_epoch_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_interpolation_notice: Option<&'static str>,
+}
+
+impl<'a> RunStopPayload<'a> {
+    fn simple(record: &'a RunRecord, stop: &'static str) -> Self {
+        Self {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: RunJson::of(record),
+            stop,
+            abandoned_pipe_holders: None,
+            acknowledged_at_epoch_ms: None,
+            legacy_interpolation_notice: None,
+        }
+    }
 }
 
 /// A foreground run settled by its sentinel, which may not have recorded an outcome.
@@ -1328,30 +1473,37 @@ struct LogsPayload<'a> {
 }
 
 #[derive(Serialize)]
-struct ReleasedPayload<'a> {
-    schema: &'static str,
-    schema_version: u8,
-    run: &'a str,
+struct ParkedRunJson<'a> {
+    run_id: &'a str,
     task: &'a str,
-    checkout: &'a str,
-    sentinel_pid: u32,
-    release: &'static str,
+    state: &'static str,
 }
 
 #[derive(Serialize)]
-struct ReleaseRequestedPayload<'a> {
+struct ParkedStopPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: ParkedRunJson<'a>,
+    stop: &'static str,
+    sentinel_pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abandoned_pipe_holders: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ParkedPendingPayload<'a> {
     schema: &'static str,
     schema_version: u8,
     run: &'a str,
     task: &'a str,
     checkout: &'a str,
     sentinel_pid: u32,
-    release: &'static str,
+    stop: &'static str,
     holder: Option<HolderView<'a>>,
-    release_command: &'a str,
+    stop_command: &'a str,
 }
 
-/// The parked holder a release or an unknown outcome names.
+/// The parked holder a pending release or an unknown outcome names.
 #[derive(Serialize)]
 struct HolderView<'a> {
     run: &'a str,
@@ -1373,24 +1525,6 @@ impl<'a> HolderView<'a> {
             state: &holder.state,
         }
     }
-}
-
-#[derive(Serialize)]
-struct AcknowledgedPayload<'a> {
-    schema: &'static str,
-    schema_version: u8,
-    run: String,
-    task: &'a str,
-    acknowledged: bool,
-    acknowledged_at_epoch_ms: i64,
-    removed_interpolation_files: [&'static str; 0],
-    skipped_interpolation_files: Vec<SkippedCleanupView>,
-}
-
-#[derive(Serialize)]
-struct SkippedCleanupView {
-    path: Option<&'static str>,
-    reason: &'static str,
 }
 
 /// Retained foreground custody for an unknown outcome with no readable
@@ -1438,7 +1572,7 @@ struct UnknownHolderPayload<'a> {
     state: &'static str,
     reason: &'a str,
     holder: HolderView<'a>,
-    release_command: String,
+    stop_command: String,
 }
 
 #[derive(Serialize)]

@@ -547,7 +547,7 @@ fn workspace_ownership_finding(
 }
 
 /// Name every parked sentinel in this checkout: run, task, PIDs, path, state,
-/// and the exact `effigy run release` command (effigy#1034).
+/// and the exact `effigy run stop` command (effigy#1034).
 fn append_parked_sentinel_diagnostics(
     resolved_root: &Path,
     diagnostics: &mut DoctorRuntimeDiagnostics,
@@ -567,9 +567,9 @@ fn append_parked_sentinel_diagnostics(
             evidence: holder.named(),
             remediation: format!(
                 "Re-inventory that run's process group and, only if it is empty, `{}`. \
-                 The command never signals task processes. An older sentinel that never \
-                 wrote a parked snapshot cannot handle the request",
-                holder.release_command()
+                 The command never signals task processes for a parked run. An older sentinel \
+                 that never wrote a parked snapshot cannot handle the request",
+                holder.stop_command()
             ),
             fixable: false,
         });
@@ -933,6 +933,8 @@ mod tests {
             checkout: root.display().to_string(),
             pgids: Vec::new(),
             state: "parked".into(),
+            sentinel_identity: None,
+            pipe_held: None,
         };
         effigy_kernel::supervise::park::write_snapshot(&state, &holder).expect("snapshot");
         let diagnostics = crate::contract_test_support::with_private_effigy_home(|| {
@@ -955,7 +957,7 @@ mod tests {
         );
         assert!(finding
             .remediation
-            .contains("effigy run release parkedfixture000000000001"));
+            .contains("effigy run stop parkedfixture000000000001"));
         assert!(!finding.fixable);
     }
 

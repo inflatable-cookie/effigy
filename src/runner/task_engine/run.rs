@@ -1392,9 +1392,9 @@ fn conflict(
     let parked = holder_run
         .as_deref()
         .and_then(|run| parked_holder(&target.root, run));
-    let release_command = parked
+    let parked_stop_command = parked
         .as_ref()
-        .map(effigy_kernel::supervise::park::ParkedHolder::release_command);
+        .map(effigy_kernel::supervise::park::ParkedHolder::stop_command);
     let attached_to_terminal = diag.as_ref().is_some_and(|diag| diag.foreground.is_some());
     // A foreground holder whose recorded owner is verifiably gone is not a
     // running invocation: its surviving sentinel holds the lock only while it
@@ -1462,11 +1462,11 @@ fn conflict(
     };
     let stop_text = match (
         stop_command.as_deref(),
-        release_command.as_deref(),
+        parked_stop_command.as_deref(),
         attached_to_terminal,
     ) {
-        (_, Some(release), _) => format!(
-            "release the parked sentinel with `{release}` after proving its process group is empty \
+        (_, Some(parked_stop), _) => format!(
+            "release the parked sentinel with `{parked_stop}` after proving its process group is empty \
              (it never signals task processes)"
         ),
         (Some(stop), None, true) if owner_gone => format!(
@@ -1524,13 +1524,13 @@ fn conflict(
             Some(started.elapsed().as_millis() as u64)
         }),
         "status_command": status_command,
-        "release_command": release_command,
+        "stop_command": parked_stop_command.as_deref().or(stop_command.as_deref()),
         "next": status_command
             .iter()
             .map(|command| format!("inspect the live run with `{command}`"))
             .chain(wait_flag.iter().map(|flag| format!("wait for it with `{flag}`")))
-            .chain(release_command.iter().map(|release| format!("release the parked sentinel with `{release}`")))
-            .chain(stop_command.iter().filter(|_| release_command.is_none()).map(|stop| format!("stop it with `{stop}`")))
+            .chain(parked_stop_command.iter().map(|parked_stop| format!("release the parked sentinel with `{parked_stop}`")))
+            .chain(stop_command.iter().filter(|_| parked_stop_command.is_none()).map(|stop| format!("stop it with `{stop}`")))
             .collect::<Vec<_>>(),
     })
     .to_string();

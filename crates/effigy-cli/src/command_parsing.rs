@@ -1326,6 +1326,7 @@ where
     let mut stdout_offset = 0;
     let mut stderr_offset = 0;
     let mut wait_ms = None;
+    let mut abandon_pipe_holders = false;
     let action = action.as_deref();
     if matches!(action, Some("--help" | "-h")) {
         return Ok(Command::Help(HelpTopic::Runs));
@@ -1335,6 +1336,19 @@ where
             "`effigy run prepare` was retired in v0.16: runs need no preparation step, and \
              strict persistence, its terminal ring and gate pre-creation are gone; remove the call"
                 .to_owned(),
+        ));
+    }
+    if action == Some("release") {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy run release` was removed; use `effigy run stop <run>` (add \
+             `--abandon-pipe-holders` only to abandon an escaped process that still holds the \
+             run's pipe)"
+                .to_owned(),
+        ));
+    }
+    if action == Some("acknowledge") {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy run acknowledge` was removed; use `effigy run stop <run>`".to_owned(),
         ));
     }
     let number = |flag: &str, value: String| {
@@ -1373,7 +1387,7 @@ where
                     stderr_offset = value;
                 }
             }
-            (Some("stop") | Some("release"), "--wait-ms") => {
+            (Some("stop"), "--wait-ms") => {
                 let value = next_required_value(
                     &mut args,
                     CliParseError::MissingFlagValue {
@@ -1382,6 +1396,7 @@ where
                 )?;
                 wait_ms = Some(number(flag, value)?);
             }
+            (Some("stop"), "--abandon-pipe-holders") => abandon_pipe_holders = true,
             (Some(_), _) if !flag.starts_with('-') && run.is_none() => run = Some(arg),
             _ => return Err(unknown_argument(flag)),
         }
@@ -1411,17 +1426,11 @@ where
         Some("stop") => RunsAction::Stop {
             run: required(run)?,
             wait_ms,
-        },
-        Some("release") => RunsAction::Release {
-            run: required(run)?,
-            wait_ms,
-        },
-        Some("acknowledge") => RunsAction::Acknowledge {
-            run: required(run)?,
+            abandon_pipe_holders,
         },
         Some(other) => {
             return Err(CliParseError::InvalidArguments(format!(
-                "`effigy run` supports `status`, `logs`, `stop`, `release` or `acknowledge`, not `{other}`"
+                "`effigy run` supports `status`, `logs` or `stop`, not `{other}`"
             )))
         }
     };
