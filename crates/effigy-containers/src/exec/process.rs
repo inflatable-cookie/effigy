@@ -1594,6 +1594,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_terminates_background_descendants() {
+        use effigy_kernel::ident::ProcessState;
+        use effigy_kernel::observe::Observed;
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
         use std::fs;
@@ -1601,8 +1603,24 @@ mod tests {
         let fixture = tempfile::tempdir().expect("fresh descendant fixture");
         let root = fixture.path();
         let pid_file = root.join("descendant.pid");
+        // The descendant installs its TERM handler before publishing its pid,
+        // so the deadline can only expire once a signal after readiness will
+        // make it exit promptly. A shell sitting in a foreground sleep defers
+        // its trap until that sleep ends, racing the timeout signal.
+        let descendant_script = root.join("descendant.py");
+        fs::write(
+            &descendant_script,
+            r#"import os, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+with open(sys.argv[1], "w") as pid_file:
+    pid_file.write(str(os.getpid()))
+time.sleep(5)
+"#,
+        )
+        .expect("write descendant script");
         let script = format!(
-            "/bin/sh -c 'echo $$ > \"{}\"; trap \"exit 0\" TERM; /bin/sleep 5' & wait",
+            "/bin/sh -c 'python3 \"{}\" \"{}\" & wait'",
+            descendant_script.display(),
             pid_file.display()
         );
 
@@ -1663,17 +1681,24 @@ mod tests {
             .trim()
             .parse::<i32>()
             .expect("pid");
-        // The descendant is already signalled when the capture returns; the
-        // bound only stops a wait for a process that never goes, so it keeps
-        // its 150ms floor on a quiet host and stretches with measured load
-        // rather than letting the scheduler decide the proof (effigy#998).
+        let descendant_pid =
+            u32::try_from(descendant_pid).expect("descendant pid is a positive process id");
+        // The descendant is already signalled when the capture returns. A
+        // finished process still waiting for the system to clear it (a zombie)
+        // is gone; one that can still run is not. The bound only stops a wait
+        // for a descendant that never goes, so it keeps its 150ms floor on a
+        // quiet host and stretches with measured load rather than letting the
+        // scheduler decide the proof (effigy#998).
         let gone_bound =
             Instant::now() + effigy_test_support::load_scaled_guard(Duration::from_millis(150));
-        while kill(Pid::from_raw(descendant_pid), None).is_ok() {
-            assert!(
-                Instant::now() < gone_bound,
-                "expected descendant pid {descendant_pid} to be gone"
-            );
+        loop {
+            match effigy_kernel::ident::process_state(descendant_pid) {
+                Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _) => break,
+                state => assert!(
+                    Instant::now() < gone_bound,
+                    "expected descendant pid {descendant_pid} to be gone; last observation: {state:?}"
+                ),
+            }
             thread::sleep(Duration::from_millis(5));
         }
     }
