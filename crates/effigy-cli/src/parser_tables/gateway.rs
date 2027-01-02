@@ -28,44 +28,18 @@ fn private_all() -> GatewayPrivateArgs {
 fn parse_gateway_argv_parses() {
     use GatewaySubcommand as Sub;
 
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
+        ("gateway status --json", gw(Sub::Status, None, true)),
+        ("gateway up", gw(Sub::Up, None, false)),
+        ("gateway down", gw(Sub::Down, None, false)),
+        ("gateway restart --json", gw(Sub::Restart, None, true)),
+        ("gateway setup-tls --json", gw(Sub::SetupTls, None, true)),
         (
-            &["gateway", "status", "--json"],
-            gw(Sub::Status, None, true),
-        ),
-        (&["gateway", "up"], gw(Sub::Up, None, false)),
-        (&["gateway", "down"], gw(Sub::Down, None, false)),
-        (
-            &["gateway", "restart", "--json"],
-            gw(Sub::Restart, None, true),
-        ),
-        (
-            &["gateway", "setup-tls", "--json"],
-            gw(Sub::SetupTls, None, true),
-        ),
-        (
-            &[
-                "gateway",
-                "up",
-                "--private-state-root",
-                "/tmp/private-gateway",
-                "--dns-addr",
-                "127.0.0.1:0",
-                "--proxy-addr",
-                "127.0.0.1:0",
-                "--https-addr",
-                "127.0.0.1:0",
-                "--json",
-            ],
+            "gateway up --private-state-root /tmp/private-gateway --dns-addr 127.0.0.1:0 --proxy-addr 127.0.0.1:0 --https-addr 127.0.0.1:0 --json",
             gw(Sub::Up, Some(private_all()), true),
         ),
         (
-            &[
-                "gateway",
-                "setup-tls",
-                "--private-state-root",
-                "/tmp/private-gateway",
-            ],
+            "gateway setup-tls --private-state-root /tmp/private-gateway",
             gw(
                 Sub::SetupTls,
                 Some(GatewayPrivateArgs {
@@ -78,85 +52,34 @@ fn parse_gateway_argv_parses() {
             ),
         ),
         (
-            &[
-                "gateway",
-                "restart",
-                "--private-state-root",
-                "/tmp/private-gateway",
-                "--dns-addr",
-                "127.0.0.1:0",
-                "--proxy-addr",
-                "127.0.0.1:0",
-                "--https-addr",
-                "127.0.0.1:0",
-                "--json",
-            ],
+            "gateway restart --private-state-root /tmp/private-gateway --dns-addr 127.0.0.1:0 --proxy-addr 127.0.0.1:0 --https-addr 127.0.0.1:0 --json",
             gw(Sub::Restart, Some(private_all()), true),
         ),
         (
-            &[
-                "gateway",
-                "setup",
-                "--suffix",
-                "dev.cumberland.co.uk",
-                "--json",
-            ],
-            gw(
-                Sub::Setup {
-                    suffixes: vec!["dev.cumberland.co.uk".into()],
-                    remove: false,
-                },
-                None,
-                true,
-            ),
+            "gateway setup --suffix dev.cumberland.co.uk --json",
+            gw(Sub::Setup { suffixes: vec!["dev.cumberland.co.uk".into()], remove: false }, None, true),
         ),
         (
-            &["gateway", "setup", "--remove"],
-            gw(
-                Sub::Setup {
-                    suffixes: Vec::new(),
-                    remove: true,
-                },
-                None,
-                false,
-            ),
+            "gateway setup --remove",
+            gw(Sub::Setup { suffixes: Vec::new(), remove: true }, None, false),
         ),
-        (
-            &["__gateway-run"],
-            Command::InternalGateway(InternalGatewayArgs { private: None }),
-        ),
-        (
-            &["__gateway-user-run"],
-            super::task("__gateway-user-run", &[]),
-        ),
-    ];
-    super::assert_rows(cases);
+        ("__gateway-run", Command::InternalGateway(InternalGatewayArgs { private: None })),
+        ("__gateway-user-run", super::task("__gateway-user-run", &[])),
+    ]);
 }
 
 #[test]
 fn parse_gateway_argv_refuses() {
-    super::assert_err_contains(&[
+    super::assert_cmd_err_contains(&[
         (
-            &["gateway", "up", "--dns-addr", "127.0.0.1:0"],
+            "gateway up --dns-addr 127.0.0.1:0",
             &["require `--private-state-root`"],
         ),
         (
-            &[
-                "gateway",
-                "setup",
-                "--remove",
-                "--private-state-root",
-                "/unused",
-            ],
+            "gateway setup --remove --private-state-root /unused",
             &["--private-state-root"],
         ),
-        (
-            &["__gateway-run", "--idle-grace-secs", "30"],
-            &["--idle-grace-secs"],
-        ),
-        (
-            &["__gateway-run", "--listener-handoff"],
-            &["--listener-handoff"],
-        ),
+        ("__gateway-run --idle-grace-secs 30", &["--idle-grace-secs"]),
+        ("__gateway-run --listener-handoff", &["--listener-handoff"]),
     ]);
 }

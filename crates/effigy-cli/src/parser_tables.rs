@@ -36,6 +36,13 @@ pub(super) fn assert_rows(rows: &[(&[&str], Command)]) {
     }
 }
 
+pub(super) fn assert_cmd_rows(rows: &[(&str, Command)]) {
+    for (line, expected) in rows {
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(parse(&argv), *expected, "`{line}`");
+    }
+}
+
 pub(super) fn assert_err_contains(rows: &[(&[&str], &[&str])]) {
     for (argv, needles) in rows {
         let message = parse_err(argv);
@@ -48,9 +55,23 @@ pub(super) fn assert_err_contains(rows: &[(&[&str], &[&str])]) {
     }
 }
 
-pub(super) fn assert_err_eq(rows: &[(&[&str], &str)]) {
-    for (argv, expected) in rows {
-        assert_eq!(parse_err(argv), *expected, "{argv:?}");
+pub(super) fn assert_cmd_err_contains(rows: &[(&str, &[&str])]) {
+    for (line, needles) in rows {
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let message = parse_err(&argv);
+        for needle in *needles {
+            assert!(
+                message.contains(needle),
+                "`{line}`: expected `{needle}` in `{message}`"
+            );
+        }
+    }
+}
+
+pub(super) fn assert_cmd_err_eq(rows: &[(&str, &str)]) {
+    for (line, expected) in rows {
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(parse_err(&argv), *expected, "`{line}`");
     }
 }
 

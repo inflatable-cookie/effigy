@@ -33,24 +33,11 @@ fn help_and_flag_argv_parses() {
             ..super::doctor()
         })
     };
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
+        ("--repo /tmp/workspace doctor", doc("/tmp/workspace")),
+        ("--repo /tmp/global doctor --repo /tmp/local", doc("/tmp/local")),
         (
-            &["--repo", "/tmp/workspace", "doctor"],
-            doc("/tmp/workspace"),
-        ),
-        (
-            &["--repo", "/tmp/global", "doctor", "--repo", "/tmp/local"],
-            doc("/tmp/local"),
-        ),
-        (
-            &[
-                "--repo",
-                "/tmp/workspace",
-                "--json",
-                "tasks",
-                "status",
-                "api/dev",
-            ],
+            "--repo /tmp/workspace --json tasks status api/dev",
             Command::Tasks(TasksArgs {
                 repo_override: Some("/tmp/workspace".into()),
                 status_selector: Some("api/dev".into()),
@@ -58,18 +45,10 @@ fn help_and_flag_argv_parses() {
                 ..TasksArgs::default()
             }),
         ),
-        (&["--version"], Command::Version),
-        (&["version"], Command::Version),
+        ("--version", Command::Version),
+        ("version", Command::Version),
         (
-            &[
-                "--repo",
-                "/tmp/workspace",
-                "--verbose-root",
-                "--env-schema",
-                "config/env.schema.toml",
-                "snapshot",
-                "--plan",
-            ],
+            "--repo /tmp/workspace --verbose-root --env-schema config/env.schema.toml snapshot --plan",
             super::task_with(
                 "snapshot",
                 &["--plan"],
@@ -82,14 +61,7 @@ fn help_and_flag_argv_parses() {
             ),
         ),
         (
-            &[
-                "--repo",
-                "/tmp/global",
-                "snapshot",
-                "--",
-                "--repo",
-                "/tmp/task",
-            ],
+            "--repo /tmp/global snapshot -- --repo /tmp/task",
             super::task_with(
                 "snapshot",
                 &["--", "--repo", "/tmp/task"],
@@ -100,7 +72,7 @@ fn help_and_flag_argv_parses() {
             ),
         ),
         (
-            &["--run-id", "ci-1234", "--json", "heavy-check"],
+            "--run-id ci-1234 --json heavy-check",
             super::task_with(
                 "heavy-check",
                 &[],
@@ -112,7 +84,7 @@ fn help_and_flag_argv_parses() {
             ),
         ),
         (
-            &["--run-id", "ci-1234", "test", "--", "--no-fail-fast"],
+            "--run-id ci-1234 test -- --no-fail-fast",
             super::task_with(
                 "test",
                 &["--", "--no-fail-fast"],
@@ -122,27 +94,9 @@ fn help_and_flag_argv_parses() {
                 },
             ),
         ),
+        ("runs --all", runs(RunsAction::List { limit: 20, all: true }, false)),
         (
-            &["runs", "--all"],
-            runs(
-                RunsAction::List {
-                    limit: 20,
-                    all: true,
-                },
-                false,
-            ),
-        ),
-        (
-            &[
-                "run",
-                "logs",
-                "ci-1234",
-                "--follow",
-                "--stdout-offset",
-                "10",
-                "--stderr-offset",
-                "3",
-            ],
+            "run logs ci-1234 --follow --stdout-offset 10 --stderr-offset 3",
             runs(
                 RunsAction::Logs {
                     run: "ci-1234".into(),
@@ -153,57 +107,24 @@ fn help_and_flag_argv_parses() {
                 false,
             ),
         ),
-        (
-            &["run", "stop", "ci-1234", "--wait-ms", "500"],
-            runs(
-                RunsAction::Stop {
-                    run: "ci-1234".into(),
-                    wait_ms: Some(500),
-                },
-                false,
-            ),
-        ),
-        (
-            &["run", "release", "ci-1234", "--wait-ms", "250"],
-            runs(
-                RunsAction::Release {
-                    run: "ci-1234".into(),
-                    wait_ms: Some(250),
-                },
-                false,
-            ),
-        ),
-        (
-            &["run", "acknowledge", "ci-1234", "--json"],
-            runs(
-                RunsAction::Acknowledge {
-                    run: "ci-1234".into(),
-                },
-                true,
-            ),
-        ),
-        (&["run"], Command::Help(HelpTopic::Runs)),
-        (&["run", "--help"], Command::Help(HelpTopic::Runs)),
-        (
-            &["--repo", "/tmp/workspace", "doctor", "--help"],
-            Command::Help(HelpTopic::Doctor),
-        ),
-        (
-            &["catalogue", "--help"],
-            super::task("catalogue", &["--help"]),
-        ),
-        (&["migrate", "--help"], super::task("migrate", &["--help"])),
-        (&[], Command::Help(HelpTopic::General)),
-        (&["help"], Command::Help(HelpTopic::General)),
-        (&["help", "--help"], Command::Help(HelpTopic::General)),
-        (&["--help"], Command::Help(HelpTopic::General)),
-        (&["config", "--help"], super::task("config", &["--help"])),
-        (&["help", "config"], super::task("config", &["--help"])),
-        (&["scan", "--help"], super::task("scan", &["--help"])),
-        (&["help", "scan"], super::task("scan", &["--help"])),
-        (&["repo", "docs"], super::task("repo", &["docs"])),
-    ];
-    super::assert_rows(cases);
+        ("run stop ci-1234 --wait-ms 500", runs(RunsAction::Stop { run: "ci-1234".into(), wait_ms: Some(500) }, false)),
+        ("run release ci-1234 --wait-ms 250", runs(RunsAction::Release { run: "ci-1234".into(), wait_ms: Some(250) }, false)),
+        ("run acknowledge ci-1234 --json", runs(RunsAction::Acknowledge { run: "ci-1234".into() }, true)),
+        ("run", Command::Help(HelpTopic::Runs)),
+        ("run --help", Command::Help(HelpTopic::Runs)),
+        ("--repo /tmp/workspace doctor --help", Command::Help(HelpTopic::Doctor)),
+        ("catalogue --help", super::task("catalogue", &["--help"])),
+        ("migrate --help", super::task("migrate", &["--help"])),
+        ("", Command::Help(HelpTopic::General)),
+        ("help", Command::Help(HelpTopic::General)),
+        ("help --help", Command::Help(HelpTopic::General)),
+        ("--help", Command::Help(HelpTopic::General)),
+        ("config --help", super::task("config", &["--help"])),
+        ("help config", super::task("config", &["--help"])),
+        ("scan --help", super::task("scan", &["--help"])),
+        ("help scan", super::task("scan", &["--help"])),
+        ("repo docs", super::task("repo", &["docs"])),
+    ]);
 }
 
 #[test]
@@ -231,19 +152,16 @@ fn help_and_flag_dynamic_groups_and_builtins() {
 
 #[test]
 fn help_and_flag_argv_refuses() {
-    super::assert_err_eq(&[
-        (&["--json-envelope"], "unknown argument: --json-envelope"),
-        (
-            &["--verbose-root", "doctor"],
-            "unknown argument: --verbose-root",
-        ),
+    super::assert_cmd_err_eq(&[
+        ("--json-envelope", "unknown argument: --json-envelope"),
+        ("--verbose-root doctor", "unknown argument: --verbose-root"),
     ]);
-    super::assert_err_contains(&[
-        (&["--run-id", "ci-1234", "doctor"], &["--run-id"]),
-        (&["run", "status"], &["run"]),
-        (&["help", "repo", "docs"], &["accepts one topic"]),
+    super::assert_cmd_err_contains(&[
+        ("--run-id ci-1234 doctor", &["--run-id"]),
+        ("run status", &["run"]),
+        ("help repo docs", &["accepts one topic"]),
         (
-            &["help", "not-a-topic"],
+            "help not-a-topic",
             &[
                 "unknown help topic `not-a-topic`",
                 "effigy help <group>",

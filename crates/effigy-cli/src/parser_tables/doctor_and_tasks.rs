@@ -2,9 +2,9 @@ use crate::{Command, DoctorArgs, TaskInvocation, TasksArgs};
 
 #[test]
 fn doctor_and_tasks_argv_parses() {
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &["doctor", "--repo", "/tmp/repo", "--fix", "--json"],
+            "doctor --repo /tmp/repo --fix --json",
             Command::Doctor(DoctorArgs {
                 repo_override: Some("/tmp/repo".into()),
                 output_json: true,
@@ -13,14 +13,14 @@ fn doctor_and_tasks_argv_parses() {
             }),
         ),
         (
-            &["doctor", "--verbose"],
+            "doctor --verbose",
             Command::Doctor(DoctorArgs {
                 verbose: true,
                 ..super::doctor()
             }),
         ),
         (
-            &["doctor", "catalog_a/build", "--", "--watch"],
+            "doctor catalog_a/build -- --watch",
             Command::Doctor(DoctorArgs {
                 explain: Some(TaskInvocation {
                     options: None,
@@ -31,7 +31,7 @@ fn doctor_and_tasks_argv_parses() {
             }),
         ),
         (
-            &["doctor", "--deep", "--catalog", "api"],
+            "doctor --deep --catalog api",
             Command::Doctor(DoctorArgs {
                 deep: true,
                 catalog: Some("api".into()),
@@ -39,7 +39,7 @@ fn doctor_and_tasks_argv_parses() {
             }),
         ),
         (
-            &["tasks", "--repo", "/tmp/repo", "--task", "db:reset"],
+            "tasks --repo /tmp/repo --task db:reset",
             Command::Tasks(TasksArgs {
                 repo_override: Some("/tmp/repo".into()),
                 task_name: Some("db:reset".into()),
@@ -47,14 +47,14 @@ fn doctor_and_tasks_argv_parses() {
             }),
         ),
         (
-            &["tasks", "--json"],
+            "tasks --json",
             Command::Tasks(TasksArgs {
                 output_json: true,
                 ..TasksArgs::default()
             }),
         ),
         (
-            &["tasks", "status", "catalog_a/api", "--json"],
+            "tasks status catalog_a/api --json",
             Command::Tasks(TasksArgs {
                 status_selector: Some("catalog_a/api".into()),
                 output_json: true,
@@ -62,32 +62,25 @@ fn doctor_and_tasks_argv_parses() {
             }),
         ),
         (
-            &["tasks", "status", "--all", "--json"],
+            "tasks status --all --json",
             Command::Tasks(TasksArgs {
                 status_all: true,
                 output_json: true,
                 ..TasksArgs::default()
             }),
         ),
-    ];
-    super::assert_rows(cases);
+    ]);
 }
 
 #[test]
 fn doctor_and_tasks_argv_refuses() {
-    super::assert_err_eq(&[(
-        &["tasks", "status", "--json"],
-        "`tasks status` requires a selector",
-    )]);
-    super::assert_err_contains(&[
-        (&["doctor", "--all-catalogs"], &["require `--deep`"]),
+    super::assert_cmd_err_eq(&[("tasks status --json", "`tasks status` requires a selector")]);
+    super::assert_cmd_err_contains(&[
+        ("doctor --all-catalogs", &["require `--deep`"]),
         (
-            &["doctor", "--deep", "--catalog", "api", "--all-catalogs"],
+            "doctor --deep --catalog api --all-catalogs",
             &["mutually exclusive"],
         ),
-        (
-            &["doctor", "build", "--deep"],
-            &["explanation mode cannot combine"],
-        ),
+        ("doctor build --deep", &["explanation mode cannot combine"]),
     ]);
 }

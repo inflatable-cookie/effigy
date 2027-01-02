@@ -22,22 +22,17 @@ fn boot(
 
 #[test]
 fn bootstrap_argv_parses() {
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &["bootstrap", "--ephemeral"],
+            "bootstrap --ephemeral",
             boot(None, false, true, false, false),
         ),
         (
-            &["bootstrap", "--ephemeral", "--plan"],
+            "bootstrap --ephemeral --plan",
             boot(None, false, true, true, false),
         ),
         (
-            &[
-                "bootstrap",
-                "https://example.com/app.git",
-                "--seed",
-                "--ephemeral",
-            ],
+            "bootstrap https://example.com/app.git --seed --ephemeral",
             boot(
                 Some("https://example.com/app.git"),
                 true,
@@ -46,8 +41,7 @@ fn bootstrap_argv_parses() {
                 false,
             ),
         ),
-    ];
-    super::assert_rows(cases);
+    ]);
     assert_eq!(
         apply_global_json_flag(super::parse(&["bootstrap", "--plan"]), true),
         boot(None, false, false, true, true),
@@ -56,9 +50,9 @@ fn bootstrap_argv_parses() {
 
 #[test]
 fn bootstrap_argv_refuses() {
-    super::assert_err_contains(&[
-        (&["bootstrap", "./repo", "--path"], &["requires a value"]),
-        (&["bootstrap", "./repo", "--branch"], &["requires a value"]),
-        (&["bootstrap", "--bogus"], &["--bogus"]),
+    super::assert_cmd_err_contains(&[
+        ("bootstrap ./repo --path", &["requires a value"]),
+        ("bootstrap ./repo --branch", &["requires a value"]),
+        ("bootstrap --bogus", &["--bogus"]),
     ]);
 }

@@ -49,18 +49,9 @@ fn check(shape: CheckShape) -> Command {
 #[test]
 fn docs_and_contracts_argv_parses() {
     let repo = Some(PathBuf::from("/tmp/repo"));
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &[
-                "docs",
-                "check",
-                "links",
-                "--repo",
-                "/tmp/repo",
-                "README.md",
-                "docs/guides/README.md",
-                "--json",
-            ],
+            "docs check links --repo /tmp/repo README.md docs/guides/README.md --json",
             check(CheckShape {
                 kind: Some(DocsCheckKind::Links),
                 paths: vec!["README.md".into(), "docs/guides/README.md".into()],
@@ -69,6 +60,98 @@ fn docs_and_contracts_argv_parses() {
                 ..Default::default()
             }),
         ),
+        (
+            "docs check index --policy-index vision --dir docs/notes --index docs/notes/README.md --json",
+            check(CheckShape {
+                kind: Some(DocsCheckKind::Index),
+                policy_index: Some("vision".into()),
+                dir: Some("docs/notes".into()),
+                index: Some("docs/notes/README.md".into()),
+                output_json: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "docs check next-action --repo /tmp/repo --policy vision --json",
+            check(CheckShape {
+                kind: Some(DocsCheckKind::NextAction),
+                policy_name: Some("vision".into()),
+                repo_override: repo.clone(),
+                output_json: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "docs check paths --repo /tmp/repo README.md docs/README.md --json",
+            check(CheckShape {
+                kind: Some(DocsCheckKind::Paths),
+                paths: vec!["README.md".into(), "docs/README.md".into()],
+                repo_override: repo.clone(),
+                output_json: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "docs check workflow-paths --repo /tmp/repo --dir docs/guides --json",
+            check(CheckShape {
+                kind: Some(DocsCheckKind::WorkflowPaths),
+                dir: Some("docs/guides".into()),
+                repo_override: repo.clone(),
+                output_json: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "docs add-log-index --repo /tmp/repo docs/notes/2026-03/02-160000-my-log.md --json",
+            Command::Docs(DocsArgs {
+                subcommand: DocsSubcommand::AddLogIndex {
+                    log_path: "docs/notes/2026-03/02-160000-my-log.md".into(),
+                },
+                repo_override: repo.clone(),
+                output_json: true,
+            }),
+        ),
+        (
+            "changelog validate --repo /tmp/repo --json",
+            Command::Changelog(ChangelogArgs {
+                subcommand: ChangelogSubcommand::Validate,
+                file: None,
+                repo_override: repo.clone(),
+                output_json: true,
+            }),
+        ),
+        (
+            "contracts check-json --repo /tmp/repo --contract docs/knowledge/contracts/selection.json --validate-selection --artifact tmp/selected.json --json",
+            Command::Contracts(ContractsArgs {
+                subcommand: ContractsSubcommand::CheckJson {
+                    index_path: None,
+                    contract_path: Some("docs/knowledge/contracts/selection.json".into()),
+                    artifact_path: Some("tmp/selected.json".into()),
+                    changed_only_base: None,
+                    print_selected: ContractsSelectionPrintMode::None,
+                    validate_selection: true,
+                },
+                repo_override: repo.clone(),
+                output_json: true,
+            }),
+        ),
+        (
+            "contracts check-json --repo /tmp/repo --index docs/knowledge/contracts/index.json --changed-only origin/main --print-selected=json --json",
+            Command::Contracts(ContractsArgs {
+                subcommand: ContractsSubcommand::CheckJson {
+                    index_path: Some("docs/knowledge/contracts/index.json".into()),
+                    contract_path: None,
+                    artifact_path: None,
+                    changed_only_base: Some("origin/main".into()),
+                    print_selected: ContractsSelectionPrintMode::Json,
+                    validate_selection: false,
+                },
+                repo_override: repo.clone(),
+                output_json: true,
+            }),
+        ),
+    ]);
+    super::assert_rows(&[
         (
             &[
                 "docs",
@@ -98,47 +181,6 @@ fn docs_and_contracts_argv_parses() {
                     block_index: 2,
                     needle: "\"cache_state\": \"miss\"".into(),
                 }],
-                repo_override: repo.clone(),
-                output_json: true,
-                ..Default::default()
-            }),
-        ),
-        (
-            &[
-                "docs",
-                "check",
-                "index",
-                "--policy-index",
-                "vision",
-                "--dir",
-                "docs/notes",
-                "--index",
-                "docs/notes/README.md",
-                "--json",
-            ],
-            check(CheckShape {
-                kind: Some(DocsCheckKind::Index),
-                policy_index: Some("vision".into()),
-                dir: Some("docs/notes".into()),
-                index: Some("docs/notes/README.md".into()),
-                output_json: true,
-                ..Default::default()
-            }),
-        ),
-        (
-            &[
-                "docs",
-                "check",
-                "next-action",
-                "--repo",
-                "/tmp/repo",
-                "--policy",
-                "vision",
-                "--json",
-            ],
-            check(CheckShape {
-                kind: Some(DocsCheckKind::NextAction),
-                policy_name: Some("vision".into()),
                 repo_override: repo.clone(),
                 output_json: true,
                 ..Default::default()
@@ -182,132 +224,15 @@ fn docs_and_contracts_argv_parses() {
                 kind: Some(DocsCheckKind::Headings),
                 paths: vec!["docs/guides/024-ci-and-automation-recipes.md".into()],
                 required_headings: vec!["## Vision Alignment".into()],
-                repo_override: repo.clone(),
-                output_json: true,
-                ..Default::default()
-            }),
-        ),
-        (
-            &[
-                "docs",
-                "check",
-                "paths",
-                "--repo",
-                "/tmp/repo",
-                "README.md",
-                "docs/README.md",
-                "--json",
-            ],
-            check(CheckShape {
-                kind: Some(DocsCheckKind::Paths),
-                paths: vec!["README.md".into(), "docs/README.md".into()],
-                repo_override: repo.clone(),
-                output_json: true,
-                ..Default::default()
-            }),
-        ),
-        (
-            &[
-                "docs",
-                "check",
-                "workflow-paths",
-                "--repo",
-                "/tmp/repo",
-                "--dir",
-                "docs/guides",
-                "--json",
-            ],
-            check(CheckShape {
-                kind: Some(DocsCheckKind::WorkflowPaths),
-                dir: Some("docs/guides".into()),
-                repo_override: repo.clone(),
-                output_json: true,
-                ..Default::default()
-            }),
-        ),
-        (
-            &[
-                "docs",
-                "add-log-index",
-                "--repo",
-                "/tmp/repo",
-                "docs/notes/2026-03/02-160000-my-log.md",
-                "--json",
-            ],
-            Command::Docs(DocsArgs {
-                subcommand: DocsSubcommand::AddLogIndex {
-                    log_path: "docs/notes/2026-03/02-160000-my-log.md".into(),
-                },
-                repo_override: repo.clone(),
-                output_json: true,
-            }),
-        ),
-        (
-            &["changelog", "validate", "--repo", "/tmp/repo", "--json"],
-            Command::Changelog(ChangelogArgs {
-                subcommand: ChangelogSubcommand::Validate,
-                file: None,
-                repo_override: repo.clone(),
-                output_json: true,
-            }),
-        ),
-        (
-            &[
-                "contracts",
-                "check-json",
-                "--repo",
-                "/tmp/repo",
-                "--contract",
-                "docs/knowledge/contracts/selection.json",
-                "--validate-selection",
-                "--artifact",
-                "tmp/selected.json",
-                "--json",
-            ],
-            Command::Contracts(ContractsArgs {
-                subcommand: ContractsSubcommand::CheckJson {
-                    index_path: None,
-                    contract_path: Some("docs/knowledge/contracts/selection.json".into()),
-                    artifact_path: Some("tmp/selected.json".into()),
-                    changed_only_base: None,
-                    print_selected: ContractsSelectionPrintMode::None,
-                    validate_selection: true,
-                },
-                repo_override: repo.clone(),
-                output_json: true,
-            }),
-        ),
-        (
-            &[
-                "contracts",
-                "check-json",
-                "--repo",
-                "/tmp/repo",
-                "--index",
-                "docs/knowledge/contracts/index.json",
-                "--changed-only",
-                "origin/main",
-                "--print-selected=json",
-                "--json",
-            ],
-            Command::Contracts(ContractsArgs {
-                subcommand: ContractsSubcommand::CheckJson {
-                    index_path: Some("docs/knowledge/contracts/index.json".into()),
-                    contract_path: None,
-                    artifact_path: None,
-                    changed_only_base: Some("origin/main".into()),
-                    print_selected: ContractsSelectionPrintMode::Json,
-                    validate_selection: false,
-                },
                 repo_override: repo,
                 output_json: true,
+                ..Default::default()
             }),
         ),
-    ];
-    super::assert_rows(cases);
+    ]);
 }
 
 #[test]
 fn docs_and_contracts_argv_refuses() {
-    super::assert_err_eq(&[(&["docs", "check-links"], "unknown argument: check-links")]);
+    super::assert_cmd_err_eq(&[("docs check-links", "unknown argument: check-links")]);
 }

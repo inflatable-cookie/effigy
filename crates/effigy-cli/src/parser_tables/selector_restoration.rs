@@ -5,35 +5,32 @@ use crate::{
 
 #[test]
 fn selector_restoration_argv_parses() {
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &["local", "up", "--attach"],
+            "local up --attach",
             super::task("local", &["up", "--attach"]),
         ),
         (
-            &["repo", "scan", "god-files"],
+            "repo scan god-files",
             super::task("repo", &["scan", "god-files"]),
         ),
         (
-            &["deliver", "release", "gates"],
+            "deliver release gates",
             super::task("deliver", &["release", "gates"]),
         ),
         (
-            &["extend", "skill", "tasks"],
+            "extend skill tasks",
             super::task("extend", &["skill", "tasks"]),
         ),
         (
-            &["admin", "config", "get", "key"],
+            "admin config get key",
             super::task("admin", &["config", "get", "key"]),
         ),
-        (&["admin", "config"], super::task("admin", &["config"])),
-        (&["admin/test"], super::task("admin/test", &[])),
+        ("admin config", super::task("admin", &["config"])),
+        ("admin/test", super::task("admin/test", &[])),
+        ("repo/graph status", super::task("repo/graph", &["status"])),
         (
-            &["repo/graph", "status"],
-            super::task("repo/graph", &["status"]),
-        ),
-        (
-            &["docs", "check", "links"],
+            "docs check links",
             Command::Docs(DocsArgs {
                 subcommand: DocsSubcommand::Check {
                     kind: DocsCheckKind::Links,
@@ -55,7 +52,7 @@ fn selector_restoration_argv_parses() {
             }),
         ),
         (
-            &["release", "gates"],
+            "release gates",
             Command::Release(ReleaseArgs {
                 subcommand: ReleaseSubcommand::Gates,
                 repo_override: None,
@@ -64,7 +61,7 @@ fn selector_restoration_argv_parses() {
             }),
         ),
         (
-            &["service", "extract", "redis"],
+            "service extract redis",
             Command::Service(ServiceArgs {
                 subcommand: ServiceSubcommand::Extract {
                     service: "redis".into(),
@@ -74,22 +71,18 @@ fn selector_restoration_argv_parses() {
                 output_json: false,
             }),
         ),
-    ];
-    super::assert_rows(cases);
+    ]);
 
     for (grouped, direct) in [
-        (
-            &["repo", "scan", "god-files"][..],
-            &["scan", "god-files"][..],
-        ),
-        (&["deliver", "release", "gates"], &["release", "gates"]),
-        (&["local", "exec", "--json"], &["exec", "--json"]),
-        (&["extend", "skill", "tasks"], &["skill", "tasks"]),
+        ("repo scan god-files", "scan god-files"),
+        ("deliver release gates", "release gates"),
+        ("local exec --json", "exec --json"),
+        ("extend skill tasks", "skill tasks"),
     ] {
         assert_ne!(
-            parse_command(grouped.iter().map(|s| (*s).to_owned())),
-            parse_command(direct.iter().map(|s| (*s).to_owned())),
-            "{grouped:?} vs {direct:?}"
+            parse_command(grouped.split_whitespace().map(str::to_owned)),
+            parse_command(direct.split_whitespace().map(str::to_owned)),
+            "`{grouped}` vs `{direct}`"
         );
     }
 }

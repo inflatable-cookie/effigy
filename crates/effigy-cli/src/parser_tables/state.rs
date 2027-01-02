@@ -14,18 +14,9 @@ fn st(subcommand: StateSubcommand, repo: Option<&str>, output_json: bool) -> Com
 fn state_argv_parses() {
     use StateSubcommand as Sub;
 
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &[
-                "state",
-                "artifact",
-                "inspect",
-                "oci://ghcr.io/acme/private-data:uat",
-                "--repo",
-                "/tmp/repo",
-                "--farmyard-handoff",
-                "--json",
-            ],
+            "state artifact inspect oci://ghcr.io/acme/private-data:uat --repo /tmp/repo --farmyard-handoff --json",
             st(
                 Sub::ArtifactInspect {
                     source: "oci://ghcr.io/acme/private-data:uat".into(),
@@ -36,7 +27,7 @@ fn state_argv_parses() {
             ),
         ),
         (
-            &["state", "artifact", "stage", "data/legacy.sql.gz"],
+            "state artifact stage data/legacy.sql.gz",
             st(
                 Sub::ArtifactStage {
                     source: "data/legacy.sql.gz".into(),
@@ -47,20 +38,7 @@ fn state_argv_parses() {
             ),
         ),
         (
-            &[
-                "state",
-                "artifact",
-                "capture",
-                "./dumps/uat.sql.gz",
-                "--ref",
-                "oci://ghcr.io/acme/uat-content:2026-05-06",
-                "--kind",
-                "uat-content-snapshot",
-                "--environment",
-                "uat",
-                "--farmyard-handoff",
-                "--json",
-            ],
+            "state artifact capture ./dumps/uat.sql.gz --ref oci://ghcr.io/acme/uat-content:2026-05-06 --kind uat-content-snapshot --environment uat --farmyard-handoff --json",
             st(
                 Sub::ArtifactCapture {
                     source: "./dumps/uat.sql.gz".into(),
@@ -74,23 +52,16 @@ fn state_argv_parses() {
                 true,
             ),
         ),
-        (&["state", "artifact"], Command::Help(HelpTopic::State)),
-        (
-            &["state", "artifact", "--help"],
-            Command::Help(HelpTopic::State),
-        ),
-        (
-            &["state", "artifact", "inspect", "--help"],
-            Command::Help(HelpTopic::State),
-        ),
-    ];
-    super::assert_rows(cases);
+        ("state artifact", Command::Help(HelpTopic::State)),
+        ("state artifact --help", Command::Help(HelpTopic::State)),
+        ("state artifact inspect --help", Command::Help(HelpTopic::State)),
+    ]);
 }
 
 #[test]
 fn state_argv_refuses() {
-    super::assert_err_contains(&[(
-        &["state", "nonsense"],
+    super::assert_cmd_err_contains(&[(
+        "state nonsense",
         &["only `effigy state artifact` remains"],
     )]);
 }

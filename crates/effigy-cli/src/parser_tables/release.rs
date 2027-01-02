@@ -20,20 +20,20 @@ fn run(to: Option<&str>, version: Option<&str>, after_failed: Option<&str>) -> R
     }
 }
 
+fn plan(version: Option<&str>) -> ReleaseSubcommand {
+    ReleaseSubcommand::Plan {
+        version_override: version.map(str::to_owned),
+        identities: Vec::new(),
+    }
+}
+
 #[test]
 fn parse_release_argv_parses() {
     use ReleaseSubcommand as Sub;
 
-    let cases: &[(&[&str], Command)] = &[
+    super::assert_cmd_rows(&[
         (
-            &[
-                "release",
-                "status",
-                "--repo",
-                "/tmp/repo",
-                "--check-gates",
-                "--json",
-            ],
+            "release status --repo /tmp/repo --check-gates --json",
             rel(
                 Sub::Status {
                     check_gates: true,
@@ -44,52 +44,27 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "gates", "--repo", "/tmp/repo", "--json"],
+            "release gates --repo /tmp/repo --json",
             rel(Sub::Gates, Some("/tmp/repo"), true),
         ),
         (
-            &[
-                "release",
-                "run",
-                "--repo",
-                "/tmp/repo",
-                "--to",
-                "certify",
-                "--json",
-            ],
+            "release run --repo /tmp/repo --to certify --json",
             rel(run(Some("certify"), None, None), Some("/tmp/repo"), true),
         ),
         (
-            &["release", "run", "--version", "0.12.0"],
+            "release run --version 0.12.0",
             rel(run(None, Some("0.12.0"), None), None, false),
         ),
         (
-            &[
-                "release",
-                "run",
-                "--to",
-                "prepare",
-                "--version",
-                "0.12.0",
-                "--json",
-            ],
+            "release run --to prepare --version 0.12.0 --json",
             rel(run(Some("prepare"), Some("0.12.0"), None), None, true),
         ),
         (
-            &["release", "run", "--version", "0.18.0", "--to", "certify"],
+            "release run --version 0.18.0 --to certify",
             rel(run(Some("certify"), Some("0.18.0"), None), None, false),
         ),
         (
-            &[
-                "release",
-                "run",
-                "--after-failed",
-                "failed-run",
-                "--version",
-                "0.18.3",
-                "--to",
-                "certify",
-            ],
+            "release run --after-failed failed-run --version 0.18.3 --to certify",
             rel(
                 run(Some("certify"), Some("0.18.3"), Some("failed-run")),
                 None,
@@ -97,40 +72,16 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "--plan", "--repo", "/tmp/repo", "--json"],
-            rel(
-                Sub::Plan {
-                    version_override: None,
-                    identities: Vec::new(),
-                },
-                Some("/tmp/repo"),
-                true,
-            ),
+            "release --plan --repo /tmp/repo --json",
+            rel(plan(None), Some("/tmp/repo"), true),
         ),
         (
-            &["release", "--plan", "--version", "0.2.8", "--json"],
-            rel(
-                Sub::Plan {
-                    version_override: Some("0.2.8".into()),
-                    identities: Vec::new(),
-                },
-                None,
-                true,
-            ),
+            "release --plan --version 0.2.8 --json",
+            rel(plan(Some("0.2.8")), None, true),
         ),
+        ("release --dry-run --json", rel(plan(None), None, true)),
         (
-            &["release", "--dry-run", "--json"],
-            rel(
-                Sub::Plan {
-                    version_override: None,
-                    identities: Vec::new(),
-                },
-                None,
-                true,
-            ),
-        ),
-        (
-            &["release", "resume", "run-abc"],
+            "release resume run-abc",
             rel(
                 Sub::ResumeRun {
                     run: "run-abc".into(),
@@ -140,7 +91,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "approve", "run-abc"],
+            "release approve run-abc",
             rel(
                 Sub::Approve {
                     run: "run-abc".into(),
@@ -150,7 +101,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "decide", "run-abc", "--published"],
+            "release decide run-abc --published",
             rel(
                 Sub::Decide {
                     run: "run-abc".into(),
@@ -161,7 +112,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "decide", "run-abc", "--not-published"],
+            "release decide run-abc --not-published",
             rel(
                 Sub::Decide {
                     run: "run-abc".into(),
@@ -172,7 +123,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "decision", "run-abc", "--published"],
+            "release decision run-abc --published",
             rel(
                 Sub::Decide {
                     run: "run-abc".into(),
@@ -183,11 +134,11 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "receipt"],
+            "release receipt",
             rel(Sub::Receipt { run: None }, None, false),
         ),
         (
-            &["release", "abort"],
+            "release abort",
             rel(
                 Sub::Abort {
                     run: None,
@@ -198,7 +149,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "abort", "run-abc", "--yes", "--json"],
+            "release abort run-abc --yes --json",
             rel(
                 Sub::Abort {
                     run: Some("run-abc".into()),
@@ -209,7 +160,7 @@ fn parse_release_argv_parses() {
             ),
         ),
         (
-            &["release", "settle", "run-id", "--json"],
+            "release settle run-id --json",
             rel(
                 Sub::Settle {
                     run: "run-id".into(),
@@ -218,56 +169,33 @@ fn parse_release_argv_parses() {
                 true,
             ),
         ),
-    ];
-    super::assert_rows(cases);
+    ]);
 }
 
 #[test]
 fn parse_release_argv_refuses() {
-    super::assert_err_contains(&[
-        (&["release", "run", "--after-failed"], &["--after-failed"]),
+    super::assert_cmd_err_contains(&[
+        ("release run --after-failed", &["--after-failed"]),
         (
-            &[
-                "release",
-                "run",
-                "--after-failed",
-                "run-id",
-                "--to",
-                "certify",
-            ],
+            "release run --after-failed run-id --to certify",
             &["--after-failed"],
         ),
         (
-            &[
-                "release",
-                "run",
-                "--after-failed",
-                "run-id",
-                "--version",
-                "0.18.3",
-            ],
+            "release run --after-failed run-id --version 0.18.3",
             &["--after-failed"],
         ),
         (
-            &[
-                "release",
-                "run",
-                "--after-failed",
-                "run-id",
-                "--after-failed",
-                "other",
-            ],
+            "release run --after-failed run-id --after-failed other",
             &["--after-failed"],
         ),
-        (&["release", "resume"], &["release Run id"]),
-        (&["release", "resume", "--allow-stale"], &["--allow-stale"]),
-        (&["release", "decide", "run-abc"], &["--published"]),
-        (&["release", "abort", "one", "two"], &["at most one"]),
-        (&["release", "abort", "--force"], &["--force"]),
-        (&["release", "settle"], &["settle"]),
-        (&["release", "settle", "one", "two"], &["settle"]),
+        ("release resume", &["release Run id"]),
+        ("release resume --allow-stale", &["--allow-stale"]),
+        ("release decide run-abc", &["--published"]),
+        ("release abort one two", &["at most one"]),
+        ("release abort --force", &["--force"]),
+        ("release settle", &["settle"]),
+        ("release settle one two", &["settle"]),
     ]);
-    // Contract 054 makes preflight a pre-prepare gate, never `certify`.
     let preflight = super::parse_err(&["release", "preflight"]);
     assert!(!preflight.contains("`certify` gate"), "{preflight}");
 }
