@@ -15,11 +15,9 @@ fn cx() -> EffectContext {
     // It keeps its original twenty seconds on a quiet host and stretches with
     // the measured load, so real spawns and settlements fit it on the host the
     // suite actually runs on.
-    OperationContext::new(
-        Deadline::At(
-            Instant::now() + effigy_test_support::load_scaled_guard(Duration::from_secs(20)),
-        ),
-        CancelToken::default(),
+    crate::fixture::effects(
+        EffectClass::Mutate,
+        effigy_test_support::load_scaled_guard(Duration::from_secs(20)),
         Limits {
             capture_tail: 4096,
             log_rotate: 128,
@@ -28,11 +26,7 @@ fn cx() -> EffectContext {
             queue_bytes: 4096,
             probe_concurrency: 1,
         },
-        EffectClass::Mutate,
-        crate::ctx::Placement::Host,
     )
-    .effects()
-    .unwrap()
 }
 fn id() -> RunId {
     RunId::new(1, [3; 10]).unwrap()
@@ -190,9 +184,7 @@ fn receiptless_process_residue_stays_unsettled_on_retry() {
     assert!(reason.is_some(), "unresolved custody needs a reason");
 }
 
-fn next() -> crate::outcome::Invocation {
-    crate::outcome::Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
-}
+use crate::fixture::next;
 fn inv() -> ResolvedInvocation {
     let task = TaskId::new(
         CheckoutId::new(CheckoutKind::EphemeralClone, [5; 16]),

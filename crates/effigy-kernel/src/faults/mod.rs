@@ -29,24 +29,11 @@ fn limits() -> Limits {
         probe_concurrency: 2,
     }
 }
-fn operation(class: EffectClass, budget: Duration) -> OperationContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + budget),
-        CancelToken::default(),
-        limits(),
-        class,
-        Placement::Host,
-    )
-}
 pub(super) fn mutate() -> EffectContext {
-    operation(EffectClass::Mutate, Duration::from_secs(60))
-        .effects()
-        .expect("mutate context")
+    crate::fixture::effects(EffectClass::Mutate, Duration::from_secs(60), limits())
 }
 pub(super) fn observe() -> ObserveContext {
-    operation(EffectClass::Observe, Duration::from_secs(30))
-        .observe()
-        .expect("observe context")
+    crate::fixture::observe(Duration::from_secs(30), limits())
 }
 /// Unfaulted prefixes need recovery time to reach their armed boundary, and
 /// non-`Unknown` faults (such as observability `Enospc` before settlement)

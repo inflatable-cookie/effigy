@@ -1,3 +1,13 @@
+/// A fixture directory owned until this test process exits, so nothing is left
+/// behind in the platform temp root. Every path a test reads or writes lives
+/// under it.
+fn fixture_dir(prefix: &str, label: &str) -> std::path::PathBuf {
+    let path = effigy_test_support::Fixture::process_lifetime(&format!("{prefix}-{label}-"))
+        .expect("fixture directory");
+    std::fs::create_dir_all(&path).expect("mkdir");
+    path
+}
+
 #[cfg(test)]
 mod operator_workspace_tests {
     use super::super::resolve_operator_workspace_for_container;
@@ -46,11 +56,8 @@ mod structured_mount_tests {
     use effigy_manifest::{ManifestSystemMount, ManifestSystemMountSpec, ManifestSystemMountTable};
     use std::fs;
 
-    /// A fixture directory owned until this test process exits, so nothing is
-    /// left behind in the platform temp root.
     fn temp_dir(label: &str) -> PathBuf {
-        effigy_test_support::Fixture::process_lifetime(&format!("effigy-structured-mount-{label}-"))
-            .expect("fixture directory")
+        super::fixture_dir("effigy-structured-mount", label)
     }
 
     #[test]
@@ -337,19 +344,8 @@ mod library_mount_tests {
     use super::super::*;
     use std::fs;
 
-    /// A fixture directory owned until this test process exits, so nothing is
-    /// left behind in the platform temp root.
     fn temp_dir(label: &str) -> PathBuf {
-        let path = effigy_test_support::Fixture::process_lifetime(&format!(
-            "effigy-library-mount-{label}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ))
-        .expect("fixture directory");
-        fs::create_dir_all(&path).expect("mkdir");
-        path
+        super::fixture_dir("effigy-library-mount", label)
     }
 
     fn mount(raw: &str, host_path: PathBuf) -> LibraryMount {
@@ -402,19 +398,8 @@ mod host_git_mount_tests {
     use std::collections::BTreeMap;
     use std::fs;
 
-    /// A fixture directory owned until this test process exits, so nothing is
-    /// left behind in the platform temp root.
     fn temp_dir(label: &str) -> PathBuf {
-        let path = effigy_test_support::Fixture::process_lifetime(&format!(
-            "effigy-host-git-{label}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ))
-        .expect("fixture directory");
-        fs::create_dir_all(&path).expect("mkdir");
-        path
+        super::fixture_dir("effigy-host-git", label)
     }
 
     fn make_config(
@@ -1156,19 +1141,8 @@ mod worktree_git_mount_tests {
     use super::super::*;
     use std::fs;
 
-    /// A fixture directory owned until this test process exits, so nothing is
-    /// left behind in the platform temp root.
     fn temp_dir(label: &str) -> PathBuf {
-        let path = effigy_test_support::Fixture::process_lifetime(&format!(
-            "effigy-worktree-git-{label}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ))
-        .expect("fixture directory");
-        fs::create_dir_all(&path).expect("mkdir");
-        path
+        super::fixture_dir("effigy-worktree-git", label)
     }
 
     #[test]
@@ -1365,8 +1339,7 @@ mod guest_isolation_tests {
     }
 
     fn temp_dir(label: &str) -> PathBuf {
-        effigy_test_support::Fixture::process_lifetime(&format!("effigy-guest-mount-{label}-"))
-            .expect("fixture directory")
+        super::fixture_dir("effigy-guest-mount", label)
     }
 
     fn bind_mount(source: &Path, target: &str) -> RenderedWorkspaceMount {
@@ -2126,19 +2099,8 @@ mod mkcert_root_ca_tests {
     use super::super::host_integration::{host_root_ca_mounts, root_cas_from, HostRootCas};
     use super::super::RenderedWorkspaceMount;
 
-    /// A fixture directory owned until this test process exits. Every path
-    /// these tests read or write lives under it, never the developer's CA.
     fn temp_dir(label: &str) -> PathBuf {
-        let path = effigy_test_support::Fixture::process_lifetime(&format!(
-            "effigy-mkcert-root-{label}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ))
-        .expect("fixture directory");
-        fs::create_dir_all(&path).expect("mkdir");
-        path
+        super::fixture_dir("effigy-mkcert-root", label)
     }
 
     /// A stand-in `mkcert` whose `-CAROOT` answers `caroot`, so the real

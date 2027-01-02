@@ -24,37 +24,11 @@ use std::time::{Duration, Instant};
 const SCENARIO: &str = "EFFIGY_KERNEL_TEST_SCENARIO";
 const HELPER: &str = "fault_tests::helper_fault_child";
 
-fn limits() -> Limits {
-    Limits {
-        capture_tail: 1024,
-        log_rotate: 4096,
-        log_keep: 2,
-        line_max: 512,
-        queue_bytes: 2048,
-        probe_concurrency: 2,
-    }
-}
 fn effects(class: EffectClass) -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(120)),
-        CancelToken::default(),
-        limits(),
-        class,
-        Placement::Host,
-    )
-    .effects()
-    .unwrap()
+    crate::fixture::effects(class, Duration::from_secs(120), crate::fixture::limits())
 }
 fn observe() -> ObserveContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(30)),
-        CancelToken::default(),
-        limits(),
-        EffectClass::Observe,
-        Placement::Host,
-    )
-    .observe()
-    .unwrap()
+    crate::fixture::observe(Duration::from_secs(30), crate::fixture::limits())
 }
 fn mutate() -> EffectContext {
     effects(EffectClass::Mutate)

@@ -6,14 +6,17 @@
 //! process tests cannot promise. Here the test is the only one in the process,
 //! so it claims the slots it needs instead of hoping for them.
 
+#[path = "support/mod.rs"]
+mod support;
 use effigy_kernel::{
     ctx::*, custody::*, gate::Wait, id::*, outcome::*, root::StateRoot, run::*, supervise::*,
 };
 use effigy_test_support::process::FixtureCommandExt;
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
+use support::{fixture, invocation, next};
 
 fn home() -> tempfile::TempDir {
     // Three characters at most: the fixture path plus a run id and `.sock`
@@ -23,16 +26,9 @@ fn home() -> tempfile::TempDir {
     effigy_test_support::short_tempdir("kh-").unwrap()
 }
 
-fn fixture() -> PathBuf {
-    std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_kernel-custody-fixture")))
-}
-
 fn context() -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(20)),
-        CancelToken::default(),
+    support::host_effects(
+        Duration::from_secs(20),
         Limits {
             capture_tail: 4096,
             log_rotate: 64,
@@ -41,41 +37,7 @@ fn context() -> EffectContext {
             queue_bytes: 4096,
             probe_concurrency: 1,
         },
-        EffectClass::Mutate,
-        effigy_kernel::ctx::Placement::Host,
     )
-    .effects()
-    .unwrap()
-}
-
-fn invocation() -> ResolvedInvocation {
-    let task = TaskId::new(
-        CheckoutId::new(CheckoutKind::EphemeralClone, [4; 16]),
-        "",
-        Surface::Published,
-        "fixture",
-        None,
-    )
-    .unwrap();
-    ResolvedInvocation::new(InvocationSpec {
-        owner: task.resource(),
-        task,
-        route: Route::Task,
-        argv: vec![],
-        cwd: "".into(),
-        target: ExecutionTarget::Host,
-        env: BTreeMap::new(),
-        gates: vec![],
-        attachments: vec![],
-        class: EffectClass::Mutate,
-        placement: effigy_kernel::ctx::Placement::Host,
-        provenance: BTreeMap::new(),
-    })
-    .unwrap()
-}
-
-fn next() -> Invocation {
-    Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
 }
 
 fn foreground_begin(cx: &EffectContext, root: &StateRoot) -> ForegroundRun {

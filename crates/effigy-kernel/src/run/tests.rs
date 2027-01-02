@@ -9,29 +9,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(super) fn context() -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(30)),
-        CancelToken::default(),
-        Limits {
-            capture_tail: 1024,
-            log_rotate: 4096,
-            log_keep: 2,
-            line_max: 512,
-            queue_bytes: 2048,
-            probe_concurrency: 2,
-        },
+    crate::fixture::effects(
         EffectClass::Mutate,
-        Placement::Host,
+        Duration::from_secs(30),
+        crate::fixture::limits(),
     )
-    .effects()
-    .unwrap()
 }
 pub(super) fn cleanup(cx: &EffectContext) -> CleanupContext {
     cx.operation().cleanup(Duration::from_secs(10)).unwrap()
 }
-pub(super) fn next() -> Invocation {
-    Invocation::validated(vec!["recover".into()], |args| args == ["recover"]).unwrap()
-}
+pub(super) use crate::fixture::next;
 pub(super) fn id(n: u8) -> RunId {
     RunId::new(1, [n; 10]).unwrap()
 }

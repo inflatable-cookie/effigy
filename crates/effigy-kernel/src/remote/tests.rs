@@ -11,9 +11,9 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn cx() -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(30)),
-        CancelToken::default(),
+    crate::fixture::effects(
+        EffectClass::Mutate,
+        Duration::from_secs(30),
         Limits {
             capture_tail: 4096,
             log_rotate: 4096,
@@ -22,11 +22,7 @@ fn cx() -> EffectContext {
             queue_bytes: 8192,
             probe_concurrency: 1,
         },
-        EffectClass::Mutate,
-        Placement::Host,
     )
-    .effects()
-    .unwrap()
 }
 fn container() -> ContainerIdentity {
     ContainerIdentity {
@@ -813,9 +809,7 @@ fn fallback_without_setsid_and_foreign_delivery_races_never_signal_unknown() {
     assert_eq!(fake.deliveries, 1);
 }
 
-fn next() -> crate::outcome::Invocation {
-    crate::outcome::Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
-}
+use crate::fixture::next;
 fn inv() -> ResolvedInvocation {
     let task = TaskId::new(
         CheckoutId::new(CheckoutKind::EphemeralClone, [7; 16]),

@@ -7,16 +7,15 @@ use crate::ctx::*;
 use crate::gate::Wait;
 use crate::id::*;
 use crate::observe::Observed;
-use crate::outcome::Invocation;
 use crate::run::{history, BeginOpts, Effect, Fence, Phase, Reconciled, Run, RunError};
 use crate::store::Store;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 fn cx() -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(90)),
-        CancelToken::default(),
+    crate::fixture::effects(
+        EffectClass::Mutate,
+        Duration::from_secs(90),
         Limits {
             capture_tail: 4096,
             log_rotate: 4096,
@@ -25,20 +24,14 @@ fn cx() -> EffectContext {
             queue_bytes: 4096,
             probe_concurrency: 1,
         },
-        EffectClass::Mutate,
-        crate::ctx::Placement::Host,
     )
-    .effects()
-    .unwrap()
 }
 
 fn cleanup(cx: &EffectContext) -> CleanupContext {
     // Generous: a loaded host can spend seconds on admission alone.
     cx.operation().cleanup(Duration::from_secs(60)).unwrap()
 }
-fn next() -> Invocation {
-    Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
-}
+use crate::fixture::next;
 fn owner(name: &str) -> ResourceId {
     task(name).resource()
 }

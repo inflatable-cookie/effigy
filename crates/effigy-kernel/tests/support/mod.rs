@@ -2,8 +2,10 @@
 //! processes (this test binary re-executed with one ignored helper test).
 #![allow(dead_code)]
 use effigy_kernel::ctx::*;
+use effigy_kernel::id::*;
 use effigy_kernel::ident::ProcessIdentity;
 use effigy_kernel::observe::Observed;
+use effigy_kernel::outcome::Invocation;
 use effigy_test_support::process::{FixtureCommandExt, OwnedChild as Child};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -33,6 +35,55 @@ pub fn operation(class: EffectClass, placement: Placement, budget: Duration) -> 
         class,
         placement,
     )
+}
+/// A Host-placed Mutate context. A suite names its own deadline and limits:
+/// they differ on purpose.
+pub fn host_effects(deadline: Duration, limits: Limits) -> EffectContext {
+    OperationContext::new(
+        Deadline::At(Instant::now() + deadline),
+        CancelToken::default(),
+        limits,
+        EffectClass::Mutate,
+        Placement::Host,
+    )
+    .effects()
+    .unwrap()
+}
+/// The `kernel-custody-fixture` binary, or the selector's explicit override.
+pub fn fixture() -> PathBuf {
+    std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_kernel-custody-fixture")))
+}
+/// A host invocation of an ephemeral-clone task named `fixture`.
+pub fn invocation() -> ResolvedInvocation {
+    let task = TaskId::new(
+        CheckoutId::new(CheckoutKind::EphemeralClone, [4; 16]),
+        "",
+        Surface::Published,
+        "fixture",
+        None,
+    )
+    .unwrap();
+    ResolvedInvocation::new(InvocationSpec {
+        owner: task.resource(),
+        task,
+        route: Route::Task,
+        argv: vec![],
+        cwd: "".into(),
+        target: ExecutionTarget::Host,
+        env: BTreeMap::new(),
+        gates: vec![],
+        attachments: vec![],
+        class: EffectClass::Mutate,
+        placement: Placement::Host,
+        provenance: BTreeMap::new(),
+    })
+    .unwrap()
+}
+/// The `recover` follow-up a run is begun with.
+pub fn next() -> Invocation {
+    Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
 }
 pub fn effects(class: EffectClass) -> EffectContext {
     operation(class, Placement::Host, Duration::from_secs(120))

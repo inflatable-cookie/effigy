@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use support::{fixture, invocation, next};
 #[derive(Debug)]
 struct Strict;
 impl SettlementAdapter for Strict {
@@ -44,19 +45,13 @@ fn home() -> support::Home {
     // Keep the fixture inside the run root; kernel socket probes support deep homes.
     support::Home::short("kcustody-")
 }
-fn fixture() -> PathBuf {
-    std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_kernel-custody-fixture")))
-}
 fn context() -> EffectContext {
     // The fixture's ambient operation budget, not a bound any proof asserts.
     // Owned engines and their workloads have to start, settle and be observed
     // on the host the suite actually runs on, so it keeps its original twenty
     // seconds on a quiet host and stretches with the measured load.
-    OperationContext::new(
-        Deadline::At(Instant::now() + guard(Duration::from_secs(20))),
-        CancelToken::default(),
+    support::host_effects(
+        guard(Duration::from_secs(20)),
         Limits {
             capture_tail: 4096,
             log_rotate: 64,
@@ -65,39 +60,7 @@ fn context() -> EffectContext {
             queue_bytes: 4096,
             probe_concurrency: 1,
         },
-        EffectClass::Mutate,
-        effigy_kernel::ctx::Placement::Host,
     )
-    .effects()
-    .unwrap()
-}
-fn invocation() -> ResolvedInvocation {
-    let task = TaskId::new(
-        CheckoutId::new(CheckoutKind::EphemeralClone, [4; 16]),
-        "",
-        Surface::Published,
-        "fixture",
-        None,
-    )
-    .unwrap();
-    ResolvedInvocation::new(InvocationSpec {
-        owner: task.resource(),
-        task,
-        route: Route::Task,
-        argv: vec![],
-        cwd: "".into(),
-        target: ExecutionTarget::Host,
-        env: BTreeMap::new(),
-        gates: vec![],
-        attachments: vec![],
-        class: EffectClass::Mutate,
-        placement: effigy_kernel::ctx::Placement::Host,
-        provenance: BTreeMap::new(),
-    })
-    .unwrap()
-}
-fn next() -> Invocation {
-    Invocation::validated(vec!["recover".into()], |a| a == ["recover"]).unwrap()
 }
 fn id(n: u8) -> RunId {
     RunId::new(1, [n; 10]).unwrap()
