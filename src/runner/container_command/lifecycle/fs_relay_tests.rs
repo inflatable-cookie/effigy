@@ -26,7 +26,10 @@ use crate::runner::runtime_session_context::{
 
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 state="@STATE@"
-printf '%s\n' "$*" >> "$state/args.log"
+case "$*" in
+  *effigy-workspace-permissions*) printf 'exec effigy-workspace-permissions\n' >> "$state/args.log" ;;
+  *) printf '%s\n' "$*" >> "$state/args.log" ;;
+esac
 if [ "$1" = exec ] && [ "$2" = -i ]; then
   echo $$ >> "$state/stream.pids"
   exec cat >> "$state/received"

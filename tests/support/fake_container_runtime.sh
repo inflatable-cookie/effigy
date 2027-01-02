@@ -186,11 +186,11 @@ case "$subcmd" in
       *"uname -m"*)
         printf "x86_64\n"
         ;;
-      *"id -u"*"id -g"*)
-        printf "501\n20\n"
-        ;;
       *effigy-workspace-permissions*)
         printf 'IDENTITY\000501\00020\000OK\000'
+        ;;
+      *"id -u"*"id -g"*)
+        printf "501\n20\n"
         ;;
       *"id -u"*)
         printf "501\n"
