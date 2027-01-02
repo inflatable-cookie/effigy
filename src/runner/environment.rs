@@ -1743,7 +1743,9 @@ mod tests {
         assert!(up_human.contains(&expected_hint), "{up_human}");
 
         // `container down` (`stop`) refuses with the same acknowledge hint.
-        let down_err = stop(&fixture.repo_root, &policy, Operation::Down, |_| Ok(()))
+        let down_err = stop(&fixture.repo_root, &policy, Stop::DOWN, |_| Ok(()))
+            .map_err(RunnerError::from)
+            .and_then(require_lease_return)
             .expect_err("residue run must block container down");
         assert!(
             matches!(down_err, RunnerError::PredecessorUnsettled { .. }),
@@ -1774,7 +1776,9 @@ mod tests {
         );
 
         // Both `container down` and subsequent `container up` are now unblocked.
-        stop(&fixture.repo_root, &policy, Operation::Down, |_| Ok(()))
+        stop(&fixture.repo_root, &policy, Stop::DOWN, |_| Ok(()))
+            .map_err(RunnerError::from)
+            .and_then(require_lease_return)
             .expect("acknowledged residue unblocks container down");
         let next_up = EnvRun::begin(&ctx, &env, Operation::Up, Wait::FailFast)
             .expect("acknowledged residue unblocks container up");

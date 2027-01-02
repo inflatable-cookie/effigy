@@ -150,7 +150,14 @@ impl LeaseFixture {
         write_executable(
             &self.bin.join("colima"),
             &format!(
-                "#!/bin/sh\nprintf '%s\n' "$*" >> '{state}/colima.log'\ncase "$1" in\n list) printf '%s\n' '{{"name":"effigy","status":"Running","runtime":"containerd"}}' ;;\n status) printf '%s\n' 'colima is running (fake)' ;;\n nerdctl) exec '{bin}/docker' "$@" ;;\nesac\n",
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{state}/colima.log'
+case "$1" in
+ list) printf '%s\n' '{{"name":"effigy","status":"Running","runtime":"containerd"}}' ;;
+ status) printf '%s\n' 'colima is running (fake)' ;;
+ nerdctl) exec '{bin}/docker' "$@" ;;
+esac
+"#,
                 state = self.state.display(),
                 bin = self.bin.display(),
             ),
@@ -682,22 +689,8 @@ fn attached_up_cli_skips_colima_cache_drop_on_exit_and_startup_failure() {
         for no_vm_cache_drop in [false, true] {
             let fixture =
                 LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"stop\"");
-            let env = EnvGuard::set_many(&[
-                ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
-                ("EFFIGY_CONTAINER_STREAM", Some("1".to_owned())),
-                (
-                    "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
-                    Some("1".to_owned()),
-                ),
-            ]);
-            write_executable(
-                &fixture.bin.join("colima"),
-                &format!(
-                    "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{state}/colima.log'\ncase \"$1\" in\n list) printf '%s\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n nerdctl) exec '{bin}/docker' \"$@\" ;;\nesac\n",
-                    state = fixture.state.display(),
-                    bin = fixture.bin.display(),
-                ),
-            );
+            let _env = fixture.enable_colima();
+            let _stream = EnvGuard::set_many(&[("EFFIGY_CONTAINER_STREAM", Some("1".to_owned()))]);
             if failed_up {
                 fixture.fail_up();
             }
@@ -722,7 +715,6 @@ fn attached_up_cli_skips_colima_cache_drop_on_exit_and_startup_failure() {
                 "{calls}"
             );
             assert!(fixture.leases().is_empty());
-            drop(env);
         }
     }
 }
