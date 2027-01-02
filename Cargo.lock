@@ -1005,7 +1005,6 @@ dependencies = [
  "effigy-test-support",
  "effigy-ui",
  "libc",
- "serde",
  "serde_json",
  "tempfile",
  "toml",

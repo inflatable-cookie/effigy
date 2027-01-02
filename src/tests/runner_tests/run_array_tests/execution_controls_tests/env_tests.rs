@@ -220,7 +220,7 @@ fn run_manifest_task_run_array_env_resolution_contract_table() {
             expect: Expect::Output("postgres://from-local"),
         },
         Case {
-            name: "a later task env_file entry wins",
+            name: "an earlier task env_file entry wins",
             files: &[
                 (
                     "effigy.toml",
@@ -234,7 +234,7 @@ fn run_manifest_task_run_array_env_resolution_contract_table() {
             expect: Expect::Output("postgres://from-local"),
         },
         Case {
-            name: "a later step env_file entry wins",
+            name: "an earlier step env_file entry wins",
             files: &[
                 (
                     "effigy.toml",

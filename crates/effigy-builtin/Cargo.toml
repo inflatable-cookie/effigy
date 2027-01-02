@@ -19,7 +19,6 @@ effigy-scan = { path = "../effigy-scan" }
 effigy-tasks = { path = "../effigy-tasks" }
 effigy-ui = { path = "../effigy-ui" }
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 
