@@ -300,6 +300,12 @@ fn managed_host_adapterless_cleanup_covers_the_builtin_test_route() {
             .expect("link the selector script and the guard");
     }
     fs::write(project.join("Cargo.toml"), "[workspace]\n").expect("route workspace");
+    // Provide the checkout CLI that `scripts/focused-executable.sh` expects so
+    // it does not invoke the stand-in `cargo` script outside `suite_guard.py`.
+    let target_debug = project.join("target/debug");
+    fs::create_dir_all(&target_debug).expect("route target dir");
+    std::os::unix::fs::symlink(EFFIGY, target_debug.join("effigy"))
+        .expect("link the test binary as the checkout CLI");
     let declared: toml::Value = toml::from_str(
         &fs::read_to_string(repository.join("effigy.toml")).expect("repository manifest"),
     )
