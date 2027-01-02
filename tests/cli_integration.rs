@@ -13,8 +13,6 @@ mod support;
 
 #[path = "cli_integration/bootstrap_cli_tests.rs"]
 mod bootstrap_cli_tests;
-#[path = "cli_integration/bun_link_lifecycle_cli_tests.rs"]
-mod bun_link_lifecycle_cli_tests;
 #[path = "cli_integration/bundle_pins.rs"]
 mod bundle_pins;
 #[path = "cli_integration/cancelled_sequence_cli.rs"]

@@ -37,7 +37,6 @@ also supports `--headless` / `EFFIGY_MANAGED_HEADLESS=1` plus task-local
 | `scan` | Repo scanners (`god-files`, `duplicate-blocks`) |
 | `config` | Generated settings reference or full JSON Schema (`--schema`); inspect merged manifest (`--inspect`); `config get/set` |
 | `config completion` | Shell completion + selector candidates |
-| `deps` | Inspect, link, and unlink full Cargo/Bun local dependency closures |
 
 ## Documentation navigation
 

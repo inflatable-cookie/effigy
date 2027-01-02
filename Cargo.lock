@@ -929,7 +929,6 @@ dependencies = [
  "effigy-contracts",
  "effigy-core",
  "effigy-data",
- "effigy-deps",
  "effigy-docs-policy",
  "effigy-doctor",
  "effigy-env",
@@ -1085,7 +1084,6 @@ dependencies = [
  "effigy-cli",
  "effigy-json-schema",
  "effigy-manifest",
- "effigy-test-support",
  "effigy-ui",
  "serde_json",
  "tempfile",
@@ -1111,24 +1109,6 @@ name = "effigy-data"
 version = "0.21.0"
 
 [[package]]
-name = "effigy-deps"
-version = "0.21.0"
-dependencies = [
- "effigy-core",
- "effigy-test-support",
- "fs2",
- "globset",
- "jsonc-parser",
- "nix 0.32.0",
- "serde",
- "serde_json",
- "signal-hook 0.4.6",
- "tempfile",
- "toml",
- "walkdir",
-]
-
-[[package]]
 name = "effigy-docs-policy"
 version = "0.21.0"
 dependencies = [
@@ -1145,7 +1125,6 @@ version = "0.21.0"
 dependencies = [
  "effigy-cli",
  "effigy-core",
- "effigy-deps",
  "effigy-json-schema",
  "effigy-kernel",
  "effigy-manifest",
@@ -1618,16 +1597,6 @@ checksum = "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500"
 dependencies = [
  "num",
  "num-bigint",
-]
-
-[[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]

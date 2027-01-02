@@ -23,7 +23,6 @@ mod checks;
 mod command;
 mod conflicts;
 mod deep_inventory;
-mod dependency_health;
 mod duplicate_blocks;
 mod environment;
 mod explain;
@@ -44,7 +43,6 @@ mod workflow;
 
 pub use command::run_doctor;
 pub use contracts::{check_id, install_tool, remediation, ALL_CHECK_IDS};
-pub use dependency_health::dependency_health_findings;
 pub use error::DoctorError;
 pub use finding::{DoctorFinding, DoctorSeverity, FindingSink};
 pub use ports::{DoctorRuntimeDiagnostics, DoctorRuntimePorts};

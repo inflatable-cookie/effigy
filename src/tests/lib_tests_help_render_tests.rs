@@ -10,7 +10,7 @@ fn render_help_writes_structured_sections() {
     assert!(rendered.contains("effigy version"));
     assert!(rendered.contains("effigy exec"));
     assert!(!rendered.contains("effigy deploy"));
-    assert!(rendered.contains("effigy deps"));
+    assert!(!rendered.contains("effigy deps"));
     assert!(!rendered.contains("effigy graph"));
     assert!(rendered.contains("effigy gateway"));
     assert!(rendered.contains("effigy config"));
@@ -96,26 +96,6 @@ fn render_group_help_covers_every_group_without_execution_grammar() {
         assert!(rendered.contains(group.summary()));
         assert!(!rendered.contains(&format!("effigy {} ", group.slug())));
     }
-}
-
-#[test]
-fn render_deps_help_shows_link_and_committed_bun_pin_operations() {
-    let rendered = render_help_text(HelpTopic::Deps);
-    assert!(rendered.contains("deps Help"));
-    assert!(rendered.contains("effigy deps status [cargo|bun]"));
-    assert!(rendered.contains("effigy deps link <cargo|bun> <LIBRARY_PATH>"));
-    assert!(rendered.contains("effigy deps unlink <cargo|bun> <LIBRARY_PATH>"));
-    assert!(rendered.contains("effigy deps pin bun <LIBRARY_PATH>"));
-    assert!(rendered.contains("effigy deps unpin bun <LIBRARY_PATH>"));
-    assert!(rendered.contains("Bun pin state is committed"));
-    assert!(rendered.contains("Apply or preview a verified local Cargo patch closure"));
-    assert!(rendered.contains("Remove a local Cargo patch and verify committed-source recovery"));
-    assert!(rendered.contains("Apply or preview one verified save-less Bun package closure"));
-    assert!(rendered.contains("including a gone --repo checkout"));
-    assert!(rendered.contains("effigy deps unlink bun ../poodle --repo /path/to/gone-consumer"));
-    assert!(rendered.contains("--dry-run"));
-    assert!(rendered.contains("--repo <PATH>"));
-    assert!(rendered.contains("--json"));
 }
 
 #[test]

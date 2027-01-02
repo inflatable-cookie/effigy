@@ -37,8 +37,6 @@ Use these docs intentionally:
   ownership map
 - [container runtime contract](../contracts/005-container-runtime-contract.md)
   is longer-form container design background, not the live runtime ownership map
-- [023-local-dependency-linking-architecture.md](023-local-dependency-linking-architecture.md)
-  is the active Cargo/Bun machine-local dependency-linking boundary
 - [025-external-skill-task-execution.md](025-external-skill-task-execution.md)
   owns explicit installed-skill source versus consumer-target execution
 - [026-feature-placement-and-command-surface.md](026-feature-placement-and-command-surface.md)

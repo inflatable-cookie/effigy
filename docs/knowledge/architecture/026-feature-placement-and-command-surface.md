@@ -71,7 +71,7 @@ The exact primary help taxonomy is:
 | `repo` | `scan`, `docs`, `contracts` |
 | `deliver` | `artifact`, `state`, `deploy`, `release`, `bundle`, `bootstrap` |
 | `extend` | `skill`, `rhai` |
-| `admin` | `config`, `deps`, `secrets`, `defer`, `uninstall`, `version`; `config completion` moves with `config` |
+| `admin` | `config`, `secrets`, `defer`, `uninstall`, `version`; `config completion` moves with `config` |
 
 The topic names organize help only. Each listed built-in executes as
 `effigy <command> ...` and retains one implementation and one output owner.

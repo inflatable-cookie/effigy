@@ -419,7 +419,6 @@ for standalone proof tasks and the built-in legacy syntax migration.
 | Run containers, workspaces, local domains | [`docs/guides/063-container-system-guide.md`](docs/guides/063-container-system-guide.md) |
 | Cut releases | [`docs/guides/051-release-orchestration.md`](docs/guides/051-release-orchestration.md) |
 | Wire up CI | [`docs/guides/024-ci-and-automation-recipes.md`](docs/guides/024-ci-and-automation-recipes.md) |
-| Test against local library edits | [`docs/guides/077-local-dependency-linking.md`](docs/guides/077-local-dependency-linking.md) |
 | Full guide map | [`docs/guides/README.md`](docs/guides/README.md) |
 
 Command reference: [`docs/guides/025-command-reference-matrix.md`](docs/guides/025-command-reference-matrix.md)

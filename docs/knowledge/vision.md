@@ -87,8 +87,11 @@ complexity.
   pipeline and repairs explicit Cargo package scope. General stopping and hard
   timeouts require a separately reviewed supervision contract and implementation;
   unsupported controls must fail before execution.
-- **Portfolio proof:** bootstrap, bundles, dependency links, and consumer
-  guidance need evidence from real sibling repositories, not fixtures alone.
+- **Portfolio proof:** bootstrap, bundles, and consumer guidance need
+  evidence from real sibling repositories, not fixtures alone.
+- **Library development:** On 2 January 2027, Tom approved retiring Effigy
+  dependency linking and pinning. Give each package its own test harness and
+  reference Git tags from projects that consume it.
 - **Sustainable internals:** semantic crate boundaries and clear command
   groups matter more than accumulating convenience aliases.
 

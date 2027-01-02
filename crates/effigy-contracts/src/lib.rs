@@ -791,9 +791,6 @@ fn run_contract_row(
     if let Some(home) = isolated_home {
         command.env("HOME", home);
     }
-    for key in &fixtures.row_env_remove {
-        command.env_remove(key);
-    }
     for (key, value) in &fixtures.row_env {
         command.env(key, value);
     }
@@ -993,7 +990,6 @@ fn expand_contract_fixture_tokens(
     // Parse the indexed command before allocating fixtures. Substitute values
     // into existing arguments so spaces and quotes in paths stay literal.
     fixtures.row_env.clear();
-    fixtures.row_env_remove.clear();
     let mut args = split_shell_like_args(&command.replace("<name>", "test"))?;
     if args.first().map(String::as_str) != Some("effigy") {
         return Err("index command must start with `effigy`".to_owned());
@@ -1025,25 +1021,6 @@ fn expand_contract_fixture_tokens(
             &mut args,
             "<fixture_skill_consumer>",
             &consumer.to_string_lossy(),
-        );
-    }
-    if args
-        .iter()
-        .any(|arg| arg.contains("<fixture_deps_consumer>"))
-        || args
-            .iter()
-            .any(|arg| arg.contains("<fixture_deps_library>"))
-    {
-        let (consumer, library) = create_deps_contract_fixtures(fixtures)?;
-        replace_contract_token(
-            &mut args,
-            "<fixture_deps_consumer>",
-            &consumer.to_string_lossy(),
-        );
-        replace_contract_token(
-            &mut args,
-            "<fixture_deps_library>",
-            &library.to_string_lossy(),
         );
     }
     if args
@@ -1195,8 +1172,6 @@ fn refuse_unknown_contract_fixture_placeholders(args: &[String]) -> Result<(), S
         "<fixture_qa_groups_run_id>",
         "<fixture_skill_source>",
         "<fixture_skill_consumer>",
-        "<fixture_deps_consumer>",
-        "<fixture_deps_library>",
         "<fixture_container_render>",
         "<fixture_release_platform>",
         "<fixture_container_up>",
@@ -1250,7 +1225,6 @@ struct ContractFixtures {
     directories: Vec<tempfile::TempDir>,
     qa_group: Option<Result<(PathBuf, String), String>>,
     row_env: BTreeMap<String, String>,
-    row_env_remove: Vec<String>,
 }
 
 impl ContractFixtures {
@@ -1260,7 +1234,6 @@ impl ContractFixtures {
             directories: Vec::new(),
             qa_group: None,
             row_env: BTreeMap::new(),
-            row_env_remove: Vec::new(),
         }
     }
 
@@ -1403,131 +1376,6 @@ fn create_skill_contract_fixtures(
     )
     .map_err(|error| error.to_string())?;
     Ok((source, consumer))
-}
-
-fn create_deps_contract_fixtures(
-    fixtures: &mut ContractFixtures,
-) -> Result<(PathBuf, PathBuf), String> {
-    let fixture_root = fixtures
-        .directory("effigy-deps-contract-", FixturePlacement::External)
-        .map_err(|error| error.to_string())?;
-    let cargo_home = effigy_test_support::cargo::fixture_cargo_home(&fixture_root);
-    for (key, value) in effigy_test_support::cargo::isolated_env_entries(&cargo_home) {
-        match value {
-            Some(value) => {
-                fixtures.row_env.insert(key.to_owned(), value);
-            }
-            None => fixtures.row_env_remove.push(key.to_owned()),
-        }
-    }
-    let consumer = fixture_root.join("consumer");
-    let library = fixture_root.join("library");
-    std::fs::create_dir_all(library.join("src")).map_err(|error| error.to_string())?;
-    std::fs::write(
-        library.join("Cargo.toml"),
-        "[package]\nname='effigy-contract-link-fixture'\nversion='0.1.0'\nedition='2021'\n",
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(
-        library.join("package.json"),
-        "{\"name\":\"@effigy/contract-link-fixture\",\"version\":\"0.1.0\"}\n",
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(library.join("src/lib.rs"), "pub fn value() {}\n")
-        .map_err(|error| error.to_string())?;
-    run_fixture_command(&library, "git", &["init", "-q"], None, None)?;
-    run_fixture_command(
-        &library,
-        "git",
-        &["config", "user.email", "effigy-fixture@example.test"],
-        None,
-        None,
-    )?;
-    run_fixture_command(
-        &library,
-        "git",
-        &["config", "user.name", "Effigy Fixture"],
-        None,
-        None,
-    )?;
-    run_fixture_command(&library, "git", &["add", "."], None, None)?;
-    run_fixture_command(&library, "git", &["commit", "-qm", "fixture"], None, None)?;
-
-    std::fs::create_dir_all(consumer.join("src")).map_err(|error| error.to_string())?;
-    std::fs::write(
-        consumer.join("package.json"),
-        "{\"dependencies\":{\"@effigy/contract-link-fixture\":\"file:../library\"}}\n",
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(
-        consumer.join("Cargo.toml"),
-        format!(
-            "[package]\nname='effigy-contract-link-consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\neffigy-contract-link-fixture={{git='file://{}'}}\n",
-            library.display()
-        ),
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(consumer.join("src/lib.rs"), "pub fn consumer() {}\n")
-        .map_err(|error| error.to_string())?;
-    run_fixture_command(
-        &consumer,
-        "cargo",
-        &["generate-lockfile"],
-        None,
-        Some(&cargo_home),
-    )?;
-    std::fs::write(
-        consumer.join("bun.lock"),
-        concat!(
-            "{\n",
-            "  \"lockfileVersion\": 1,\n",
-            "  \"configVersion\": 1,\n",
-            "  \"workspaces\": {\n",
-            "    \"\": {\n",
-            "      \"dependencies\": {\n",
-            "        \"@effigy/contract-link-fixture\": \"file:../library\",\n",
-            "      },\n",
-            "    },\n",
-            "  },\n",
-            "  \"packages\": {\n",
-            "    \"@effigy/contract-link-fixture\": [\"@effigy/contract-link-fixture@file:../library\", {}],\n",
-            "  },\n",
-            "}\n",
-        ),
-    )
-    .map_err(|error| error.to_string())?;
-    run_fixture_command(&consumer, "git", &["init", "-q"], None, None)?;
-    Ok((consumer, library))
-}
-
-fn run_fixture_command(
-    cwd: &Path,
-    program: impl AsRef<std::ffi::OsStr>,
-    args: &[&str],
-    home: Option<&Path>,
-    cargo_home: Option<&Path>,
-) -> Result<(), String> {
-    let program = program.as_ref();
-    let mut command = Command::new(program);
-    command.args(args).current_dir(cwd);
-    if let Some(home) = home {
-        command.env("HOME", home);
-    }
-    if let Some(cargo_home) = cargo_home {
-        effigy_test_support::cargo::isolate_command(&mut command, cargo_home);
-    }
-    let program = program.to_string_lossy();
-    let output = command
-        .output()
-        .map_err(|error| format!("failed to run {program} fixture command: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{program} fixture command failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
 }
 
 #[derive(Clone, Copy)]

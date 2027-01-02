@@ -54,18 +54,12 @@
   { id = "activate", rhai = "scripts/activate-local-linux-guest.rhai" },
 ] }
 
-# Pure discovery and pinned executable-source acquisition (contract 052 R2).
-# Cargo local-link lockfile workflows: link-owned lock resolution, the
-# recorded clean baseline, committed-pin advances, and unlink restoration.
-# Focused Rust test runs keep Cargo.lock read-only: evidence collection must
-# not rewrite a source-linked consumer lockfile. Pass the usual scope and
-# filter, for example `effigy test:focused -p effigy-deps --lib -E 'test(x)'`.
+# Focused Rust test runs keep Cargo.lock read-only.
 # A `package()` filter needs `-p` for each package it names (or `--workspace`):
 # focused-package-scope.sh refuses an unscoped one before anything builds (#1306).
 "test:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-package-scope.sh sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 }] }
 # Focused repros retain the owning durable-journal budget (600s per test).
 "test:focused:journal-heavy" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/journal-heavy-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1900000 }] }
-"test:deps:shared-process" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove dependency-library fixtures together in one libtest process, including private interrupt controls.", run = [{ run = "sh scripts/oxide-selector.sh test --locked -p effigy-deps --lib --no-fail-fast -- --test-threads=8", timeout_ms = 300000 }] }
 
 "test:docs:parity" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --filterset 'test(documentation_coverage_tests::) & (test(project_local_and_distributed_effigy_skills_have_semantic_parity) | test(public_help_families_and_current_contract_paths_are_documented))' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 600000 }] }
 
@@ -707,14 +701,15 @@
 "qa:architecture:crate-dag" = { visibility = "internal", group = "Maintenance", description = "Enforce workspace crate layers and the Barge gateway boundary.", run = "python3 -I -B scripts/check-crate-dag.py" }
 "qa:architecture:runner-boundaries" = { visibility = "internal", group = "Maintenance", description = "Ratchet production dependencies between runner modules.", run = "python3 -I -B scripts/check-runner-boundaries.py" }
 "qa:architecture:json-contracts" = { visibility = "internal", group = "Maintenance", description = "Register every production runner schema ID and ratchet hand-built json! payloads.", run = "python3 -I -B scripts/check-json-contracts.py" }
-"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate and runner layers, Barge boundaries, the kernel ratchet, JSON contracts, runtime-container drift and container exec readiness.", run = [
-  { concurrency = 6, parallel = [
+"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate and runner layers, Barge boundaries, the kernel ratchet, JSON contracts, runtime-container drift, secret-history audit and container exec readiness.", run = [
+  { concurrency = 7, parallel = [
     { task = "qa:kernel-ratchet" },
     { task = "qa:architecture:runtime-container-drift" },
     { task = "qa:architecture:barge-container-boundary" },
     { task = "qa:architecture:crate-dag" },
     { task = "qa:architecture:runner-boundaries" },
     { task = "qa:architecture:json-contracts" },
+    { task = "release:secrets:audit" },
   ] },
   { task = "qa:architecture:container-exec-readiness" },
 ] }

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 LAYERS = [
     "core catalog changelog data env exec json-schema process runtime-plan state",
-    "ui context deps kernel test-support tui cli secrets",
+    "ui context kernel test-support tui cli secrets",
     "manifest routing scan bootstrap docs-policy",
     "tasks execution",
     "containers release rhai managed contracts",

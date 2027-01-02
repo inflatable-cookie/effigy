@@ -152,7 +152,7 @@ fn help_and_flag_dynamic_groups_and_builtins() {
 
 #[test]
 fn help_and_flag_argv_refuses() {
-    const HELP_TOPICS_GUIDANCE: &str = "use `effigy help` for the grouped command list, `effigy help <group>` with one of work, local, repo, deliver, extend, admin, or `effigy help <command>` with one of bootstrap, bundle, changelog, config, container, contracts, defer, deps, docs, doctor, exec, fmt, fmt-rust, gateway, help, init, release, rhai, runs, scan, secrets, service, skill, state, tasks, test, uninstall, version, workspace";
+    const HELP_TOPICS_GUIDANCE: &str = "use `effigy help` for the grouped command list, `effigy help <group>` with one of work, local, repo, deliver, extend, admin, or `effigy help <command>` with one of bootstrap, bundle, changelog, config, container, contracts, defer, docs, doctor, exec, fmt, fmt-rust, gateway, help, init, release, rhai, runs, scan, secrets, service, skill, state, tasks, test, uninstall, version, workspace";
     super::assert_cmd_err_eq(&[
         ("--json-envelope", "unknown argument: --json-envelope"),
         ("--verbose-root doctor", "unknown argument: --verbose-root"),
