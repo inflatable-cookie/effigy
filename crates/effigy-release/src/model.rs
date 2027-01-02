@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use effigy_changelog::BumpKind;
 use effigy_manifest::ManifestError;
 
 use crate::{
@@ -10,13 +9,8 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct ReleaseConfig {
-    pub version_source: ResolvedVersionSource,
-    pub changelog_path: PathBuf,
-    pub pre_1_0: bool,
-    pub initial_tag_current_version: bool,
     pub sync_files: Vec<ResolvedSyncFile>,
     pub gates: Vec<ResolvedGate>,
-    pub tag_format: String,
 }
 
 #[derive(Debug, Clone)]
@@ -122,21 +116,6 @@ pub enum FileMutationApply {
     /// Delete a file the prepare folds into the release: a `changelog.d`
     /// fragment. Its snapshot restores the exact bytes on rollback.
     Remove,
-}
-
-#[derive(Debug, Clone)]
-pub struct ReleaseContext {
-    pub repo_root: PathBuf,
-    pub config: ReleaseConfig,
-    pub current_version: semver::Version,
-    pub parsed_changelog: effigy_changelog::Changelog,
-    pub changelog_diagnostics: Vec<String>,
-    pub unreleased_counts: BTreeMap<String, usize>,
-    pub unreleased_empty: bool,
-    pub suggested_bump: BumpKind,
-    pub next_version: Option<semver::Version>,
-    pub tag: Option<String>,
-    pub blockers: Vec<String>,
 }
 
 #[derive(Debug)]

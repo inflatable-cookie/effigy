@@ -2,7 +2,7 @@ use super::prepare_helpers::unexpected_lockfile_change;
 use super::{
     apply_release_mutations, collect_release_gate_run, collect_release_status, gate_outcome_word,
     git_create_tag, git_modified_files, is_optional_next_version_blocker, load_release_config,
-    load_release_context, load_release_gates, plan_release_pipeline, render_release_gate_run_json,
+    load_release_gates, plan_release_pipeline, render_release_gate_run_json,
     render_release_gate_run_text, render_release_status_json, render_release_status_text,
     restore_mutation_snapshots, run::plan_prepare_mutations, run_release_gates,
     run_release_gates_with_observer, run_release_gates_with_progress, snapshot_mutation_paths,
@@ -250,15 +250,12 @@ task = "release:publish"
 #[test]
 fn initial_tag_current_version_selects_current_and_omits_version_mutation() {
     let root = write_initial_release_repo("initial-current", true);
-    let context = load_release_context(&root).expect("release context");
-
-    assert_eq!(context.next_version, Some(semver::Version::new(0, 1, 0)));
-    assert_eq!(context.suggested_bump, super::BumpKind::None);
-    assert_eq!(context.tag.as_deref(), Some("v0.1.0"));
-    assert!(context.blockers.is_empty(), "{:?}", context.blockers);
-
     let plan = plan_release_pipeline(&root).expect("release plan");
     assert!(plan.ready, "{:?}", plan.blockers);
+    let app = plan.primary_identity().expect("semver identity");
+    assert_eq!(app.next_version, Some(semver::Version::new(0, 1, 0)));
+    assert_eq!(app.bump.as_deref(), Some("none"));
+    assert_eq!(app.tag.as_deref(), Some("v0.1.0"));
     let mutations = plan_prepare_mutations(&plan).expect("prepare mutations");
     assert_eq!(
         mutations
@@ -478,9 +475,6 @@ fn load_release_config_rejects_secondary_package_json_without_version() {
 #[test]
 fn current_version_release_requires_the_first_tag_opt_in() {
     let root = write_initial_release_repo("initial-disabled", false);
-    let context = load_release_context(&root).expect("release context");
-    // Without the opt-in the release plans a bump, never the current version.
-    assert_eq!(context.next_version, Some(semver::Version::new(0, 1, 1)));
     let plan = plan_release_pipeline(&root).expect("release plan");
     let app = plan.primary_identity().expect("semver identity");
     assert_eq!(app.next_version, Some(semver::Version::new(0, 1, 1)));
@@ -505,11 +499,14 @@ fn initial_tag_current_version_rejects_an_existing_local_tag() {
         .expect("write tag ref");
     assert!(status.success());
 
-    let context = load_release_context(&root).expect("release context");
-    assert!(context
-        .blockers
-        .iter()
-        .any(|blocker| blocker == "initial release tag already exists locally: v0.1.0"));
+    let plan = plan_release_pipeline(&root).expect("release plan");
+    let app = plan.primary_identity().expect("semver identity");
+    assert_eq!(app.tag.as_deref(), Some("v0.1.0"));
+    assert_eq!(
+        plan.blockers,
+        ["release tag already exists locally: v0.1.0"]
+    );
+    assert!(!plan.ready);
 }
 
 #[test]
@@ -521,15 +518,13 @@ fn initial_tag_current_version_closes_after_the_first_changelog_release() {
     )
     .expect("changelog");
 
-    let context = load_release_context(&root).expect("release context");
-    assert_eq!(context.next_version, Some(semver::Version::new(0, 1, 1)));
     let plan = plan_release_pipeline(&root).expect("release plan");
     let app = plan.primary_identity().expect("semver identity");
     assert_eq!(app.next_version, Some(semver::Version::new(0, 1, 1)));
 }
 
 #[test]
-fn release_context_accepts_free_prose_in_release_sections() {
+fn release_plan_accepts_free_prose_in_release_sections() {
     let root = write_initial_release_repo("prose-sections", false);
     fs::write(
         root.join("CHANGELOG.md"),
@@ -537,17 +532,10 @@ fn release_context_accepts_free_prose_in_release_sections() {
     )
     .expect("changelog");
 
-    let context = load_release_context(&root).expect("release context");
-
-    assert!(
-        !context
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("changelog")),
-        "prose must not block the release context: {:?}",
-        context.blockers
-    );
-    assert_eq!(context.next_version, Some(semver::Version::new(0, 1, 1)));
+    let plan = plan_release_pipeline(&root).expect("release plan");
+    assert!(plan.ready, "{:?}", plan.blockers);
+    let app = plan.primary_identity().expect("semver identity");
+    assert_eq!(app.next_version, Some(semver::Version::new(0, 1, 1)));
 }
 
 #[test]
@@ -1063,25 +1051,15 @@ fn write_empty_unreleased_repo(name: &str) -> PathBuf {
 #[test]
 fn status_gate_check_passes_with_empty_unreleased_and_reports_no_next_version() {
     let root = write_empty_unreleased_repo("status-empty-unreleased");
-    let context = load_release_context(&root).expect("release context");
-    assert!(context.unreleased_empty);
-    assert_eq!(context.next_version, None);
-    assert!(
-        context
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("unreleased changelog section has no entries")),
-        "{:?}",
-        context.blockers
+    let plan = plan_release_pipeline(&root).expect("release plan");
+    assert!(!plan.ready);
+    assert_eq!(
+        plan.blockers,
+        ["unreleased changelog section has no entries"]
     );
-
     let report = run_release_gates(&root, &[shell_gate("ok", "true")], true);
     assert!(report.results.iter().all(|gate| gate.passed));
-    let status = collect_release_status(
-        &crate::plan_release_pipeline(&root).expect("release plan"),
-        true,
-        report,
-    );
+    let status = collect_release_status(&plan, true, report);
     assert!(status.gates_passed);
     assert!(status.gate_check_passed());
     assert!(!status.ready);
@@ -1137,31 +1115,21 @@ fn status_gate_check_still_fails_for_non_version_blockers() {
     // proposal: passing gates must not excuse it.
     let root = write_empty_unreleased_repo("status-version-mismatch");
     fs::write(root.join("VERSION"), "0.2.2\n").expect("version");
-    let context = load_release_context(&root).expect("release context");
+    let plan = plan_release_pipeline(&root).expect("release plan");
     assert!(
-        context
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("version file reports")),
+        plan.blockers.iter().any(|blocker| {
+            blocker == "version file reports 0.2.2 but latest changelog release is 0.2.1"
+        }),
         "{:?}",
-        context.blockers
+        plan.blockers
     );
 
     let report = run_release_gates(&root, &[shell_gate("ok", "true")], true);
-    let status = collect_release_status(
-        &crate::plan_release_pipeline(&root).expect("release plan"),
-        true,
-        report,
-    );
+    let status = collect_release_status(&plan, true, report);
     assert!(status.gates_passed);
     assert!(!status.gate_check_passed());
     assert!(!status.ready);
 }
-
-// The plan-level empty-unreleased blocker is pinned by
-// `status_gate_check_passes_with_empty_unreleased_and_reports_no_next_version`,
-// which runs `plan_release_pipeline` on the same fixture shape and asserts the
-// blocker string and `!ready` with gates proven passing.
 
 #[test]
 fn optional_next_version_blocker_matches_only_absent_proposals() {

@@ -13,7 +13,7 @@ mod version;
 
 pub use model::{
     FileMutationApply, FileMutationPlan, GateExecutionReport, GateResult, ReleaseConfig,
-    ReleaseContext, ReleaseError, ReleaseGateRun, ReleaseStatus,
+    ReleaseError, ReleaseGateRun, ReleaseStatus,
 };
 pub use pipeline::{
     plan_release_pipeline, plan_release_pipeline_scoped, plan_release_pipeline_with_version,
@@ -21,7 +21,6 @@ pub use pipeline::{
     ReleaseIdentityPlan, ReleasePipeline, ReleasePipelinePlan, ReleaseRunSummary, ResolvedArtifact,
     ResolvedIdentity, ResolvedTarget, TargetKind, RELEASE_STAGES,
 };
-use prepare_helpers::{apply_bump, unreleased_counts};
 pub use prepare_helpers::{
     apply_release_mutations, gate_blockers, gate_blockers_if_checked,
     render_prepared_changelog_contents, restore_mutation_snapshots, snapshot_mutation_paths,
@@ -173,27 +172,14 @@ pub fn load_release_config(root: &Path) -> Result<ReleaseConfig, ReleaseError> {
         .and_then(|config| config.tag_format.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("v{version}")
-        .to_owned();
+        .unwrap_or("v{version}");
     if !tag_format.contains("{version}") {
         return Err(ReleaseError::TaskInvocation(
             "release.tag-format must contain `{version}`".to_owned(),
         ));
     }
 
-    Ok(ReleaseConfig {
-        version_source,
-        changelog_path,
-        pre_1_0: manifest_release
-            .and_then(|config| config.pre_1_0)
-            .unwrap_or(true),
-        initial_tag_current_version: manifest_release
-            .and_then(|config| config.initial_tag_current_version)
-            .unwrap_or(false),
-        sync_files,
-        gates,
-        tag_format,
-    })
+    Ok(ReleaseConfig { sync_files, gates })
 }
 
 /// Load only `[release.gates]` for `effigy release gates`.
@@ -818,78 +804,6 @@ fn run_release_gate_with_platform(
     };
     result.log_path = gate_reports::persist_gate_result_log(root, &result, &started_at);
     result
-}
-
-pub fn load_release_context(root: &Path) -> Result<ReleaseContext, ReleaseError> {
-    let config = load_release_config(root)?;
-    let current_version = read_current_version(&config.version_source)?;
-    let source = pipeline::load_changelog_source(&config.changelog_path)?;
-    let parsed_changelog = source.changelog;
-    let changelog_diagnostics = source
-        .diagnostics
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let unreleased_counts = unreleased_counts(&parsed_changelog);
-    let unreleased_empty = unreleased_counts.values().copied().sum::<usize>() == 0;
-    let initial_tag_current_version =
-        config.initial_tag_current_version && parsed_changelog.latest_version().is_none();
-    let suggested_bump = if initial_tag_current_version {
-        BumpKind::None
-    } else {
-        suggested_bump(&parsed_changelog, &current_version, config.pre_1_0)
-    };
-    let next_version = if initial_tag_current_version {
-        Some(current_version.clone())
-    } else {
-        apply_bump(&current_version, suggested_bump)
-    };
-    let tag = next_version
-        .as_ref()
-        .map(|version| format_release_tag(&config.tag_format, version));
-
-    let mut blockers = Vec::new();
-    if !changelog_diagnostics.is_empty() {
-        blockers.push(format!(
-            "changelog validation failed with {} issue(s)",
-            changelog_diagnostics.len()
-        ));
-    }
-    if let Some(version) = parsed_changelog
-        .latest_version()
-        .and_then(|release| release.version.clone())
-    {
-        if version != current_version {
-            blockers.push(format!(
-                "version file reports {current_version} but latest changelog release is {version}"
-            ));
-        }
-    }
-    if unreleased_empty {
-        blockers.push("unreleased changelog section has no entries".to_owned());
-    }
-    if initial_tag_current_version {
-        let selected_tag = format_release_tag(&config.tag_format, &current_version);
-        if git_tag_exists(root, &selected_tag)? {
-            blockers.push(format!(
-                "initial release tag already exists locally: {selected_tag}"
-            ));
-        }
-    }
-
-    Ok(ReleaseContext {
-        repo_root: root.to_path_buf(),
-        config,
-        current_version,
-        parsed_changelog,
-        changelog_diagnostics,
-        unreleased_counts,
-        unreleased_empty,
-        suggested_bump,
-        next_version,
-        tag,
-        blockers,
-    })
 }
 
 /// Blockers that describe an absent next-version proposal rather than a failed

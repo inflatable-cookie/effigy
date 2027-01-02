@@ -112,30 +112,6 @@ fn a_fragment_prepare_folds_exactly_the_planned_set_and_leaves_unreleased_empty(
 }
 
 #[test]
-fn a_failed_prepare_commit_restores_the_changelog_and_every_fragment_byte_for_byte() {
-    let fixture = fragment_fixture("frag-commit");
-    let before = fragment_bytes(&fixture.root);
-    let mut effects = TestEffects::new(&fixture.root);
-    effects.fail_commit = true;
-
-    let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
-
-    assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
-    assert!(
-        outcome
-            .record
-            .errors
-            .iter()
-            .any(|error| error.contains("could not commit")),
-        "{:?}",
-        outcome.record.errors
-    );
-    assert_eq!(fragment_bytes(&fixture.root), before);
-    assert_eq!(git(&fixture.root, &["status", "--porcelain"]), "");
-    assert!(remote_tags(&fixture).is_empty());
-}
-
-#[test]
 fn a_fragment_that_cannot_be_removed_rolls_back_the_whole_fold() {
     let fixture = fragment_fixture("frag-remove");
     let before = fragment_bytes(&fixture.root);

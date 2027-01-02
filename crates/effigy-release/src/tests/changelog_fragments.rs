@@ -50,22 +50,10 @@ fn fragment_only_with_an_empty_unreleased_proposes_the_version_its_types_imply()
         "fragment-proposal",
         &[("804-fixed-one.fixed.md", "Fix one.\n")],
     );
-    let context = load_release_context(&root).expect("release context");
-    assert!(
-        !context.unreleased_empty,
-        "fragments are unreleased changes"
-    );
-    assert_eq!(
-        context.next_version.map(|v| v.to_string()),
-        Some("0.2.5".to_owned())
-    );
-    assert!(
-        context.changelog_diagnostics.is_empty(),
-        "{:?}",
-        context.changelog_diagnostics
-    );
-
     let plan = crate::plan_release_pipeline(&root).expect("release plan");
+    let app = plan.primary_identity().expect("semver identity");
+    assert_eq!(app.next_version, Some(semver::Version::new(0, 2, 5)));
+    assert!(!plan.unreleased_empty, "fragments are unreleased changes");
     assert!(plan.changelog_valid, "{:?}", plan.changelog_diagnostics);
     assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
     assert_eq!(plan.changelog_fragments.len(), 1);
@@ -84,11 +72,9 @@ fn a_removed_fragment_proposes_a_minor_bump_pre_1_0() {
         "fragment-removed",
         &[("804-removed-one.removed.md", "**Breaking:** Removed.\n")],
     );
-    let context = load_release_context(&root).expect("release context");
-    assert_eq!(
-        context.next_version.map(|v| v.to_string()),
-        Some("0.3.0".to_owned())
-    );
+    let plan = crate::plan_release_pipeline(&root).expect("release plan");
+    let app = plan.primary_identity().expect("semver identity");
+    assert_eq!(app.next_version, Some(semver::Version::new(0, 3, 0)));
 }
 
 #[test]
@@ -102,9 +88,9 @@ fn status_and_plan_never_change_the_changelog_or_any_fragment() {
     );
     let before = snapshot(&root);
 
-    load_release_context(&root).expect("release context");
-    crate::plan_release_pipeline(&root).expect("release plan");
-
+    let plan = crate::plan_release_pipeline(&root).expect("release plan");
+    assert_eq!(snapshot(&root), before);
+    collect_release_status(&plan, false, GateExecutionReport::empty());
     assert_eq!(snapshot(&root), before);
 }
 
