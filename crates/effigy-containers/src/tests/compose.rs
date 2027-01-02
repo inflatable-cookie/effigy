@@ -1516,19 +1516,29 @@ working_dir = "/var/www/html"
 "#,
         )
         .expect("write manifest");
-        let policy = crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
+        let mut policy =
+            crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("compose");
+        let secret_stage = crate::runtime_secret_stage_dir(&root, "web").expect("secret stage");
         assert!(
             compose.contains(&format!(
                 "{}:/run/effigy/secrets:ro",
-                crate::runtime_secret_stage_dir(&root, "web")
-                    .expect("secret stage")
-                    .display()
+                secret_stage.display()
             )),
             "{compose}"
         );
+        crate::validate_runtime_secret_mount(&policy, &secret_stage).expect("primary bind");
+        let overlay = root.join("overlay.yml");
+        policy.compose_files.push(overlay.clone());
+        for contents in [
+            "services:\n  sibling:\n    volumes_from: [app]\n",
+            "services:\n  app:\n    volumes: !reset []\n",
+        ] {
+            fs::write(&overlay, contents).expect("write overlay");
+            assert!(crate::validate_runtime_secret_mount(&policy, &secret_stage).is_err());
+        }
     });
 }
 

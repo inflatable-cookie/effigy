@@ -430,7 +430,10 @@ source_for_deferrals = true
 `delivery = "runtime-files"` is also accepted.
 
 Effigy stages `runtime.env` and `runtime.json` before Compose starts a
-generated stack or an inline workspace container. It mounts the directory
+generated stack or a workspace activated through the guarded task path.
+Managed inline sessions invoke Compose directly and require a named container
+environment when the manifest declares container secrets. The guarded path
+mounts the directory
 read-only at `runtime_dir`, so startup readers see the values. The host store
 is `~/.effigy/container-runtime-secrets/<checkout-id>/<environment>/`, outside
 the checkout. The environment directory has mode `0700` and the files have

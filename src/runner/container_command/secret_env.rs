@@ -48,10 +48,8 @@ const UNLOCK_FIX: &str =
     "run `effigy secrets unlock` at a terminal, or run `effigy dev` interactively";
 
 /// Resolve the secrets a task's environment apply delivers and report any
-/// undelivered optional keys. The resolved runtime is
-/// returned whole: the activation writes its runtime files once the primary
-/// service is verified, so a stack reused from a bring-up that delivered less
-/// still receives what this session can resolve (effigy#1036).
+/// undelivered optional keys. The environment gate reconciles these files
+/// before startup or when reusing a running stack.
 pub(in crate::runner) fn resolve_secret_runtime_for_apply(
     repo_root: &Path,
 ) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
@@ -674,7 +672,7 @@ pub(in crate::runner) fn runtime_secret_refresh_warnings(
         return Vec::new();
     }
     vec![format!(
-        "container secret(s) {} were written to {runtime_dir}/runtime.json after `{service}` started; services that read this file per request see them now; a service that reads it only at startup needs its process restarted to see them",
+        "container secret(s) {} were written to {runtime_dir}/runtime.json. Services that read this file per request see them now. Restart `{service}` if it was already running and reads secrets only at startup.",
         changed.join(", "),
         service = policy.primary_service,
     )]
@@ -1426,16 +1424,16 @@ catalog = "php-fpm"
             "a value the service already reads is not reported: {line}"
         );
         assert!(
-            line.contains("were written to /run/effigy/secrets/runtime.json after `app` started"),
+            line.contains("were written to /run/effigy/secrets/runtime.json"),
             "{line}"
         );
         assert!(
-            line.contains("services that read this file per request see them now"),
+            line.contains("Services that read this file per request see them now"),
             "{line}"
         );
         assert!(
             line.contains(
-                "a service that reads it only at startup needs its process restarted to see them"
+                "Restart `app` if it was already running and reads secrets only at startup."
             ),
             "{line}"
         );

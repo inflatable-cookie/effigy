@@ -89,14 +89,20 @@ pub fn validate_runtime_secret_mount(
         let mut document: Value =
             serde_yaml::from_str(&policy.read_compose(file)?).map_err(|_| refuse())?;
         document.apply_merge().map_err(|_| refuse())?;
-        if document.get("include").is_some() {
+        if document.get("include").is_some()
+            || matches!(document.get("services"), Some(Value::Tagged(_)))
+        {
             return Err(refuse());
         }
         let Some(services) = document.get("services").and_then(Value::as_mapping) else {
             continue;
         };
         for (name, service) in services {
-            if service.get("extends").is_some() {
+            if matches!(service, Value::Tagged(_))
+                || service.get("extends").is_some()
+                || service.get("volumes_from").is_some()
+                || matches!(service.get("volumes"), Some(Value::Tagged(_)))
+            {
                 return Err(refuse());
             }
             for volume in service

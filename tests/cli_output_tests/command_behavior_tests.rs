@@ -4496,6 +4496,7 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         std::env::var("PATH").expect("PATH")
     );
 
+    let home = effigy_test_support::short_tempdir("pull-prod-home-").expect("private home");
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("container")
         .arg("data")
@@ -4505,11 +4506,8 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         .arg(&root)
         .arg("--json")
         .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
+        .env("HOME", home.path())
+        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
         .env("PATH", path)
         .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
         .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)

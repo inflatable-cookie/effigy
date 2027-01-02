@@ -376,8 +376,8 @@ Injection rules:
   clears previously staged values
 - container secrets use runtime files. Omit `delivery` or set
   `delivery = "runtime-files"`. Manifest loading refuses `"compose-env"`.
-  Generated stacks and inline workspaces stage owner-only files outside the
-  checkout under `~/.effigy/container-runtime-secrets/` before Compose starts.
+  Generated stacks and guarded workspace activations stage owner-only files
+  outside the checkout under `~/.effigy/container-runtime-secrets/` before Compose starts.
   The primary service mounts the directory read-only at `/run/effigy/secrets`
   by default. Build contexts that overlap the store are refused. Refresh
   replaces the files, restarts retain them, and teardown removes them

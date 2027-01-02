@@ -230,7 +230,7 @@ fn mixed_retarget_refuses_even_with_another_deliverable_container_key() {
 }
 
 #[test]
-fn unchanged_optional_container_key_keeps_staged_files_while_locked() {
+fn unchanged_optional_container_key_clears_staged_files_while_locked() {
     let fixture = StackFixture::new();
     let up = ["container", "stack", "up", "--detach"];
     fixture.manifest_with_requirement("['containers']", "runtime-files", false);
@@ -242,8 +242,13 @@ fn unchanged_optional_container_key_keeps_staged_files_while_locked() {
         let message = fixture.success(&fixture.run(args, false));
         assert!(message.contains("container secret `jwt` was not delivered"));
         assert!(message.contains("the vault is locked"));
-        // The identity marker may be refreshed on a successful apply.
-        assert!(fixture.staged_files()[1..] == before[1..]);
+        assert!(fs::read(fixture.runtime_dir().join("runtime.env"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fs::read_to_string(fixture.runtime_dir().join("runtime.json")).unwrap(),
+            "{}"
+        );
     }
 }
 
@@ -701,7 +706,9 @@ concurrent = [
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.root.join(".effigy/runtime/secrets/stack")
+        effigy_containers::with_test_effigy_home(&self.home.path().join(".effigy"), || {
+            effigy_containers::runtime_secret_stage_dir(&self.root, "stack").unwrap()
+        })
     }
 
     fn staged_files(&self) -> [Option<(u64, Vec<u8>)>; 3] {

@@ -96,8 +96,10 @@ fn an_already_running_stack_asks_for_its_required_secret_visibly() {
     let root = fixture.path().to_path_buf();
     write_running_stack_fixture(&root);
 
+    let home =
+        effigy_test_support::short_tempdir("pty-secret-home-").expect("private fixture home");
     let (mut child, mut master) =
-        spawn_on_a_pty_with_env(PREPARE_CASE, &prepare_environment(&root));
+        spawn_on_a_pty_with_env(PREPARE_CASE, &prepare_environment(&root, home.path()));
     let mut transcript = String::new();
     if !wait_for(&mut master, &mut transcript, |text| text.contains(PROMPT)) {
         stop(&mut child);
@@ -706,10 +708,8 @@ exit 0
 
 /// What the preparation case runs with: the fake runtime, a private home, and
 /// no session access, so its required key must be asked for.
-fn prepare_environment(root: &Path) -> Vec<(String, String)> {
+fn prepare_environment(root: &Path, home: &Path) -> Vec<(String, String)> {
     let bin = root.join("bin");
-    let home = root.join("home");
-    fs::create_dir_all(&home).expect("mkdir fixture home");
     vec![
         (FIXTURE_ROOT.to_owned(), root.display().to_string()),
         (
@@ -722,7 +722,7 @@ fn prepare_environment(root: &Path) -> Vec<(String, String)> {
         ("EFFIGY_COMPOSE_BACKEND".to_owned(), "docker".to_owned()),
         (
             "EFFIGY_TEST_CONTAINERS_HOME".to_owned(),
-            root.join(".effigy").display().to_string(),
+            home.join(".effigy").display().to_string(),
         ),
         (
             "EFFIGY_TEST_DOCKER_LOG".to_owned(),
