@@ -442,11 +442,7 @@ fn register_refuses_a_sentinel_that_has_exited_and_still_settles() {
         .unwrap();
     // SAFETY: the exact unreaped sentinel child this run started.
     assert_eq!(unsafe { libc::kill(sentinel.pid as i32, libc::SIGKILL) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !layered_helper_gone(&sentinel) {
-        assert!(Instant::now() < deadline, "the sentinel must exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_reapable(&sentinel);
     for _ in 0..2 {
         let error = run
             .register_receipt(&ticket)
@@ -461,6 +457,33 @@ fn register_refuses_a_sentinel_that_has_exited_and_still_settles() {
         settled.is_ok(),
         "a dead sentinel must not stop its live owner from settling: {settled:?}"
     );
+}
+
+/// Wait until this child's exit can be collected, and leave it for its owner to
+/// collect. A process table can show a killed child gone before that.
+fn wait_until_reapable(identity: &ProcessIdentity) {
+    loop {
+        // SAFETY: zeroed storage is valid for siginfo_t, and WNOWAIT only
+        // observes this exact unreaped child of the test.
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                identity.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted,
+            "waiting for the killed sentinel: {error}"
+        );
+    }
 }
 
 fn reap_test_child(identity: &ProcessIdentity) {
