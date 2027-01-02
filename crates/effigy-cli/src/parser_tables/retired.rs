@@ -117,6 +117,25 @@ fn retired_spellings_refuse_with_actionable_messages() {
                 "CHANGELOG.md",
             ],
         ),
+        // host-run request client & tasks request
+        (
+            &[
+                "--host-run-request-id",
+                "00000000-0000-4000-8000-000000000001",
+                "heavy-check",
+            ],
+            &["--run-id <key>"],
+        ),
+        (
+            &["tasks", "request", "status"],
+            &["effigy run status <key>"],
+        ),
+        // graph
+        (&["graph"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
+        (&["graph", "--help"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
+        (&["graph", "explore", "x"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
+        // tasks migrate
+        (&["tasks", "migrate"], &["`effigy tasks migrate` is retired"]),
     ];
     super::assert_err_contains(cases);
 }
