@@ -1603,65 +1603,6 @@ primary_service = "app"
 }
 
 #[test]
-fn validate_compose_backend_runtime_checks_staged_source_instead_of_temp_checkout() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("staged-colima-path-preflight");
-    let temporary = root.join("temporary");
-    let source = temporary.join("source");
-    // Only model paths under this existing, non-temporary mount. The preflight
-    // does not publish files there; all fixture writes stay under `root`.
-    // A sibling of `source` would still be under /tmp on hosted runners.
-    let shared = std::env::current_dir()
-        .expect("current directory")
-        .canonicalize()
-        .expect("existing shared mount");
-    let colima = root.join("colima");
-    fs::create_dir_all(&source).expect("source");
-    fs::create_dir_all(colima.join("private")).expect("profile");
-    let _env = effigy_test_support::env::ScopedEnv::set_many(&[
-        ("TMPDIR", temporary.as_os_str().to_owned()),
-        ("COLIMA_HOME", colima.as_os_str().to_owned()),
-    ]);
-    fs::write(source.join("effigy.toml"),
-        "[containers.web]\ncompose_file = 'compose.yml'\nprimary_service = 'app'\nprofile = 'private'\n")
-        .expect("manifest");
-    fs::write(
-        source.join("compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
-    fs::write(
-        colima.join("private/colima.yaml"),
-        format!(
-            "mounts:\n- location: {}\n  writable: true\n",
-            shared.display()
-        ),
-    )
-    .expect("profile mounts");
-    let mut policy = crate::tests::fixture_policy(&source, Some("web")).expect("policy");
-    // Rebase only the in-memory snapshot's logical address. Validation still
-    // reads the real rendered bytes, without publishing into the modeled mount.
-    let render = policy.render.as_mut().expect("Compose snapshot");
-    let original = render.path.clone();
-    render.path = shared;
-    policy.compose_files = policy
-        .compose_files
-        .iter()
-        .map(|path| {
-            render
-                .path
-                .join(path.strip_prefix(&original).expect("snapshot input"))
-        })
-        .collect();
-    policy.workspace_source = crate::artifact_source::WorkspaceSource::Staged;
-    with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
-        crate::validate_compose_backend_runtime(&source, &policy).expect("reachable staged source");
-        policy.workspace_source = crate::artifact_source::WorkspaceSource::Checkout;
-        assert!(crate::validate_compose_backend_runtime(&source, &policy).is_err());
-    });
-}
-
-#[test]
 fn validate_compose_backend_runtime_refuses_unmodelled_mount_inputs_for_colima_only() {
     let _lock = crate::test_env_lock();
     let root = temp_repo("colima-unmodelled-mount-input");
@@ -1819,124 +1760,26 @@ primary_service = "app"
 }
 
 #[test]
-fn inspection_policy_loads_skip_missing_staged_colima_mount_while_render_loads_refuse() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inspection-staged-mount");
-    let colima = root.join("colima");
-    fs::create_dir_all(colima.join("effigy-release")).expect("profile dir");
-    fs::write(
-        colima.join("effigy-release/colima.yaml"),
-        format!(
-            "mounts:\n  - location: {}\n    writable: true\n",
-            root.join("missing-release-source").display()
-        ),
-    )
-    .expect("colima config");
-    let _env = effigy_test_support::env::ScopedEnv::set_many(&[(
-        "COLIMA_HOME",
-        colima.as_os_str().to_owned(),
-    )]);
-
-    fs::create_dir_all(root.join("infra/dev/catalog/builder")).expect("catalog dir");
-    fs::write(
-        root.join("infra/dev/catalog/builder/service.toml"),
-        "[service]\nname = \"builder\"\n",
-    )
-    .expect("service.toml");
-    fs::write(
-        root.join("infra/dev/catalog/builder/compose.fragment.yml"),
-        "services:\n  '{{ service_name }}':\n    image: example.invalid/builder\n    volumes:\n      - '{{ repo_root }}:/workspace:ro'\n",
-    )
-    .expect("compose fragment");
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
-[containers]
-default = "web"
-
-[containers.web]
-project_name = "app-dev"
-primary_service = "postgres"
-
-[containers.web.services.postgres]
-catalog = "postgres"
-
-[containers."linux-release"]
-driver = "colima"
-profile = "effigy-release"
-workspace_source = "staged"
-project_name = "effigy-artifact-builder-v1"
-primary_service = "builder"
-
-[containers."linux-release".services.builder]
-catalog = "builder"
-"#,
-    )
-    .expect("manifest");
-
-    let policies = crate::load_all_container_policies(&root).expect("all policies for inspection");
-    assert_eq!(policies.len(), 2);
-    let release = policies
-        .iter()
-        .find(|policy| policy.name == "linux-release")
-        .expect("linux-release policy");
-    assert_eq!(
-        release.workspace_source,
-        crate::artifact_source::WorkspaceSource::Staged
-    );
-
-    let inspected = crate::load_container_policy_for_inspection(&root, Some("linux-release"))
-        .expect("single inspection policy");
-    assert_eq!(
-        inspected.workspace_source,
-        crate::artifact_source::WorkspaceSource::Staged
-    );
-
-    for render_error in [
-        crate::load_container_policy(&root, Some("linux-release")).unwrap_err(),
-        crate::prepare_container_policy(&root, Some("linux-release")).unwrap_err(),
-        crate::load_container_policy_for_creation(&root, Some("linux-release")).unwrap_err(),
-    ] {
+fn removed_workspace_source_refuses_before_preparing_the_checkout() {
+    let fixture = effigy_test_support::Fixture::new("removed-workspace-source-").unwrap();
+    let root = fixture.path();
+    for source in ["'staged'", "'checkout'", "true"] {
+        fs::write(
+            root.join("effigy.toml"),
+            format!("[containers.web]\nworkspace_source = {source}\n"),
+        )
+        .unwrap();
+        let error = crate::load_container_policy_for_creation(root, Some("web"))
+            .unwrap_err()
+            .to_string();
         assert!(
-            render_error
-                .to_string()
-                .contains("shares no writable host mount"),
-            "render/prepare path must still enforce writable Colima mount: {render_error}"
+            error.contains("Delete `workspace_source`. Effigy always uses the checkout."),
+            "{error}"
         );
+        assert!(!root.join(".effigy").exists());
     }
-
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
-[containers."linux-release"]
-driver = "colima"
-profile = "effigy-release"
-workspace_source = "bogus"
-project_name = "effigy-artifact-builder-v1"
-primary_service = "builder"
-
-[containers."linux-release".services.builder]
-catalog = "builder"
-"#,
-    )
-    .expect("invalid workspace_source manifest");
-    assert!(
-        crate::load_all_container_policies(&root).is_err(),
-        "inspection path must still reject invalid workspace_source values"
-    );
-    assert!(
-        crate::load_container_policy_for_inspection(&root, Some("linux-release")).is_err(),
-        "single inspection path must still reject invalid workspace_source values"
-    );
 }
 
-/// Read-only inspection must not require the host state root: inside a
-/// workspace container `.effigy/state` is root-masked by design (contract
-/// 052 §7.1), and `container hosts` runs there as the non-root workspace
-/// user. The recorded-backend read at render finish used to refuse the
-/// whole inspection load with `PermissionDenied`; inspection now degrades
-/// to the declared backend selection, while the full (render) load keeps
-/// the fail-closed refusal.
 #[test]
 fn inspection_policy_loads_when_checkout_state_is_unreadable() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

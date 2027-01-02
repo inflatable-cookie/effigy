@@ -837,22 +837,13 @@ builds never share a builder with another checkout's source. A runtime-scoped
 checkout keeps its generation token instead, and the flag cannot be combined
 with `share_runtime_identity = true`.
 
-Containers that declare `workspace_source = "staged"` bind a staged source
-closure under the Colima profile's own writable mount instead of a host path the
-VM would silently replace with an empty directory. Inside a shared mount the
-checkout's own path stays bound and nothing is staged. Build contexts that name
-the checkout also use that staged tree, so the guest can read the Dockerfile;
-relative Dockerfile names and unrelated build fields stay unchanged. For local
-development installs, Linux guest binaries are built ahead of time by
+Colima must be able to reach the checkout path and the Compose inputs. For
+local development installs, Linux guest binaries are built ahead of time by
 `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS=<triple> effigy
 install:local:linux`) and co-located beside the host binary at
 `<host_binary.parent()>/guest/<triple>/effigy` (or overridden via
 `EFFIGY_WORKSPACE_GUEST_BINARY=<path>`), so container boot performs only a
-read-only lookup. Runtime
-path checks run after Compose staging and judge the effective source and
-Compose inputs, rather than rejecting a temporary checkout whose staged paths
-are reachable. The profile configuration is only read: no mount, profile
-setting or VM is added or changed. Profile reads and managed writes use
+read-only lookup. Profile reads and managed writes use
 `COLIMA_HOME` when set, matching Colima itself; otherwise they use
 `HOME/.colima`.
 

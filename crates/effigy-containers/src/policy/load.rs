@@ -41,7 +41,7 @@ pub fn load_container_policy(
 }
 
 /// Load a single container policy for read-only metadata inspection (host
-/// maps, status, logs) without probing live Colima staging mounts on disk.
+/// maps, status, logs).
 /// Callers that prepare, render, validate, or start a container must use
 /// [`load_container_policy`] or [`load_container_policy_for_creation`].
 ///
@@ -58,7 +58,7 @@ pub fn load_container_policy_for_inspection(
     load_workspace_policy_for_inspection(repo_root, requested_name, None)
 }
 
-/// Resolve the plan's exact workspace binding without live staging probes.
+/// Resolve the plan's exact workspace binding for read-only inspection.
 pub fn load_workspace_policy_for_inspection(
     repo_root: &Path,
     requested_name: Option<&str>,
@@ -71,7 +71,7 @@ pub fn load_workspace_policy_for_inspection(
         false,
         false,
         false,
-        false,
+        None,
     )
     .map(|(policy, _)| policy)
 }
@@ -84,7 +84,7 @@ pub fn load_container_policy_for_migration(
     repo_root: &Path,
     requested_name: Option<&str>,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(repo_root, requested_name, None, false, true, true, true).map(|(policy, _)| policy)
+    load_policy(repo_root, requested_name, None, false, true, true, None).map(|(policy, _)| policy)
 }
 
 /// Resolve user-global library mounts for the manifest's declared bundle.
@@ -237,14 +237,15 @@ fn creation_policy(
     stage: &mut dyn FnMut(CreationPolicyStage),
     publish: impl FnOnce(&EffectiveContainerPolicy) -> Result<(), ContainerPolicyError>,
 ) -> Result<(EffectiveContainerPolicy, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
-    stage(CreationPolicyStage::CheckoutIdentity);
-    effigy_core::worktree_scope::prepare_checkout_token(repo_root).map_err(|error| {
-        ContainerPolicyError::TaskInvocation(format!(
-            "cannot record the checkout identity: {error}"
-        ))
-    })?;
-    stage(CreationPolicyStage::Declaration);
-    let declared = load_container_policy(repo_root, requested_name)?;
+    let (declared, _) = load_policy(
+        repo_root,
+        requested_name,
+        None,
+        false,
+        false,
+        true,
+        Some(stage),
+    )?;
     stage(CreationPolicyStage::RenderInputs);
     super::render::prepare_inputs(&declared)?;
     stage(CreationPolicyStage::ResolvedDeclaration);
@@ -254,14 +255,7 @@ fn creation_policy(
     publish(&resolved.0)?;
     stage(CreationPolicyStage::MountSources);
     super::mounts::prepare_container_mount_sources(&resolved.0)?;
-    // A Compose client that runs inside the VM reads the inputs from the VM, so
-    // an environment whose checkout the profile cannot reach Compose-stages its
-    // published render into the owned mount (effigy#715). Every policy that
-    // reaches Compose through this entry gets the same staged paths, and the
-    // render digest is unchanged, so admission and records are unaffected.
-    let (mut policy, decisions) = resolved;
-    crate::artifact_source::stage_compose_render(&mut policy)?;
-    Ok((policy, decisions))
+    Ok(resolved)
 }
 
 pub fn prepare_container_policy(
@@ -285,7 +279,7 @@ fn load_container_policy_with_workspace_decisions(
         record_optional_extra_mount_decisions,
         false,
         true,
-        true,
+        None,
     )
 }
 
@@ -295,8 +289,8 @@ fn load_policy(
     workspace_override: Option<&ManifestWorkspaceConfig>,
     record_optional_extra_mount_decisions: bool,
     translate_retired_compose_file: bool,
-    resolve_staged_workspace_source: bool,
     require_recorded_backend: bool,
+    creation_stage: Option<&mut dyn FnMut(CreationPolicyStage)>,
 ) -> Result<(EffectiveContainerPolicy, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
     let canonical_root = repo_root
         .canonicalize()
@@ -307,6 +301,15 @@ fn load_policy(
     let repo_root = canonical_root.as_path();
     let manifest_path = repo_root.join(TASK_MANIFEST_FILE);
     let loaded = load_task_manifest_with_inspection(&manifest_path)?;
+    if let Some(stage) = creation_stage {
+        stage(CreationPolicyStage::CheckoutIdentity);
+        effigy_core::worktree_scope::prepare_checkout_token(repo_root).map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "cannot record the checkout identity: {error}"
+            ))
+        })?;
+        stage(CreationPolicyStage::Declaration);
+    }
     let containers = loaded.manifest.containers.as_ref().ok_or_else(|| {
         ContainerPolicyError::TaskInvocation(
             "manifest does not define a `[containers]` registry".to_owned(),
@@ -344,7 +347,6 @@ fn load_policy(
         forced_workspace_data_peer: None,
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
-        resolve_staged_workspace_source,
         require_recorded_backend,
     })
 }
@@ -368,8 +370,7 @@ pub fn declares_container_registry(repo_root: &Path) -> Result<bool, ContainerPo
 }
 
 /// Load every declared container environment's policy for read-only inventory
-/// and host-alias inspection without probing live Colima staging mounts on
-/// disk. Callers that render, stage, validate, or start a container must use
+/// and host-alias inspection. Callers that render, prepare, validate, or start a container must use
 /// [`load_container_policy`] or [`load_container_policy_for_creation`].
 pub fn load_all_container_policies(
     repo_root: &Path,
@@ -412,7 +413,6 @@ pub fn load_all_container_policies(
                 forced_workspace_data_peer: None,
                 record_optional_extra_mount_decisions: false,
                 translate_retired_compose_file: false,
-                resolve_staged_workspace_source: false,
                 require_recorded_backend: false,
             })
             .map(|(policy, _)| policy)
@@ -551,10 +551,6 @@ struct PolicyBuildContext<'a> {
     /// Only `effigy container migrate` renders the retired `compose_file`
     /// declaration; every ordinary caller refuses it.
     translate_retired_compose_file: bool,
-    /// Read-only inspection callers (host-alias resolution, doctor, status,
-    /// volume inventory) skip live Colima staging-mount probing on disk;
-    /// render/prepare/creation/validation callers resolve and enforce it.
-    resolve_staged_workspace_source: bool,
     /// Fail the render finish when the recorded backend cannot be observed.
     /// Read-only inspection callers pass false: they report manifest-derived
     /// metadata (host maps, services, ports), and inside a workspace
@@ -583,7 +579,6 @@ fn build_effective_policy(
         forced_workspace_data_peer,
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
-        resolve_staged_workspace_source,
         require_recorded_backend,
     } = context;
     let translated = if translate_retired_compose_file {
@@ -641,7 +636,6 @@ fn build_effective_policy(
             &project_name,
             effective_manifest,
             volume_borrow.as_ref(),
-            resolve_staged_workspace_source,
             barge_lease.as_deref(),
             &mut draft,
         )?;
@@ -772,7 +766,6 @@ fn build_effective_policy(
             workspace: owner_workspace.as_ref(),
             forced_workspace_data_peer: Some(name),
             record_optional_extra_mount_decisions: false,
-            resolve_staged_workspace_source: false,
             ..context
         })?;
         let owner_volumes = &owner
@@ -898,12 +891,6 @@ fn build_effective_policy(
         ports_declared_explicitly: !host.ports.is_empty(),
         declared_mounts: resolved_host_mounts,
         declared_media_mounts: data.media,
-        // An unreadable spelling is refused by manifest validation; anything
-        // else that is not `staged` keeps the checkout's own path.
-        workspace_source: match config.workspace_source.as_deref().map(str::trim) {
-            Some("staged") => crate::artifact_source::WorkspaceSource::Staged,
-            _ => crate::artifact_source::WorkspaceSource::Checkout,
-        },
         pull_production_hook: data.pull_production,
         health_check: health.check,
         health_timeout_secs: health.timeout_secs.unwrap_or(DEFAULT_HEALTH_TIMEOUT_SECS),

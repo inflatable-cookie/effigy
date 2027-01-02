@@ -587,8 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn host_alias_resolver_allows_linked_worktree_when_unrelated_staged_container_mount_is_absent()
-    {
+    fn host_alias_resolver_allows_linked_worktree_with_an_unrelated_colima_container() {
         let _lock = lock_test();
         let (checkout, colima) = linked_worktree_fixture(
             "unrelated-staged",
@@ -612,7 +611,6 @@ catalog = "postgres"
 [containers."linux-release"]
 driver = "colima"
 profile = "effigy-release"
-workspace_source = "staged"
 project_name = "effigy-artifact-builder-v1"
 primary_service = "builder"
 
@@ -623,7 +621,7 @@ catalog = "builder"
         let _env = EnvGuard::set_many(&[("COLIMA_HOME", Some(colima.display().to_string()))]);
 
         let resolver = HostAliasResolver::for_checkout(&checkout)
-            .expect("host alias resolution must not fail on absent staged Colima mount")
+            .expect("host alias resolution must not fail on an unrelated Colima container")
             .expect("web backing service aliases still resolve");
         let hosts = resolver.hosts();
         assert_eq!(hosts.len(), 1);
@@ -636,7 +634,7 @@ catalog = "builder"
     }
 
     #[test]
-    fn host_alias_resolver_still_refuses_broken_container_policy_beside_staged_container() {
+    fn host_alias_resolver_still_refuses_broken_container_policy_beside_colima_container() {
         let _lock = lock_test();
         let (checkout, colima) = linked_worktree_fixture(
             "broken-beside-staged",
@@ -647,7 +645,6 @@ default = "broken"
 [containers."linux-release"]
 driver = "colima"
 profile = "effigy-release"
-workspace_source = "staged"
 project_name = "effigy-artifact-builder-v1"
 primary_service = "builder"
 

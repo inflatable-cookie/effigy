@@ -872,7 +872,7 @@ mod tests {
             )
         );
         // A clause that explains instead of advising stays in the statement.
-        let detail = "`containers.web.workspace_source must be `checkout` or `staged`; got `link`";
+        let detail = "container `web` has an invalid startup mode; got `foreground`";
         assert_eq!(split_remedy(detail), (detail, None));
     }
 

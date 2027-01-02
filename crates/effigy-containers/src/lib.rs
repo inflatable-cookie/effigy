@@ -24,10 +24,7 @@ pub use runtime_secrets::{
 pub mod session;
 mod workspace;
 
-pub use artifact_source::{
-    ensure_owned_stage_directory, policy_stage, resolve_stage, stage_compose_render, StageBinding,
-    StageManifest, StagePlan, StageState, StagedFile, WorkspaceSource, STAGED_SOURCE_CAP_BYTES,
-};
+pub use artifact_source::STAGED_SOURCE_CAP_BYTES;
 pub use effigy_core::host_alias::HostAlias;
 pub use manager::*;
 pub use ops::ContainerCapturedExecOperation;

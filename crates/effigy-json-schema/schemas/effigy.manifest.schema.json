@@ -357,10 +357,6 @@
         "working_dir": {
           "description": "Working directory inside the workspace container.",
           "type": "string"
-        },
-        "workspace_source": {
-          "description": "Where this environment's `/workspace` source comes from. `checkout`, the\ndefault, binds this checkout's own host path. `staged` binds the\ncheckout's staged source closure under the runtime profile's writable\nhost mount whenever that profile does not share the checkout's path, so\na builder the VM could not reach never compiles an empty directory.",
-          "type": "string"
         }
       },
       "type": "object"

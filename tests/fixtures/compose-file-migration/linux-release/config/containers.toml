@@ -5,10 +5,7 @@ profile = "effigy-release"
 compose_file = "infra/release/linux/docker-compose.yml"
 # The builder compiles this checkout's source. The `/workspace` bind is
 # read-only (effigy#749): compile output stays inside the owned builder and the
-# host transfers the three capped artifact roles. A checkout outside the
-# profile's shared mount binds its staged source closure there (effigy#715).
-# Inside a shared mount the checkout itself is the source.
-workspace_source = "staged"
+# host transfers the three capped artifact roles.
 # Stable private builder protocol identity; upgrades reuse this project.
 # The builder owns one project per exact canonical checkout, including an
 # unmarked primary checkout, so two checkouts on one host never share it.

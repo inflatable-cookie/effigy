@@ -34,10 +34,9 @@ surfaces.
 Colima profile metadata and managed configuration use the explicit
 `COLIMA_HOME` namespace, falling back to `HOME/.colima` only when it is unset
 or empty. A profile name never selects configuration from another home.
-For a declared, resolved staged workspace, the source bind and checkout build
-context use the owned staged tree. Builder runtime preflight checks the staged
-Compose inputs before any runtime effect; the original temporary checkout path
-is not treated as a guest bind. Mount-size and ownership checks still apply.
+
+Workspace binds and checkout build contexts use the checkout path. Colima
+preflight verifies that the runtime can reach the checkout and Compose inputs.
 
 Detached workspace supervisors bind explicit host routing in their post-preparation
 declaration: Colima home/cache, Docker config, temporary paths and the supported

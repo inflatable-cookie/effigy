@@ -54,6 +54,15 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
     let Some(root) = value.as_table() else {
         return Ok(());
     };
+    if let Some(containers) = root.get("containers").and_then(Value::as_table) {
+        for (name, container) in containers {
+            if container.get("workspace_source").is_some() {
+                return Err(format!(
+                    "`[containers.{name}].workspace_source` was removed. Delete `workspace_source`. Effigy always uses the checkout."
+                ));
+            }
+        }
+    }
     if let Some(contracts) = root.get("contracts").and_then(Value::as_table) {
         for (legacy, canonical) in [
             ("schema-index", "schema_index"),

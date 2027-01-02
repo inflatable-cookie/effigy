@@ -458,7 +458,6 @@ One named container environment.
 | `share_runtime_identity` | boolean | Deliberately reuse one Compose identity across linked worktrees. Default `false`. |
 | `startup` | `"attached"` or `"detached"` | Start the container attached in the foreground or detached in the background. |
 | `working_dir` | string | Working directory inside the workspace container. |
-| `workspace_source` | string | Where this environment's `/workspace` source comes from. `checkout`, the default, binds this checkout's own host path. `staged` binds the checkout's staged source closure under the runtime profile's writable host mount whenever that profile does not share the checkout's path, so a builder the VM could not reach never compiles an empty directory. |
 
 ## DataTargetConfig
 
