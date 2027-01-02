@@ -43,9 +43,6 @@ pub use policy::hosts::{
     uses_shared_runtime_identity, EffectiveHostMap, EffectiveHostRoute, HostRouteKind,
     HostScopeKind, InferredBaseDomain,
 };
-pub use policy::inline_workspace::{
-    load_inline_workspace_container_policy, resolve_inline_workspace_exec_working_dir,
-};
 pub use policy::load::{
     declares_container_registry, effective_attach_mode, load_all_container_policies,
     load_container_exec_target, load_container_exec_working_dir, load_container_policy,

@@ -49,7 +49,7 @@ Local container bring-ups can use the adjacent local-dev vault key without a
 prompt, including `container up` and tasks that start the container. CI and
 isolated external task sources do not use that key.
 
-Generated stacks and inline workspaces mount staged secret files read-only at `/run/effigy/secrets`
+Generated stacks mount staged secret files read-only at `/run/effigy/secrets`
 before the primary service starts. They survive container restarts and teardown
 removes them. See the [secrets guide](075-secrets-and-vault-guide.md) for
 configuration and refresh behavior.
@@ -196,9 +196,14 @@ Useful flags:
 - `--wipe-data` deletes persistent named volumes during `reset`
 - `--keep-data` remains accepted as a compatibility alias for reset's default
 - `--json` returns machine-readable payloads for non-interactive paths
-- `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and unlabelled or other projects' resources are never touched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
+- `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and other projects' resources are untouched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
 - `hosts` prints the effective HTTP and TCP host map for this checkout
 - `retire --yes` removes every container, volume (including rendered compact `efv-` caches and container anonymous volumes) and network the backend labels for this checkout; `--keep-data` keeps named and anonymous volumes and lists them, `--worktree` safely retires only a runtime-scoped worktree or marked ephemeral clone (with additive JSON `outcome`: `retired`, `nothing_to_retire`, `not_applicable`, or `incomplete`), and `--dead` retires stacks whose checkout path is gone
+
+A stack from an older inline workspace can be removed with
+`effigy container down --project <PROJECT> --profile <PROFILE>` or
+`effigy container retire --keep-data`. Effigy checks the stack's Compose
+labels against its saved render. Keep that render until teardown finishes.
 
 ## QA Recipe
 
@@ -1507,8 +1512,7 @@ retained).
   volumes are removed.
 - **Coming back.** If the same checkout returns before a sweep, it gets a new
   lease ID without a teardown. The next `up` or task apply then recreates its
-  containers (the label changed) and keeps the volumes. Inline workspace
-  containers are never leased.
+  containers when the label changes and keeps the volumes.
 - **Release builder.** The builder stays between builds with its hold released,
   so another checkout's build can reclaim the slot. The next build then
   recreates the builder.

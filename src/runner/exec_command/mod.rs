@@ -375,54 +375,24 @@ fn run_raw_exec(request: RawExecRequest<'_>) -> Result<String, RunnerError> {
     )
 }
 
-pub(in crate::runner) enum RoutedTaskExecSurface<'a> {
-    Named {
-        container_name: &'a str,
-        policy: &'a EffectiveContainerPolicy,
-    },
-    ResolvedPolicy {
-        policy: &'a EffectiveContainerPolicy,
-        working_dir: &'a Path,
-    },
-}
-
 /// A routed task's command in its service container, under the run's
 /// remote custody (052 §5.10). Text relays output as it arrives; JSON
 /// captures it. Both run the same way (K11).
 pub(in crate::runner) fn run_routed_task_remote(
     request: &RoutedTaskExecRequest<'_>,
-    surface: RoutedTaskExecSurface<'_>,
+    container_name: &str,
+    policy: &EffectiveContainerPolicy,
     run: &mut TaskRun,
     capture: bool,
 ) -> Result<PlainExit, RunnerError> {
     let repo_root = request.repo_root;
-    let (policy, mapped_cwd) = match surface {
-        RoutedTaskExecSurface::Named {
-            container_name,
-            policy,
-        } => {
-            let surface = resolve_running_named_exec_surface(repo_root, container_name)?;
-            let mapped_cwd = map_host_cwd(
-                repo_root,
-                request.invocation_cwd,
-                &surface.container_name,
-                &surface.config,
-            )?;
-            (policy, mapped_cwd)
-        }
-        RoutedTaskExecSurface::ResolvedPolicy {
-            policy,
-            working_dir,
-        } => {
-            let mapper =
-                effigy_exec::CwdMapper::new(repo_root.to_path_buf(), working_dir.to_path_buf());
-            let mapped_cwd = mapper
-                .host_to_container(request.invocation_cwd)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-            (policy, mapped_cwd)
-        }
-    };
+    let surface = resolve_running_named_exec_surface(repo_root, container_name)?;
+    let mapped_cwd = map_host_cwd(
+        repo_root,
+        request.invocation_cwd,
+        &surface.container_name,
+        &surface.config,
+    )?;
     let service = request.service;
     let raw_command = vec![
         "sh".to_owned(),

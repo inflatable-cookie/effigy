@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use effigy_manifest::config_sections::{ManifestJsPackageManager, ManifestWorkspaceContainerRef};
+use effigy_manifest::config_sections::ManifestJsPackageManager;
 use effigy_manifest::load_task_manifest;
 use effigy_manifest::load_task_manifest_with_inspection;
 use effigy_manifest::{ManifestManagedRun, ManifestManagedRunStep};
@@ -381,10 +381,7 @@ fn workspace_app_bundle_renders_defaults_overrides_and_bootstraps() {
         let stage = systems.systems.get("stage").expect("systems.stage");
         assert_eq!(stage.default_workspace.as_deref(), Some("rust"));
         assert!(stage.workspaces.contains_key("rust"));
-        match stage.container.as_ref().expect("stage container") {
-            ManifestWorkspaceContainerRef::Named(name) => assert_eq!(name, "infra"),
-            other => panic!("expected named container ref, got {other:?}"),
-        }
+        assert_eq!(stage.container.as_ref().expect("stage container"), "infra");
 
         let containers = manifest.containers.expect("containers");
         assert_eq!(containers.default.as_deref(), Some("infra"));

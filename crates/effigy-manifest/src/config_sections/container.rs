@@ -31,9 +31,9 @@ pub struct ManifestSystemConfig {
     /// Named workspaces under this system.
     #[serde(default)]
     pub workspaces: BTreeMap<String, ManifestWorkspaceConfig>,
-    /// Default container environment or inline container definition for this system.
+    /// Default container environment name.
     #[serde(default)]
-    pub container: Option<ManifestWorkspaceContainerRef>,
+    pub container: Option<String>,
     /// Working directory inside the system container.
     #[serde(default)]
     pub working_dir: Option<String>,
@@ -54,9 +54,9 @@ pub struct ManifestSystemConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestWorkspaceConfig {
-    /// Container environment name or inline container definition for this workspace.
+    /// Container environment name for this workspace.
     #[serde(default)]
-    pub container: Option<ManifestWorkspaceContainerRef>,
+    pub container: Option<String>,
     /// Working directory inside the workspace container.
     #[serde(default)]
     pub working_dir: Option<String>,
@@ -406,26 +406,6 @@ impl ManifestWorkspaceConfig {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, serde::Deserialize, PartialEq, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum ManifestWorkspaceContainerRef {
-    Named(String),
-    Inline(ManifestInlineWorkspaceContainerConfig),
-}
-
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
-pub struct ManifestInlineWorkspaceContainerConfig {
-    /// Container image used by an inline workspace container.
-    #[serde(default)]
-    pub image: Option<String>,
-    /// Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.
-    #[serde(default)]
-    pub mount: Option<String>,
-    #[serde(flatten)]
-    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
-    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// One named container environment.

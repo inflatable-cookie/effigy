@@ -5,8 +5,7 @@ use effigy_manifest::{
     ManifestContainerConfig, ManifestContainerDriver, ManifestContainerFsEventsConfig,
     ManifestContainerFsEventsMode, ManifestContainerFsEventsTable, ManifestContainerOnTaskExit,
     ManifestContainerShutdownMode, ManifestContainerStartup, ManifestContainersConfig,
-    ManifestTask, ManifestWorkspaceConfig, ResolvedTaskExecutionBinding,
-    ResolvedWorkspaceContainer, TASK_MANIFEST_FILE,
+    ManifestTask, ManifestWorkspaceConfig, ResolvedTaskExecutionBinding, TASK_MANIFEST_FILE,
 };
 
 use crate::mount_spec::resolve_host_mounts;
@@ -931,7 +930,7 @@ fn build_effective_policy(
     // at policy load, naming the key and the valid names (effigy#321).
     super::host_process_env::validate_host_process_env(&policy)?;
     if let Some(render) = &mut policy.render {
-        render.request = super::render::Request::Named(workspace.cloned());
+        render.workspace = workspace.cloned();
         render.share_runtime_identity = config.share_runtime_identity;
         render.workspace_data_volumes = workspace_data_volumes;
         render.workspace_data_owner_profile = workspace_data_owner_profile;
@@ -1203,9 +1202,7 @@ fn effective_service_aliases(
 /// names one. `effigy container` without a name falls back to it, so a repo
 /// that declares only `[systems]` resolves the same environment the retired
 /// `effigy system` lifecycle command used.
-fn default_system_container_name(
-    manifest: &effigy_manifest::TaskManifest,
-) -> Option<ResolvedWorkspaceContainer> {
+fn default_system_container_name(manifest: &effigy_manifest::TaskManifest) -> Option<String> {
     let binding = resolve_task_execution_binding_from_parts(
         None,
         manifest.systems.as_ref(),
@@ -1229,12 +1226,7 @@ pub fn resolve_container_name(
     requested_name
         .map(str::to_owned)
         .or_else(|| containers.default.clone())
-        .or_else(|| match default_system_container_name(manifest) {
-            Some(ResolvedWorkspaceContainer::Named(name)) => Some(name),
-            // An inline workspace container has no `[containers]` entry to
-            // select, so it cannot answer an omitted container name.
-            Some(ResolvedWorkspaceContainer::Inline(_)) | None => None,
-        })
+        .or_else(|| default_system_container_name(manifest))
         .ok_or_else(|| {
             ContainerPolicyError::TaskInvocation(
                 "container name omitted but neither `[containers].default` nor a `[systems].default` workspace container is defined for implicit targeting"

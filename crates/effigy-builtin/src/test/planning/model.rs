@@ -45,7 +45,7 @@ pub(crate) enum BuiltinTargetRuntime {
         container: String,
     },
     /// The catalog declares a runtime target builtin test suites cannot
-    /// execute (inline workspace container, container-less workspace, or a
+    /// execute (a container-less workspace or a
     /// malformed binding). Execution fails instead of running on the host.
     Unusable {
         reason: String,

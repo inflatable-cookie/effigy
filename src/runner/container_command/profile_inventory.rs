@@ -6,7 +6,7 @@
 //! and nothing else.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use effigy_catalog::volumes::{
     inspect_volumes_command, parse_inspect_volume_metadata_list_strict,
@@ -24,6 +24,7 @@ use super::RunnerError;
 pub(in crate::runner::container_command) const MANAGED_LABEL: &str = "com.effigy.managed";
 
 /// One container with the labels ownership is read from.
+#[derive(Default)]
 pub(in crate::runner::container_command) struct ContainerRow {
     pub(in crate::runner::container_command) name: String,
     /// `com.docker.compose.project`.
@@ -35,6 +36,9 @@ pub(in crate::runner::container_command) struct ContainerRow {
     pub(in crate::runner::container_command) scope: Option<String>,
     pub(in crate::runner::container_command) managed: bool,
     pub(in crate::runner::container_command) barge_lease: Option<String>,
+    pub(super) compose_dir: Option<String>,
+    pub(super) compose_files: Option<String>,
+    pub(super) service: Option<String>,
 }
 
 impl ContainerRow {
@@ -45,6 +49,65 @@ impl ContainerRow {
     /// Whether Effigy or Barge put a labelled ownership mark on this container.
     pub(in crate::runner::container_command) fn carries_effigy_ownership(&self) -> bool {
         self.owner_path().is_some() || self.managed || self.barge_lease.is_some()
+    }
+
+    /// Old inline renders left Compose labels only. Match their exact input
+    /// path and recorded project before accepting a teardown without Effigy
+    /// labels. This proves a container binding, never ownership of a volume.
+    pub(in crate::runner::container_command) fn retired_inline_checkout(&self) -> Option<PathBuf> {
+        if self.carries_effigy_ownership() || self.service.as_deref() != Some("workspace") {
+            return None;
+        }
+        let project = self.project.as_deref()?;
+        let input = self
+            .compose_files
+            .as_deref()
+            .and_then(|files| files.split(',').next())
+            .map(PathBuf::from)
+            .or_else(|| Some(Path::new(self.compose_dir.as_deref()?).join("docker-compose.yml")))?;
+        if input.file_name()?.to_str()? != "docker-compose.yml" {
+            return None;
+        }
+        let dir = input.parent()?;
+        let synthetic_name = dir.file_name()?.to_str()?;
+        let inline = dir.parent()?;
+        if !inline.ends_with(".effigy/inline-workspaces") {
+            return None;
+        }
+        let catalog = inline.parent()?.parent()?;
+        let payload = catalog.ancestors().find(|candidate| {
+            candidate.file_name().is_some_and(|name| name == "checkout")
+                && candidate.parent().is_some_and(|object| {
+                    object
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|digest| {
+                            digest.len() == 64
+                                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                        && object
+                            .parent()
+                            .is_some_and(|objects| objects.ends_with(".effigy/state/objects"))
+                })
+        })?;
+        let object = payload.parent()?;
+        let checkout = object.ancestors().nth(4)?;
+        if !checkout.is_absolute() {
+            return None;
+        }
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(object.join("inputs/environment.json")).ok()?)
+                .ok()?;
+        if record["project_name"].as_str() != Some(project)
+            || record["name"].as_str() != Some(synthetic_name)
+            || record["primary_service"].as_str() != Some("workspace")
+            || record["compose_files"][0].as_str().map(Path::new) != input.strip_prefix(object).ok()
+        {
+            return None;
+        }
+        let catalog_repo = checkout.join(catalog.strip_prefix(payload).ok()?);
+        (record["repo_root"].as_str().map(Path::new) == Some(catalog_repo.as_path()))
+            .then(|| checkout.to_path_buf())
     }
 
     pub(in crate::runner::container_command) fn resource(
@@ -61,7 +124,7 @@ impl ContainerRow {
     }
 }
 
-const CONTAINER_LISTING_FORMAT: &str = "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.effigy.checkout\"}}\t{{.Label \"com.effigy.repo-root\"}}\t{{.Label \"com.effigy.scope\"}}\t{{.Label \"com.effigy.project\"}}\t{{.Label \"com.effigy.managed\"}}\t{{.Label \"barge.lease\"}}";
+const CONTAINER_LISTING_FORMAT: &str = "{{.Names}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.effigy.checkout\"}}\t{{.Label \"com.effigy.repo-root\"}}\t{{.Label \"com.effigy.scope\"}}\t{{.Label \"com.effigy.project\"}}\t{{.Label \"com.effigy.managed\"}}\t{{.Label \"barge.lease\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project.config_files\"}}\t{{.Label \"com.docker.compose.service\"}}";
 
 /// Every container in every state, with the labels ownership is read from.
 /// Columns are read by position and appended only, so a row from a shorter
@@ -103,6 +166,9 @@ pub(in crate::runner::container_command) fn list_containers(
                 effigy_project: next(),
                 managed: next().is_some_and(|value| value.eq_ignore_ascii_case("true")),
                 barge_lease: next(),
+                compose_dir: next(),
+                compose_files: next(),
+                service: next(),
             }
         })
         .collect())

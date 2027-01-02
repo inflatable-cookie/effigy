@@ -3,32 +3,6 @@ mod operator_workspace_tests {
     use super::super::resolve_operator_workspace_for_container;
 
     #[test]
-    fn a_named_environment_does_not_adopt_an_inline_workspace() {
-        let manifest = toml::from_str::<effigy_manifest::TaskManifest>(
-            r#"
-[containers]
-default = "web"
-[containers.web]
-primary_service = "app"
-[systems]
-default = "dev"
-[systems.dev]
-default_workspace = "inline"
-[systems.dev.workspaces.inline]
-container = { image = "node:20", mount = "." }
-"#,
-        )
-        .unwrap();
-        for selected in [None, Some("web")] {
-            assert!(
-                resolve_operator_workspace_for_container(&manifest, selected)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
     fn conflicting_workspace_aliases_refuse_instead_of_preferring_the_default() {
         for alternate in [
             "working_dir = '/alternate'",

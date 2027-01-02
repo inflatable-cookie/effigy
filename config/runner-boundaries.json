@@ -53,7 +53,6 @@
     "managed_listener_readiness",
     "managed_run",
     "managed_secrets",
-    "managed_shell",
     "managed_wait",
     "program_fallback",
     "run_control",
@@ -202,7 +201,6 @@
       "managed_color",
       "managed_run",
       "managed_secrets",
-      "managed_shell",
       "managed_wait",
       "program_fallback",
       "run_control",
@@ -238,7 +236,6 @@
     "managed_run": [
       "container_command",
       "container_runtime_prep",
-      "execute",
       "fs_relay",
       "gateway_client",
       "host_process",
@@ -250,9 +247,6 @@
     ],
     "managed_secrets": [
       "task_engine"
-    ],
-    "managed_shell": [
-      "managed_secrets"
     ],
     "managed_wait": [
       "task_engine"

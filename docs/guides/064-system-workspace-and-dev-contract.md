@@ -301,29 +301,6 @@ Resolution order:
 If resolution fails at any step, Effigy should fail clearly instead of
 guessing.
 
-### Simple Repo Shortcut
-
-Simple repos do not need to spell out every layer separately.
-
-Shortcut form:
-
-```toml
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace" }
-```
-
-Rules:
-
-- this is only sugar
-- the loader should normalize it into the same canonical model
-- runtime and validation should still reason about one underlying shape
-
 ## `container`, `[systems]`, and `workspace`
 
 One command family now owns environment lifecycle.

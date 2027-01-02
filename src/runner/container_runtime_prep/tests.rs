@@ -497,7 +497,7 @@ fn runtime_compose_up_stage_propagates_a_compose_failure() {
 }
 
 #[test]
-fn task_apply_stages_and_clears_runtime_secrets_before_compose_on_both_sources() {
+fn task_apply_stages_and_clears_runtime_secrets_before_compose() {
     let repo = tempfile::tempdir().expect("checkout");
     let home = tempfile::tempdir().expect("private Effigy home");
     let root = repo.path();
@@ -507,83 +507,58 @@ fn task_apply_stages_and_clears_runtime_secrets_before_compose_on_both_sources()
     )
     .unwrap();
     effigy_containers::with_test_effigy_home(home.path(), || {
-        for (name, source) in [
-            ("web", EffectiveComposeSource::Generated),
-            ("inline", EffectiveComposeSource::Direct),
-        ] {
-            let dir = effigy_containers::runtime_secret_stage_dir(root, name).unwrap();
-            let policy = if source == EffectiveComposeSource::Direct {
-                effigy_containers::load_inline_workspace_container_policy(
-                    root,
-                    name,
-                    &effigy_manifest::ManifestInlineWorkspaceContainerConfig {
-                        image: Some("alpine:3.20".to_owned()),
-                        ..Default::default()
-                    },
-                    Some("/workspace"),
-                )
-                .expect("inline Compose render")
+        let dir = effigy_containers::runtime_secret_stage_dir(root, "web").unwrap();
+        let mut policy = test_policy(root.join("compose.yml"));
+        policy.repo_root = root.to_path_buf();
+        policy.name = "web".to_owned();
+        policy.compose_source = EffectiveComposeSource::Generated;
+        policy.secret_runtime_dir =
+            Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
+        let apply = |populated, fail| {
+            let env = if populated {
+                vec![("TOKEN".to_owned(), OsString::from("startup-value"))]
             } else {
-                let mut policy = test_policy(root.join("compose.yml"));
-                policy.repo_root = root.to_path_buf();
-                policy.name = name.to_owned();
-                policy.compose_source = source;
-                policy.secret_runtime_dir =
-                    Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
-                policy
+                Vec::new()
             };
-            let apply = |populated, fail| {
-                let env = if populated {
-                    vec![("TOKEN".to_owned(), OsString::from("startup-value"))]
-                } else {
-                    Vec::new()
-                };
-                run_task_apply(
-                    root,
-                    &policy,
-                    false,
-                    |_| Ok(Vec::new()),
-                    |_| Ok(resolved_runtime(env)),
-                    |_, policy, _, _| {
-                        if source == EffectiveComposeSource::Direct {
-                            let compose = policy.read_compose(&policy.compose_files[0]).unwrap();
-                            assert!(compose
-                                .contains(&format!("{}:/run/effigy/secrets:ro", dir.display())));
-                        }
-                        let env = fs::read_to_string(dir.join("runtime.env")).unwrap();
-                        let json: serde_json::Value =
-                            serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap())
-                                .unwrap();
-                        if populated {
-                            assert!(env.contains("startup-value"));
-                            assert_eq!(json["TOKEN"], "startup-value");
-                        } else {
-                            assert!(env.is_empty());
-                            assert_eq!(json, serde_json::json!({}));
-                        }
-                        if fail {
-                            Err(RunnerError::task_invocation("compose failed"))
-                        } else {
-                            Ok(())
-                        }
-                    },
-                )
-            };
-            apply(true, false).expect("startup sees the populated files");
-            apply(true, true).expect_err("failed apply still leaves a consistent pair");
-            apply(false, false).expect("startup sees the cleared files");
-            apply(true, false).expect("repopulate before removing the declaration");
-            let mut policy = policy;
-            policy.secret_runtime_dir = None;
-            crate::runner::container_command::secret_env::stage_container_secret_runtime(
+            run_task_apply(
                 root,
                 &policy,
-                &resolved_runtime(Vec::new()),
+                false,
+                |_| Ok(Vec::new()),
+                |_| Ok(resolved_runtime(env)),
+                |_, _, _, _| {
+                    let env = fs::read_to_string(dir.join("runtime.env")).unwrap();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap())
+                            .unwrap();
+                    if populated {
+                        assert!(env.contains("startup-value"));
+                        assert_eq!(json["TOKEN"], "startup-value");
+                    } else {
+                        assert!(env.is_empty());
+                        assert_eq!(json, serde_json::json!({}));
+                    }
+                    if fail {
+                        Err(RunnerError::task_invocation("compose failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
             )
-            .expect("removing the last declaration clears the old bind source");
-            assert!(fs::read(dir.join("runtime.env")).unwrap().is_empty());
-            assert_eq!(fs::read_to_string(dir.join("runtime.json")).unwrap(), "{}");
-        }
+        };
+        apply(true, false).expect("startup sees the populated files");
+        apply(true, true).expect_err("failed apply still leaves a consistent pair");
+        apply(false, false).expect("startup sees the cleared files");
+        apply(true, false).expect("repopulate before removing the declaration");
+        policy.secret_runtime_dir = None;
+        crate::runner::container_command::secret_env::stage_container_secret_runtime(
+            root,
+            &policy,
+            &resolved_runtime(Vec::new()),
+        )
+        .expect("removing the last declaration clears the old bind source");
+        assert!(fs::read(dir.join("runtime.env")).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(dir.join("runtime.json")).unwrap(), "{}");
     });
 }
 

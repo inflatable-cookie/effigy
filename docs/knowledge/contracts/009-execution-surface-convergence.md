@@ -125,8 +125,7 @@ The following must converge across covered surfaces.
   do not. A session-owned shell holds no lease
 - explicit operator lifecycle (`container up`) may clear or supersede task
   leases; a task surface may not
-- an inline workspace container is supported only where the shared contract
-  says so and fails with the shared family everywhere else
+- Workspaces refer to named container environments.
 - that contract owns:
   - startup
   - readiness
@@ -163,8 +162,8 @@ The following must converge across covered surfaces.
 
 ### Unsupported-surface failures
 
-- unsupported inline workspace container cases must fail with one shared family
-  of operator-facing errors
+- Manifest loading refuses an inline workspace container and directs the
+  operator to define and reference a named container.
 - interactive `--json` rejection must remain caller-specific only where the
   surface is genuinely interactive by product design
 
@@ -227,10 +226,7 @@ they are either removed or widened deliberately.
 2. `container up` remains a direct operator lifecycle surface rather than being
    silently routed through task activation.
 
-3. Inline workspace containers are not yet universally supported. Supported and
-   unsupported surfaces must be named explicitly and must fail consistently.
-
-4. Interactive surfaces may reject `--json` where the product truly opens a
+3. Interactive surfaces may reject `--json` where the product truly opens a
    shell or attached session rather than returning a result object.
 
 ## Drift triggers
@@ -244,7 +240,6 @@ Update this contract when Effigy changes:
 - activation semantics for `exec`, deferred execution, bootstrap, or shell
   handoff
 - session ownership semantics
-- inline workspace container support posture
 - unsupported-surface error family
 - runtime operation pipeline ownership from
   `015-runtime-operation-pipeline-contract.md`
@@ -265,7 +260,7 @@ Minimum proof areas:
 - deferred versus explicit container-task lease parity
 - interactive ownership parity across workspace, managed handoff, and
   `stay_in_shell`
-- unsupported inline-container failure-family parity
+- inline workspace declarations are refused during manifest loading
 - container data seed/dump local and `oci://` parity through `effigy-data` and
   `effigy_state::artifact`
 - drift guard coverage from `effigy qa:architecture:runtime-container-drift`

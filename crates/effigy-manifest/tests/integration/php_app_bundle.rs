@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use effigy_manifest::config_sections::ManifestWorkspaceContainerRef;
 use effigy_manifest::load_task_manifest_with_inspection;
 use effigy_manifest::{ManifestManagedRun, ManifestManagedRunStep, ManifestTaskRunIn};
 
@@ -257,14 +256,13 @@ fn php_app_bundle_renders_defaults_overrides_and_derivations() {
             .workspaces
             .get("frontend")
             .expect("frontend workspace");
-        match stage_frontend
-            .container
-            .as_ref()
-            .expect("frontend container")
-        {
-            ManifestWorkspaceContainerRef::Named(name) => assert_eq!(name, "shop"),
-            other => panic!("expected named container ref, got {other:?}"),
-        }
+        assert_eq!(
+            stage_frontend
+                .container
+                .as_ref()
+                .expect("frontend container"),
+            "shop"
+        );
 
         let dev_task = manifest.tasks.get("dev").expect("dev task");
         assert_eq!(dev_task.workspace.as_deref(), Some("frontend"));

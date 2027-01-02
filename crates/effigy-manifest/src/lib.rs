@@ -70,20 +70,18 @@ pub use config_sections::{
     ManifestContainerServiceConfig, ManifestContainerShutdownMode, ManifestContainerStartup,
     ManifestContainersConfig, ManifestContractsConfig, ManifestDataConfig,
     ManifestDataTargetConfig, ManifestDocsPolicyConfig, ManifestEnvSchemaConfig,
-    ManifestInlineWorkspaceContainerConfig, ManifestIsolationAdoption, ManifestIsolationConfig,
-    ManifestJsPackageManager, ManifestPackageManagerConfig, ManifestPinnedSourceConfig,
-    ManifestReleaseConfig, ManifestScanConfig, ManifestSecretKeyConfig, ManifestSecretTarget,
-    ManifestSecretsBackend, ManifestSecretsConfig, ManifestSecretsExternalConfig,
-    ManifestSecretsVaultConfig, ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount,
-    ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
-    ManifestTaskDefaultsConfig, ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
-    DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
+    ManifestIsolationAdoption, ManifestIsolationConfig, ManifestJsPackageManager,
+    ManifestPackageManagerConfig, ManifestPinnedSourceConfig, ManifestReleaseConfig,
+    ManifestScanConfig, ManifestSecretKeyConfig, ManifestSecretTarget, ManifestSecretsBackend,
+    ManifestSecretsConfig, ManifestSecretsExternalConfig, ManifestSecretsVaultConfig,
+    ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount, ManifestSystemMountSpec,
+    ManifestSystemMountTable, ManifestSystemsConfig, ManifestTaskDefaultsConfig,
+    ManifestWorkspaceConfig, DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
 };
 pub use execution_binding::{
     resolve_task_execution_binding, resolve_task_execution_binding_from_parts,
     resolve_task_execution_binding_from_systems, ExecutionBindingResolveError,
-    ResolvedInlineWorkspaceContainer, ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding,
-    ResolvedWorkspaceContainer,
+    ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding,
 };
 pub use loaded_catalog::{
     DeferredCommand, LoadedCatalog, TaskResolveError, TaskResolverFn, TaskSelection,

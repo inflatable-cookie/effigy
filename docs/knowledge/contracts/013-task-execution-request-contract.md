@@ -246,7 +246,7 @@ their own meaning. A remapped `[defer].builtins` name still receives that
 command's own `--plan`.
 
 The selector plan exposes the resolved runtime target through an additive
-`runtime` section (`target`: `host`, `container`, or `inline-container`, plus
+`runtime` section (`target`: `host` or `container`, plus
 `container`, `service`, and owning `root` when a container target resolves).
 It resolves through the same binding path as execution, so a plan cannot
 promise host execution for a task whose declared target is a container, and a

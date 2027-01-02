@@ -1,15 +1,8 @@
 use super::super::super::container_command::support::validate_running_container_runtime_match;
 use super::super::super::gateway_command::gateway_up_for_managed_task;
-use super::super::super::managed_shell::{
-    render_inline_compose_command, render_inline_managed_exec_command,
-    render_inline_managed_shell_command, InlineManagedExecRequest,
-};
 use super::super::super::runtime_session_context::current_runtime_session_context;
 use super::super::super::workspace_command::run_workspace_with_repo_root_and_cleanup_override;
-use super::super::binding::{
-    ensure_inline_workspace_supported, resolve_execution_binding_resolution,
-    ContainerExecutionBinding, InlineWorkspaceCapabilitySurface,
-};
+use super::super::binding::{resolve_execution_binding_resolution, ContainerExecutionBinding};
 use super::super::planning::ExecutionPreflight;
 use crate::runner::error::RunnerError;
 use crate::runner::execute::sequence_run::run_in_process_sequence_steps;
@@ -21,7 +14,6 @@ use crate::runner::managed_run::{
 use crate::runner::task_engine::{
     resolve_lock_wait_ms, RunKey, TaskRun, TaskRunRequest, TaskTarget,
 };
-use effigy_containers::compose::compose_args;
 use effigy_containers::session::{
     managed_exec_command, managed_shell_command, resolve_effigy_invocation_prefix,
     ManagedExecRequest,
@@ -157,12 +149,6 @@ pub(in crate::runner) fn run_managed_task(
             close_task_run(run, &target, &result);
             return result.map(Some);
         }
-        ensure_inline_workspace_supported(
-            container_binding,
-            InlineWorkspaceCapabilitySurface::ManagedAttachedSession {
-                task_name: &preflight.selector.task_name,
-            },
-        )?;
         return Ok(None);
     };
     // A rendered session command that names this checkout's effective alias
@@ -432,12 +418,15 @@ fn start_managed_run(
     // route, so no tab, host process or nested Effigy run asks again
     // (Q-007; Tom 2026-10-23).
     let host_policy = if environment_owned(context, &plan)? {
-        environment_policy(context)?.filter(|policy| {
-            policy
-                .host_processes
-                .iter()
-                .any(|host| host.secrets_required)
-        })
+        context
+            .binding_resolution
+            .effective_policy(context.repo())?
+            .filter(|policy| {
+                policy
+                    .host_processes
+                    .iter()
+                    .any(|host| host.secrets_required)
+            })
     } else {
         None
     };
@@ -673,18 +662,10 @@ fn environment_owned(
     if context.container_handoff || !plan.owns_environment {
         return Ok(false);
     }
-    Ok(environment_policy(context)?.is_some())
-}
-
-/// The environment policy a session resolves for its tabs and for `up`: the
-/// task's inline workspace container first, then its named environment.
-fn environment_policy(
-    context: &ManagedContext<'_, '_, '_>,
-) -> Result<Option<EffectiveContainerPolicy>, RunnerError> {
-    match inline_policy(context)? {
-        Some(policy) => Ok(Some(policy)),
-        None => named_policy(context),
-    }
+    Ok(context
+        .binding_resolution
+        .effective_policy(context.repo())?
+        .is_some())
 }
 
 /// The environment's host processes as tabs and followed logs. They are the
@@ -697,7 +678,10 @@ fn environment_host_processes(
     if !environment_owned(context, plan)? {
         return Ok(Vec::new());
     }
-    let Some(policy) = environment_policy(context)? else {
+    let Some(policy) = context
+        .binding_resolution
+        .effective_policy(context.repo())?
+    else {
         return Ok(Vec::new());
     };
     Ok(HostProcessTab::for_environment(context.repo(), &policy))
@@ -844,13 +828,6 @@ fn shell_command(
     if context.container_handoff {
         return Ok(default_handoff_managed_shell_run());
     }
-    if let Some(policy) = inline_policy(context)? {
-        return Ok(render_inline_managed_shell_command(
-            repo,
-            &policy,
-            process.service.as_deref(),
-        ));
-    }
     let executable = resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
     Ok(managed_shell_command(
         repo,
@@ -858,26 +835,6 @@ fn shell_command(
         process.service.as_deref(),
         &executable,
     ))
-}
-
-fn inline_policy(
-    context: &ManagedContext<'_, '_, '_>,
-) -> Result<Option<EffectiveContainerPolicy>, RunnerError> {
-    if context.binding_resolution.is_inline_container() {
-        context.binding_resolution.effective_policy(context.repo())
-    } else {
-        Ok(None)
-    }
-}
-
-fn named_policy(
-    context: &ManagedContext<'_, '_, '_>,
-) -> Result<Option<EffectiveContainerPolicy>, RunnerError> {
-    if context.binding_resolution.is_inline_container() {
-        Ok(None)
-    } else {
-        context.binding_resolution.effective_policy(context.repo())
-    }
 }
 
 /// The supervisor: everything the run starts, resolved on the host after
@@ -1212,11 +1169,6 @@ fn validate_managed_gateway_binding(
         super::super::binding::ExecutionBindingKind::NamedContainer => {
             binding_resolution.requested_container_name()
         }
-        super::super::binding::ExecutionBindingKind::InlineContainer => {
-            return Err(RunnerError::task_invocation(
-                "`gateway = true` requires a workspace-backed container binding on the task",
-            ));
-        }
         super::super::binding::ExecutionBindingKind::Host
         | super::super::binding::ExecutionBindingKind::None => {
             return Err(RunnerError::task_invocation(
@@ -1272,16 +1224,7 @@ fn environment_plan(
         return Ok(None);
     }
     let repo = context.repo().to_path_buf();
-    let inline = inline_policy(context)?;
-    if inline
-        .as_ref()
-        .is_some_and(|policy| policy.secret_runtime_dir.is_some())
-    {
-        return Err(RunnerError::task_invocation(
-            "managed inline workspaces cannot stage container secrets before Compose starts; use a named container environment for this workspace",
-        ));
-    }
-    let named = match context.binding_resolution.binding() {
+    let policy = match context.binding_resolution.binding() {
         ContainerExecutionBinding::Container { name, workspace } if !observe_runtime => Some(
             effigy_containers::load_workspace_policy_for_inspection(
                 &repo,
@@ -1290,42 +1233,29 @@ fn environment_plan(
             )
             .map_err(|error| RunnerError::task_invocation(error.to_string()))?,
         ),
-        _ => named_policy(context)?,
+        _ => context.binding_resolution.effective_policy(&repo)?,
     };
-    let Some(policy) = inline.as_ref().or(named.as_ref()) else {
+    let Some(policy) = policy.as_ref() else {
         return Ok(None);
     };
-    if observe_runtime && inline.is_none() {
+    if observe_runtime {
         validate_running_container_runtime_match(&repo, policy)?;
     }
-    let (binding, up) = match &inline {
-        Some(policy) => (
-            Binding::Inline {
-                task: context.preflight.invocation.name.clone(),
-            },
-            render_inline_compose_command(&repo, policy, &compose_args(policy, ["up", "-d"])),
-        ),
-        None => {
-            let selector = context
-                .binding_resolution
-                .binding()
-                .container_name()
-                .and_then(normalize_managed_lifecycle_container_ref)
-                .map(str::to_owned);
-            let executable = resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
-            (
-                Binding::Named {
-                    selector: selector.clone(),
-                },
-                managed_environment_up_command(
-                    &repo,
-                    selector.as_deref(),
-                    &executable,
-                    observe_runtime && context.verbose(),
-                ),
-            )
-        }
+    let selector = context
+        .binding_resolution
+        .binding()
+        .container_name()
+        .and_then(normalize_managed_lifecycle_container_ref);
+    let executable = resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
+    let binding = Binding::Named {
+        selector: selector.map(str::to_owned),
     };
+    let up = managed_environment_up_command(
+        &repo,
+        selector,
+        &executable,
+        observe_runtime && context.verbose(),
+    );
     let mut up_env = schema_env
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -1354,12 +1284,11 @@ fn environment_plan(
     }
     Ok(Some(EnvironmentPlan {
         name: policy.name.clone(),
-        project_name: policy.project_name.clone(),
         repo: repo.clone(),
         binding,
         up,
         up_env,
-        borrowed: observe_runtime && inline.is_none() && environment_borrowed(&repo, policy),
+        borrowed: observe_runtime && environment_borrowed(&repo, policy),
         exec_probe: exec_workloads.then(|| policy.primary_service.clone()),
         routes: if plan.readiness.health_wait {
             managed_readiness_route_checks(
@@ -1637,7 +1566,6 @@ fn managed_workloads(
 ) -> Result<Vec<WorkloadSpec>, RunnerError> {
     let repo = context.repo();
     let binding = context.binding_resolution.binding();
-    let inline = inline_policy(context)?;
     let selector = binding
         .container_name()
         .and_then(normalize_managed_lifecycle_container_ref)
@@ -1695,13 +1623,13 @@ fn managed_workloads(
                     .map(|(key, value)| (key.clone(), value.expose().to_owned())),
             );
             secret.extend(process.secret_env.clone());
-            let (run, setup, names) = if secret.is_empty() {
+            let (run, setup) = if secret.is_empty() {
                 // No task values need a private delivery. The settle token is
                 // public and retains the existing lightweight wrapper.
                 let delivered = std::mem::take(&mut plain);
                 let wrap =
                     |command| effigy_managed::wrap_command_with_env(command, &delivered, repo);
-                (wrap(run), setup.map(wrap), Vec::new())
+                (wrap(run), setup.map(wrap))
             } else {
                 let names = plain
                     .keys()
@@ -1714,14 +1642,12 @@ fn managed_workloads(
                     crate::runner::managed_secrets::NAMES.to_owned(),
                     names.join(" "),
                 );
-                if inline.is_none() {
-                    // `container shell --command` captures output with no input.
-                    plain.insert(
-                        crate::runner::managed_secrets::STDIN_FREE.to_owned(),
-                        "1".to_owned(),
-                    );
-                }
-                (run, setup, names)
+                // `container shell --command` captures output with no input.
+                plain.insert(
+                    crate::runner::managed_secrets::STDIN_FREE.to_owned(),
+                    "1".to_owned(),
+                );
+                (run, setup)
             };
             let relative = std::path::Path::new(EXEC_MARKER_DIR).join(format!(
                 "{}+{}",
@@ -1737,71 +1663,29 @@ fn managed_workloads(
             // The setup is the route's own exec, run by the supervisor before
             // the process command is resolved: a setup that publishes a source
             // generation must not leave the process naming the one it removed.
-            let executable = match &inline {
-                Some(_) => None,
-                None => Some(resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?),
-            };
-            let mut color_env = crate::runner::managed_color::ambient_preferences();
-            for (key, value) in &plain {
-                color_env.insert(
-                    key.into(),
-                    effigy_kernel::custody::EnvValue::Plain(value.into()),
-                );
-            }
-            for key in secret.keys() {
-                color_env.insert(
-                    key.into(),
-                    effigy_kernel::custody::EnvValue::Plain(if key == "TERM" {
-                        "dumb".into()
-                    } else {
-                        std::ffi::OsString::new()
-                    }),
-                );
-            }
-            let color_env = crate::runner::managed_color::container_env(
-                &color_env,
-                crate::runner::managed_color::initiating_ansi(),
-            );
-            let render = |command: &str, exec_group: Option<(&std::path::Path, &str)>| match &inline
-            {
-                Some(policy) => render_inline_managed_exec_command(InlineManagedExecRequest {
-                    repo_root: repo,
-                    policy,
-                    process_cwd: &process.cwd,
-                    container_repo_root,
-                    setup_command: None,
-                    command,
-                    exec_group,
-                    env_names: &names,
-                    color_env: &color_env,
-                }),
-                None => managed_exec_command(ManagedExecRequest {
+            let executable = resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
+            let render = |command: &str, exec_group: Option<(&std::path::Path, &str)>| {
+                managed_exec_command(ManagedExecRequest {
                     repo_root: repo,
                     container_name: selector.as_deref(),
                     process_cwd: &process.cwd,
                     container_repo_root,
                     setup_command: None,
-                    executable: executable.as_deref().unwrap_or_default(),
+                    executable: &executable,
                     command,
                     exec_group,
-                }),
+                })
             };
             let command = render(&run, Some((&container_marker, managed_run::EXEC_NONCE)));
             let setup = setup.map(|setup| render(&setup, None));
-            let binding = match &inline {
-                Some(_) => Binding::Inline {
-                    task: context.preflight.invocation.name.clone(),
-                },
-                None => Binding::Named {
-                    selector: selector.clone(),
-                },
-            };
             (
                 command,
                 setup,
                 Some(ExecGroupSpec {
                     repo: repo.to_path_buf(),
-                    binding,
+                    binding: Binding::Named {
+                        selector: selector.clone(),
+                    },
                     marker: host_marker,
                 }),
             )
@@ -1825,63 +1709,6 @@ fn managed_workloads(
 /// escaped as `%XX`, so distinct names never share a marker.
 fn marker_component(value: &str) -> String {
     crate::runner::managed_wait::path_component(value)
-}
-
-/// A settle's release of an inline environment the run started: the task's
-/// inline policy, re-resolved from the repository, brought down by Compose.
-pub(in crate::runner) fn release_inline_managed_environment(
-    repo: &std::path::Path,
-    task: &str,
-) -> Result<String, RunnerError> {
-    let policy = inline_managed_policy(repo, task)?.ok_or_else(|| {
-        RunnerError::task_invocation(format!(
-            "task `{task}` no longer resolves to an inline workspace container"
-        ))
-    })?;
-    effigy_containers::exec::shutdown_container(repo, &policy)
-        .map(|()| format!("inline environment `{}` is down", policy.name))
-        .map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "inline environment `{}` down failed: {error}",
-                policy.name
-            ))
-        })
-}
-
-/// The inline workspace container policy of `task` under `repo`.
-pub(in crate::runner) fn inline_managed_policy(
-    repo: &std::path::Path,
-    task: &str,
-) -> Result<Option<EffectiveContainerPolicy>, RunnerError> {
-    let invocation = effigy_cli::TaskInvocation {
-        options: None,
-        name: task.to_owned(),
-        args: Vec::new(),
-    };
-    let preflight =
-        super::super::preflight::build_execution_preflight(&invocation, repo.to_path_buf())?;
-    let selection = match super::super::selection::resolve_task_selection(&invocation, &preflight)?
-    {
-        super::super::selection::SelectionResolution::Selected { selection, .. } => selection,
-        super::super::selection::SelectionResolution::Output(_) => return Ok(None),
-    };
-    let resolution = resolve_execution_binding_resolution(
-        selection
-            .catalog
-            .manifest
-            .task_defaults
-            .as_ref()
-            .and_then(|defaults| defaults.run_in),
-        selection.catalog.manifest.systems.as_ref(),
-        selection.catalog.manifest.containers.as_ref(),
-        &preflight.selector.task_name,
-        selection.task,
-        "managed environment settle",
-    )?;
-    if !resolution.is_inline_container() {
-        return Ok(None);
-    }
-    resolution.effective_policy(&selection.catalog.catalog_root)
 }
 
 /// One unique token identifying this managed run's settle.
@@ -2048,21 +1875,14 @@ mod tests {
     #[test]
     fn managed_placements_keep_task_values_out_of_commands_and_public_plans() {
         use super::*;
-        for placement in ["host", "inline", "named", "inline-container-secrets"] {
+        for placement in ["host", "named"] {
             let fixture =
                 effigy_test_support::Fixture::workspace("managed-delivery-plan-").unwrap();
             let root = fixture.path().canonicalize().unwrap();
             let workspace = if placement == "host" {
                 "run_in = \"host\"\n"
-            } else if placement == "inline-container-secrets" {
-                "workspace = \"app\"\ncontainer_lifecycle = true\n"
             } else {
                 "workspace = \"app\"\n"
-            };
-            let container = if placement.starts_with("inline") {
-                "container = { image = \"alpine\", mount = \"./:/workspace\" }"
-            } else {
-                "container = \"web\""
             };
             let manifest = format!(
                 r#"[tasks.dev]
@@ -2073,7 +1893,7 @@ default = "dev"
 [systems.dev]
 default_workspace = "app"
 [systems.dev.workspaces.app]
-{container}
+container = "web"
 [containers]
 default = "web"
 [containers.web]
@@ -2083,10 +1903,6 @@ primary_service = "app"
 working_dir = "/workspace"
 "#
             );
-            let mut manifest = manifest;
-            if placement == "inline-container-secrets" {
-                manifest.push_str("\n[secrets]\nbackend = 'effigy-vault'\n[secrets.keys.token]\ntargets = ['containers']\n");
-            }
             fs::write(root.join("effigy.toml"), manifest).unwrap();
             fs::write(
                 root.join("compose.yaml"),
@@ -2148,26 +1964,6 @@ working_dir = "/workspace"
                 container_handoff: false,
                 host_aliases: &mut host_aliases,
             };
-            if placement == "inline-container-secrets" {
-                assert!(plan.owns_environment);
-                let home = tempfile::tempdir().expect("private Effigy home");
-                effigy_containers::with_test_effigy_home(home.path(), || {
-                    for observe_runtime in [false, true] {
-                        let error = environment_plan(
-                            &context,
-                            &plan,
-                            "run-proof",
-                            &BTreeMap::new(),
-                            observe_runtime,
-                        )
-                        .expect_err("the raw Compose path must refuse before startup");
-                        assert!(error
-                            .to_string()
-                            .contains("use a named container environment"));
-                    }
-                });
-                continue;
-            }
             let secret = "plan-proof-task-secret";
             let workloads = managed_workloads(
                 &context,

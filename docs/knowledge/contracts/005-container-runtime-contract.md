@@ -189,8 +189,8 @@ An invocation already running inside a container handoff uses its locally
 resolved catalog path. Legacy handoffs retain their selector and original env
 metadata for that inner resolution. Mixed container sequences retain their
 existing handoff route; host-owned aggregate task references resolve each
-standard leaf independently. This change does not enable inline standard
-routing, alter managed command mapping or interpret builtin `exec` raw argv as
+standard leaf independently. Managed command mapping is unchanged. Builtin
+`exec` treats its raw arguments literally, including
 manifest placeholders. It transfers no host credentials into a container
 and establishes no real Linux or remote cancellation proof.
 
@@ -507,8 +507,7 @@ a workspace container holds no host gate, and host actions run in the host CLI
 (contract 052 §8).
 
 A bring-up under live holders keeps the running generation and applies a
-changed render once they end. Lifecycle EXIT traps, including inline-workspace
-traps, only write lifecycle state. Runner finish owns exactly one down per
+changed render once they end. Lifecycle EXIT traps only write lifecycle state. Runner finish owns exactly one down per
 managed stop; parent death gives an orphaned lifecycle shell no teardown
 authority over a successor.
 
@@ -929,7 +928,7 @@ After manifest resolution, host policy rendering builds one in-memory kernel
 `objects::Closure` containing
 Original and effective declarations, Compose inputs, generated Dockerfiles/configs,
 shared-service Compose, workspace
-and DNS rewrites, and inline workspaces. It writes no files, Git exclusions,
+and DNS rewrites. It writes no files, Git exclusions,
 scope tokens, ports or loopback addresses. The render's digest determines its
 prospective `~/.effigy/state/objects/<digest>` path. An unprepared scoped checkout
 uses an explicit `-wt-unprepared` or `-ec-unprepared` project suffix and never
@@ -1039,6 +1038,11 @@ shared-service startup, supplies its immutable generation root to the child.
 Reset then drops only the selected environment's object references through kernel
 `Objects::reset`; physical reclamation is kernel retention's responsibility.
 Sibling environment references survive.
+
+Explicit project teardown and checkout retirement can remove a legacy inline
+workspace stack when its Compose labels match the saved render's input path,
+project and checkout. That evidence identifies the stack and its network.
+Named volumes still require their own ownership evidence.
 
 After a Colima stack teardown, Effigy asks the guest to sync and drop its
 caches unless the caller passes `--no-vm-cache-drop` to `effigy container down`
@@ -2969,8 +2973,7 @@ target, local or remote, the standard local builder path remains in use.
 **Label.** The ID is recorded in
 `.effigy/runtime/barge-lease/<profile>.<project>`, and every render of that
 environment adds `barge.lease=<id>` to each generated service. Only generated
-stacks are leased. Shared backing services and inline workspace containers are
-not.
+stacks are leased. Shared backing services run without a lease.
 
 **Hold.** Attached sessions, task-started stacks and builds hold the lease in
 their process. A managed run holds it until it settles; the idle reaper takes

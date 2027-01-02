@@ -74,14 +74,6 @@ pub struct EffectiveContainerPolicy {
 }
 
 impl EffectiveContainerPolicy {
-    /// Whether this policy was synthesized for an inline workspace container
-    /// rather than loaded from a `[containers.<name>]` declaration.
-    pub fn is_inline_workspace(&self) -> bool {
-        self.render
-            .as_ref()
-            .is_some_and(|render| matches!(render.request, super::render::Request::Inline { .. }))
-    }
-
     /// Whether `name` is a named volume this render mounts from the host
     /// machine. Such a volume is shared by every checkout that mounts it, so
     /// checkout-scoped ownership never verifies, adopts or removes it.

@@ -769,37 +769,6 @@ fn every_task_activation_apply_is_labelled_from_the_first() {
     }
 }
 
-/// An inline workspace stack cannot carry the label and has its own raw
-/// teardown, so it takes no slot that nothing would return.
-#[test]
-fn an_inline_workspace_stack_takes_no_lease() {
-    let fixture = LeaseFixture::managed("");
-    let policy = effigy_containers::load_inline_workspace_container_policy(
-        &fixture.repo,
-        "dev__app",
-        &effigy_manifest::ManifestInlineWorkspaceContainerConfig {
-            image: Some("node:22".to_owned()),
-            mount: Some("./:/workspace".to_owned()),
-            extra: Default::default(),
-        },
-        None,
-    )
-    .expect("inline policy");
-
-    let reservation = barge_lifecycle::reserve(
-        &policy,
-        barge_lifecycle::LeaseIntent {
-            retention: Retention::Persistent,
-            session: false,
-            explicit_detached: false,
-        },
-    )
-    .expect("pass through");
-
-    assert!(reservation.is_none());
-    assert_eq!(fixture.leases(), Vec::new());
-}
-
 /// A released hold is renewed under a new ID, which the next apply renders:
 /// Compose sees a changed label and recreates the services.
 #[test]

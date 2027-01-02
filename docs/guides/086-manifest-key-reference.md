@@ -642,7 +642,7 @@ One named system and its workspaces.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) | Default container environment or inline container definition for this system. |
+| `container` | string | Default container environment name. |
 | `default_workspace` | string | Default workspace name under this system. |
 | `home` | string | Optional container home directory override. |
 | `isolation` | list of table ([IsolationAdoption](#isolationadoption)) | Isolated workspace adoption declarations. |
@@ -846,16 +846,6 @@ At `secrets.vault.generate`.
 | `run_in` | `"host"` or `"container"` or `"either"` | Optional task execution routing: host, container, or either (default). |
 | `task` | string | Task selector the inline task invokes. |
 
-## InlineWorkspaceContainerConfig
-
-At `systems.<name>.container`, `systems.<name>.workspaces.<name>.container`.
-
-| Key | Value | Notes |
-| --- | --- | --- |
-| `image` | string | Container image used by an inline workspace container. |
-| `mount` | string | Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`. |
-| `<name>` | any value | Further keys are passed through. |
-
 ## IsolationAdoption
 
 At `systems.<name>.isolation[]`.
@@ -884,7 +874,7 @@ At `systems.<name>.workspaces.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) | Container environment name or inline container definition for this workspace. |
+| `container` | string | Container environment name for this workspace. |
 | `home` | string | Optional container home directory override. |
 | `mounts` | list of (string or table ([SystemMountTable](#systemmounttable))) | Additional mounts for this workspace. |
 | `user` | string | Optional container user override. |

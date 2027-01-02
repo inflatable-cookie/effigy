@@ -2,7 +2,6 @@
   "schema": 1,
   "description": "Debug format specifiers in human-facing error construction. Lower with scripts/check-human-error-debug.py --write-baseline; never raise it.",
   "files": {
-    "crates/effigy-containers/src/policy/inline_workspace.rs": 1,
     "crates/effigy-context/src/lib.rs": 1,
     "crates/effigy-kernel/src/custody.rs": 1,
     "crates/effigy-kernel/src/custody/platform.rs": 2,

@@ -68,9 +68,6 @@ fn render_task_plan_text(
             "Runtime: container `{container}` (service `{service}`, root {})\n",
             root.display()
         ),
-        Some(payload::PlannedRuntimeTarget::InlineContainer) => {
-            "Runtime: inline workspace container\n".to_owned()
-        }
         Some(payload::PlannedRuntimeTarget::Host) | None => String::new(),
     };
     format!(

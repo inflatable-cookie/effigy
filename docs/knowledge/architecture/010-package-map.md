@@ -252,7 +252,7 @@ These are the current `effigy-containers` ownership seams that matter most to
 | Module | Responsibility |
 | --- | --- |
 | [`crates/effigy-containers/src/lib.rs`](../../../crates/effigy-containers/src/lib.rs) | top-level exports and compatibility facade for policy, workspace, runtime, compose, exec, session, and report modules |
-| [`crates/effigy-containers/src/policy/`](../../../crates/effigy-containers/src/policy/mod.rs) | effective policy model, loading, project-name shaping, validation, and inline workspace policy |
+| [`crates/effigy-containers/src/policy/`](../../../crates/effigy-containers/src/policy/mod.rs) | effective policy model, loading, project-name shaping, and validation |
 | [`crates/effigy-containers/src/policy_support.rs`](../../../crates/effigy-containers/src/policy_support.rs) | facade for generated-compose support |
 | [`crates/effigy-containers/src/policy_support/generated_compose.rs`](../../../crates/effigy-containers/src/policy_support/generated_compose.rs) | typed generated-compose document, policy application over compose assembly, generated mount and env attachment |
 | [`crates/effigy-containers/src/workspace.rs`](../../../crates/effigy-containers/src/workspace.rs) | workspace compatibility facade and top-level mount assembly |

@@ -288,6 +288,82 @@ fn down_project_refuses_a_stopped_or_unknown_profile_and_queries_nothing_on_it()
 }
 
 #[test]
+fn legacy_inline_workspace_container_can_be_removed_by_down_or_retire() {
+    for by_project in [true, false] {
+        let fixture = Fixture::new("effigy-down-old-inline-");
+        let checkout = fixture.root().canonicalize().unwrap();
+        let catalog = checkout.file_name().unwrap().to_str().unwrap();
+        let project = format!("{catalog}-dev__app-inline");
+        let object = checkout.join(".effigy/state/objects").join("a".repeat(64));
+        let input = "checkout/.effigy/inline-workspaces/dev__app/docker-compose.yml";
+        let compose = object.join(input);
+        fs::create_dir_all(compose.parent().unwrap()).unwrap();
+        fs::write(&compose, "services:\n  workspace:\n    image: alpine\n").unwrap();
+        fs::create_dir(object.join("inputs")).unwrap();
+        fs::write(
+            object.join("inputs/environment.json"),
+            json!({
+                "repo_root": checkout,
+                "name": "dev__app",
+                "project_name": project,
+                "primary_service": "workspace",
+                "compose_files": [input],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            checkout.join("effigy.toml"),
+            "[systems.dev.workspaces.app]\ncontainer = { image = 'alpine', mount = './:/workspace' }\n",
+        )
+        .unwrap();
+
+        // Project teardown queries the named profile. Checkout retirement
+        // uses the Docker fixture alone, without a second endpoint mirroring
+        // its rows through the forced Docker backend.
+        let config_file = if by_project {
+            fixture.colima_profile("work", "Running");
+            compose.display().to_string()
+        } else {
+            String::new()
+        };
+        fs::write(
+            fixture.state.join("containers"),
+            format!(
+                "workspace-1|{project}||||||||running|{}|{config_file}|workspace\n",
+                compose.parent().unwrap().display(),
+            ),
+        )
+        .unwrap();
+        fixture.running_unless_stopped("workspace-1");
+        fixture.unowned_container("foreign-1", &project);
+        let network = format!("{project}_default");
+        fixture.network(&network, &project);
+        fixture.project_volume(&format!("{project}-foreign-db"), &project);
+        let volumes_before = fixture.state_lines("volumes");
+
+        let (ok, report) = if by_project {
+            down(
+                &fixture,
+                &["--project", &project, "--profile", "work", "--volumes"],
+                None,
+            )
+        } else {
+            fixture.retire(&["container", "retire", "--yes"])
+        };
+        assert!(ok, "{report}");
+        assert_eq!(
+            names(&report["removed"]),
+            ["workspace-1", &network],
+            "{report}"
+        );
+        assert!(fixture.state_lines("running").is_empty());
+        assert_eq!(fixture.state_lines("volumes"), volumes_before);
+        assert!(fixture.state_lines("containers")[0].starts_with("foreign-1|"));
+    }
+}
+
+#[test]
 fn down_project_removes_a_barge_leased_container_with_no_checkout() {
     let fixture = Fixture::new("effigy-down-project-lease-");
     fixture.colima_profile("work", "Running");

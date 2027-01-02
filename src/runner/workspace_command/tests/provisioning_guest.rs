@@ -1703,9 +1703,7 @@ fn conflicting_workspace_bindings_refuse_policy_prepare_and_both_entry_adapters(
     .unwrap();
     assert_eq!(selected.as_deref(), Some("web"));
     let override_config = effigy_manifest::ManifestWorkspaceConfig {
-        container: Some(effigy_manifest::ManifestWorkspaceContainerRef::Named(
-            "web".to_owned(),
-        )),
+        container: Some("web".to_owned()),
         working_dir: Some("/alternate".to_owned()),
         ..Default::default()
     };

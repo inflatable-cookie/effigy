@@ -285,9 +285,4 @@ python3 scripts/check-human-error-debug.py --write-baseline
 ```
 
 The baseline is a per-file count, so a file the ratchet newly covers records its
-current count. One such line is deliberately internal: `inline_workspace.rs`
-formats a `Debug` of the inline container config into the render closure's
-`inputs/manifest.toml`, which is the provenance of the generated Compose file and
-never part of a message a person reads (`container migrate` filters `inputs/` out
-of everything it writes). Keep such an entry only with the same evidence: say in
-a comment what the string is, and why no command prints it.
+current count. Document any exceptions in the code.

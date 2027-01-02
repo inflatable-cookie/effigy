@@ -1531,7 +1531,7 @@ exact captured diagnostic:
 still runs the task and returns `effigy.task.run.v1`.
 
 The `runtime` section is additive and resolves through the same binding path
-as execution. `target` is `host`, `container`, or `inline-container`; a
+as execution. `target` is `host` or `container`; a
 container target carries the resolved `container`, primary `service`, and the
 owning catalog `root`. Host-scoped tasks report `"target": "host"`.
 
