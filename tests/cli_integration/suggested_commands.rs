@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use effigy_cli::parse_command;
+use walkdir::WalkDir;
 
 /// Spans that are deliberately not one command form, with the reason.
 ///
@@ -40,14 +41,7 @@ const RETIRED_TOP_LEVEL_WORDS: &[&str] = &[
     "system",
 ];
 
-/// Sentences that talk *about* a command instead of pointing at it.
-///
-/// A refusal names the command it will not run (`is retired`, `was removed`), an
-/// incompleteness names the command and then what it still needs (`requires`,
-/// `takes one`), and a failure names the invocation that just failed (`could
-/// not`). None of those is a suggestion, so none is parsed as one. The marker is
-/// read in the text *after* the span, because that is where a message says what
-/// it means by it.
+/// These following words turn a command mention into a refusal or description.
 const REFUSAL_MARKERS: &[&str] = &[
     " is retired",
     " was retired",
@@ -73,9 +67,6 @@ const REFUSAL_MARKERS: &[&str] = &[
     " only ",
     " is not a ",
     " refuses ",
-    // A sentence whose subject is the command and whose verb describes what it
-    // does states a property of the command; it does not tell a person to run
-    // anything.
     " stays ",
     " is unchanged",
     " task lookup",
@@ -120,16 +111,7 @@ fn every_suggested_effigy_command_parses_under_this_grammar() {
             }
         }
     }
-    println!(
-        "scanned {} distinct suggested forms, e.g. {}",
-        suggestions.len(),
-        suggestions
-            .keys()
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" | ")
-    );
+    println!("scanned {} distinct suggested forms", suggestions.len());
     assert!(
         suggestions.len() > 100,
         "the scan must find the messages, found {}",
@@ -179,14 +161,8 @@ fn every_suggested_effigy_command_parses_under_this_grammar() {
     for (form, reason) in NOT_A_COMMAND_FORM {
         assert!(
             suggestions.contains_key(*form),
-            "stale allowlist entry `{form}` ({reason}): no message suggests it any more"
+            "stale allowlist entry `{form}` ({reason})"
         );
-    }
-}
-
-#[test]
-fn the_allowlist_only_holds_shapes_this_grammar_cannot_read() {
-    for (form, reason) in NOT_A_COMMAND_FORM {
         assert!(
             parse_suggestion(form).is_err(),
             "`{form}` parses, so it is not an exception ({reason})"
@@ -221,34 +197,22 @@ fn is_retired(span: &str) -> bool {
         .is_some_and(|word| RETIRED_TOP_LEVEL_WORDS.contains(&word.trim_matches(['`', ','])))
 }
 
-/// Every `.rs` file under `src/` and `crates/`, excluding build output.
 fn source_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for directory in ["src", "crates"] {
-        collect_rust_files(&root.join(directory), &mut files);
-    }
+    let mut files: Vec<_> = ["src", "crates"]
+        .into_iter()
+        .flat_map(|dir| {
+            WalkDir::new(root.join(dir))
+                .into_iter()
+                .filter_entry(|entry| !entry.file_type().is_dir() || entry.file_name() != "target")
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            !entry.file_type().is_dir() && entry.path().extension().is_some_and(|ext| ext == "rs")
+        })
+        .map(walkdir::DirEntry::into_path)
+        .collect();
     files.sort();
     files
-}
-
-fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            if path.file_name().is_some_and(|name| name == "target") {
-                continue;
-            }
-            collect_rust_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            files.push(path);
-        }
-    }
 }
 
 fn relative(root: &Path, file: &Path) -> String {
@@ -258,128 +222,85 @@ fn relative(root: &Path, file: &Path) -> String {
         .to_string()
 }
 
-/// A message's own words: `effigy` followed by a space and a command word.
 fn is_effigy_form(span: &str) -> bool {
     let span = span.trim();
     span == "effigy" || span.starts_with("effigy ")
 }
 
-/// One typed form, or `None` when the span is prose rather than a form.
-///
-/// Placeholders are substituted, an alternation resolves to its first branch,
-/// and a trailing ellipsis ends the form.
+/// A usage alternation contributes its first flag or placeholder branch.
 fn normalise(span: &str) -> Option<String> {
-    let mut words: Vec<String> = Vec::new();
+    let mut words = Vec::new();
     for raw in span.split_whitespace() {
-        // A usage pattern's alternation lists one branch after another; the
-        // first branch is a real form and the rest are alternatives of it.
-        if raw.contains('|') {
-            // An alternation of flags or placeholders has a first branch that
-            // still reads as a form; an alternation of command *words* is a
-            // pattern of several commands, and no single one of them is the
-            // form the message names.
-            let first = raw.split('|').next().unwrap_or_default();
-            let pattern_of_commands =
-                !raw.contains('<') && !raw.contains('{') && !first.starts_with('-');
-            if pattern_of_commands {
+        let (word, last) = if let Some((first, _)) = raw.split_once('|') {
+            if !raw.contains(['<', '{']) && !first.starts_with('-') {
                 return None;
             }
-            if !first.is_empty() {
-                push_word(&mut words, first);
-            }
+            (first, true)
+        } else if raw.ends_with("...") && raw.contains(['<', '{']) {
+            (&raw[..raw.len() - 3], true)
+        } else if raw.contains("...") || raw.contains('…') {
+            break;
+        } else {
+            (raw, false)
+        };
+        let word = word.trim_matches(['[', ']', '(', ')', ',', ';', ':', '.', '\'', '"']);
+        if !word.is_empty() {
+            let value = if word.contains(['<', '{']) {
+                sample_value(word, words.last().copied())
+            } else {
+                word
+            };
+            words.push(value);
+        }
+        if last {
             break;
         }
-        if raw.contains('…') {
-            break;
-        }
-        // `<FILE>...` is one placeholder, not an ellipsis.
-        let word = raw.strip_suffix("...").unwrap_or(raw);
-        if word != raw {
-            if word.contains('<') || word.contains('{') {
-                push_word(&mut words, word);
-                break;
-            }
-            break;
-        }
-        if raw.contains("...") {
-            break;
-        }
-        push_word(&mut words, raw);
     }
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-fn push_word(words: &mut Vec<String>, raw: &str) {
-    let word = raw.trim_matches(['[', ']', '(', ')', ',', ';', ':', '.', '\'', '"']);
-    if word.is_empty() {
-        return;
-    }
-    // A placeholder is any word carrying a `<NAME>`, `{selector}` or `--flag
-    // <VALUE>` slot: the message supplies the shape, not the value.
-    if word.contains('<') || word.contains('{') {
-        let preceding = words.last().map(String::as_str);
-        words.push(sample_value(word, preceding).to_owned());
-        return;
-    }
-    words.push(word.to_owned());
-}
-
-/// A value for one placeholder, chosen by what the placeholder — or the flag
-/// before it — names.
-///
-/// The message supplies a shape, so the guard supplies a value of the right
-/// kind: a number where a size is asked for, a digest where a digest is asked
-/// for, a path where a path is asked for. Every other placeholder takes an
-/// opaque word, because the grammar never reads its meaning.
 fn sample_value(placeholder: &str, preceding: Option<&str>) -> &'static str {
-    let mut name = placeholder
-        .trim_matches(['<', '>', '{', '}', '[', ']'])
-        .to_ascii_lowercase();
-    // A bare `--project {project}` names the kind on the flag, not on the
-    // placeholder.
-    if let Some(flag) = preceding {
-        if flag.starts_with("--") {
-            name.push(' ');
-            name.push_str(flag);
-        }
-    }
     if preceding == Some("--platform") {
         return "linux-any";
     }
-    if name.contains("digest") || name.contains("sha") {
-        return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let name = placeholder
+        .trim_matches(['<', '>', '{', '}', '[', ']'])
+        .to_ascii_lowercase();
+    let flag = preceding
+        .filter(|flag| flag.starts_with("--"))
+        .unwrap_or("");
+    for (markers, example) in [
+        (
+            &["digest", "sha"][..],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (&["token", "scope"][..], "abcdef0123456789abcdef0123456789"),
+        (&["url"][..], "https://example.test/repo.git"),
+        (
+            &["path", "file", "dir", "checkout", "repo", "toml"][..],
+            "/tmp/effigy-checkout",
+        ),
+        (&["manager"][..], "cargo"),
+        (&["skill"][..], "northstar/sample"),
+        (
+            &[
+                "gib", "ms", "bytes", "count", "limit", "size", "port", "uid", "seconds", "disk",
+            ][..],
+            "1",
+        ),
+    ] {
+        if markers
+            .iter()
+            .any(|marker| name.contains(marker) || flag.contains(marker))
+        {
+            return example;
+        }
     }
-    if name.contains("token") || name.contains("scope") {
-        return "abcdef0123456789abcdef0123456789";
+    if name == "n" && flag.is_empty() {
+        "1"
+    } else {
+        "sample"
     }
-    if name.contains("url") {
-        return "https://example.test/repo.git";
-    }
-    if name.contains("path")
-        || name.contains("file")
-        || name.contains("dir")
-        || name.contains("checkout")
-        || name.contains("repo")
-        || name.contains("toml")
-    {
-        return "/tmp/effigy-checkout";
-    }
-    if name.contains("manager") {
-        return "cargo";
-    }
-    if name.contains("skill") {
-        return "northstar/sample";
-    }
-    if [
-        "gib", "ms", "bytes", "count", "limit", "size", "port", "uid", "seconds", "disk",
-    ]
-    .iter()
-    .any(|unit| name.contains(unit))
-        || name == "n"
-    {
-        return "1";
-    }
-    "sample"
 }
 
 /// Backtick-quoted spans in one string literal, each with its start offset.
@@ -400,157 +321,101 @@ fn backtick_spans(literal: &str) -> Vec<(usize, String)> {
     spans
 }
 
-/// The bodies of every string literal in a Rust source file, with line numbers.
-///
-/// Comments and character literals are skipped, so prose about a command never
-/// counts as a suggestion. Raw strings keep their bytes.
-fn string_literals(source: &str) -> Vec<(usize, String)> {
-    let bytes = source.as_bytes();
+/// Walk Rust string literals, skipping comments and character literals.
+fn string_literals(mut source: &str) -> Vec<(usize, String)> {
     let mut literals = Vec::new();
-    let mut index = 0;
     let mut line = 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\n' => {
-                line += 1;
-                index += 1;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                let mut depth = 1;
-                while index < bytes.len() && depth > 0 {
-                    if bytes[index] == b'\n' {
-                        line += 1;
-                    } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-                        depth += 1;
-                        index += 1;
-                    } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                        depth -= 1;
-                        index += 1;
+    while let Some(first) = source.chars().next() {
+        let literal = if let Some(quoted) = source.strip_prefix('"') {
+            let mut body = String::new();
+            let mut chars = quoted.char_indices();
+            let end = loop {
+                match chars.next() {
+                    Some((offset, '"')) => break offset + 2,
+                    Some((_, '\\')) => {
+                        if let Some((_, escaped)) = chars.next() {
+                            body.push(if matches!(escaped, 'n' | 't') {
+                                ' '
+                            } else {
+                                escaped
+                            });
+                        }
                     }
-                    index += 1;
+                    Some((_, character)) => body.push(character),
+                    None => break source.len(),
                 }
-            }
-            b'\'' => {
-                if let Some(close) = char_literal_end(bytes, index) {
-                    index = close;
-                } else {
-                    index += 1;
-                }
-            }
-            b'"' => {
-                let (body, next_line, next) = quoted(bytes, index, line);
-                literals.push((line, body));
-                line = next_line;
-                index = next;
-            }
-            b'r' | b'b' | b'c' => match raw_string_start(bytes, index) {
-                Some((hashes, start)) => {
-                    let (body, next_line, next) = raw_string(bytes, start, hashes, line);
-                    literals.push((line, body));
-                    line = next_line;
-                    index = next;
-                }
-                None => {
-                    if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
-                        let (body, next_line, next) = quoted(bytes, index + 1, line);
-                        literals.push((line, body));
-                        line = next_line;
-                        index = next;
-                    } else {
-                        index += 1;
-                    }
-                }
-            },
-            _ => index += 1,
-        }
+            };
+            Some((end, body))
+        } else {
+            raw_string(source).map(|(end, body)| (end, body.to_owned()))
+        };
+        let next = if let Some((end, body)) = literal {
+            literals.push((line, body));
+            end
+        } else if source.starts_with("//") {
+            source.find('\n').unwrap_or(source.len())
+        } else if source.starts_with("/*") {
+            block_comment_end(source)
+        } else {
+            character_literal_end(source).unwrap_or(first.len_utf8())
+        };
+        let (consumed, remaining) = source.split_at(next);
+        line += consumed.bytes().filter(|&byte| byte == b'\n').count();
+        source = remaining;
     }
     literals
 }
 
-/// The index just past a `'…'` char literal, when this quote opens one.
-fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    // `'a'` and `'\n'` are literals; `'a` is a lifetime and owns no quote.
-    if bytes.get(start + 1) == Some(&b'\\') {
-        let close =
-            (start + 2..(start + 12).min(bytes.len())).find(|index| bytes[*index] == b'\'')?;
-        return Some(close + 1);
-    }
-    (bytes.get(start + 2) == Some(&b'\'')).then_some(start + 3)
+fn raw_string(source: &str) -> Option<(usize, &str)> {
+    let raw = source
+        .strip_prefix(['b', 'c'])
+        .unwrap_or(source)
+        .strip_prefix('r')?;
+    let hashes = raw.bytes().take_while(|&byte| byte == b'#').count();
+    let body = raw[hashes..].strip_prefix('"')?;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let end = body.find(&close).unwrap_or(body.len());
+    let consumed = source.len() - body.len() + (end + close.len()).min(body.len());
+    Some((consumed, &body[..end]))
 }
 
-/// `r"`, `r#"`, `br#"` …: the hash count and the index just past the quote.
-fn raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut index = start;
-    if matches!(bytes.get(index), Some(b'b') | Some(b'c')) {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b'r') {
-        return None;
-    }
-    index += 1;
-    let mut hashes = 0;
-    while bytes.get(index) == Some(&b'#') {
-        hashes += 1;
-        index += 1;
-    }
-    (bytes.get(index) == Some(&b'"')).then_some((hashes, index + 1))
-}
-
-fn raw_string(bytes: &[u8], start: usize, hashes: usize, line: usize) -> (String, usize, usize) {
-    let closing: Vec<u8> = std::iter::once(b'"')
-        .chain(std::iter::repeat_n(b'#', hashes))
-        .collect();
-    let mut index = start;
-    let mut body = String::new();
-    let mut line = line;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(&closing) {
-            return (body, line, index + closing.len());
-        }
-        if bytes[index] == b'\n' {
-            line += 1;
-        }
-        body.push(bytes[index] as char);
-        index += 1;
-    }
-    (body, line, index)
-}
-
-fn quoted(bytes: &[u8], start: usize, line: usize) -> (String, usize, usize) {
-    let mut index = start + 1;
-    let mut body = String::new();
-    let mut line = line;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => return (body, line, index + 1),
-            b'\\' => {
-                if let Some(next) = bytes.get(index + 1) {
-                    match next {
-                        b'n' | b't' => body.push(' '),
-                        other => body.push(*other as char),
-                    }
-                    if *next == b'\n' {
-                        line += 1;
-                    }
+fn block_comment_end(source: &str) -> usize {
+    let mut depth = 1;
+    let mut index = 2;
+    let bytes = source.as_bytes();
+    while index + 1 < bytes.len() {
+        match &bytes[index..index + 2] {
+            b"/*" => depth += 1,
+            b"*/" => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 2;
                 }
-                index += 2;
             }
-            b'\n' => {
-                line += 1;
-                body.push('\n');
+            _ => {
                 index += 1;
-            }
-            other => {
-                body.push(other as char);
-                index += 1;
+                continue;
             }
         }
+        index += 2;
     }
-    (body, line, index)
+    source.len()
+}
+
+fn character_literal_end(source: &str) -> Option<usize> {
+    let mut chars = source.strip_prefix('\'')?.char_indices();
+    if chars.next()?.1 == '\\' {
+        match chars.next()?.1 {
+            'x' => {
+                chars.next()?;
+                chars.next()?;
+            }
+            'u' => {
+                chars.find(|&(_, character)| character == '}')?;
+            }
+            _ => {}
+        }
+    }
+    let (offset, close) = chars.next()?;
+    (close == '\'').then_some(offset + 2)
 }
