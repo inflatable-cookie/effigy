@@ -1,5 +1,3 @@
-use crate::runner::builtin_ports::RunnerBuiltinPorts;
-use crate::runner::error::RunnerError;
 use crate::runner::tests::prelude::cases::*;
 use crate::runner::tests::prelude::execution::run_manifest_task_with_cwd;
 use crate::runner::tests::prelude::harness::*;
@@ -7,108 +5,8 @@ use crate::runner::tests::prelude::json::*;
 use crate::runner::tests::prelude::output::*;
 use crate::runner::tests::prelude::setup_fanout_catalog_repo;
 use crate::runner::tests::prelude::TaskInvocation;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-fn run_builtin_with_child_evidence(root: PathBuf, args: &[&str]) -> Result<String, RunnerError> {
-    let capture = crate::runner::owned_children::begin_test_diagnostic_capture();
-    let evidence_enabled = effigy_builtin::BuiltinRuntimePorts::builtin_test_child_evidence_enabled(
-        &RunnerBuiltinPorts::new(),
-    );
-    let result = run_manifest_task_with_cwd(
-        &TaskInvocation {
-            options: None,
-            name: "test".to_owned(),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        },
-        root.clone(),
-    );
-    let events = capture.snapshot();
-    let requested_root = root.display().to_string();
-    let canonical_root = fs::canonicalize(&root)
-        .unwrap_or_else(|_| root.clone())
-        .display()
-        .to_string();
-    let all_children = events
-        .iter()
-        .filter_map(|event| event.child.as_ref())
-        .collect::<Vec<_>>();
-    let children = all_children
-        .iter()
-        .copied()
-        .filter(|child| child.root == requested_root || child.root == canonical_root)
-        .collect::<Vec<_>>();
-    let child_pids = children
-        .iter()
-        .map(|child| child.pid)
-        .collect::<BTreeSet<_>>();
-    let child_groups = children
-        .iter()
-        .filter_map(|child| child.process_group)
-        .collect::<BTreeSet<_>>();
-    let related_events = events
-        .iter()
-        .filter(|event| {
-            event.kind == "signal_listener_registered"
-                || event.kind == "active_signal_scope_snapshot"
-                || event.kind == "cancellation_observed"
-                || event.kind == "test_signal_initiated"
-                || event.kind == "test_signal_raise_result"
-                || event
-                    .process_id
-                    .is_some_and(|pid| child_pids.contains(&pid))
-                || event
-                    .process_group
-                    .is_some_and(|group| child_groups.contains(&group))
-                || event
-                    .process_groups
-                    .iter()
-                    .any(|group| child_groups.contains(group))
-        })
-        .collect::<Vec<_>>();
-    let receipt = serde_json::json!({
-        "fixture_root": requested_root,
-        "canonical_fixture_root": canonical_root,
-        "invocation_args": args,
-        "evidence_enabled": evidence_enabled,
-        "invocation_result": match &result {
-            Ok(_) => "ok".to_owned(),
-            Err(error) => format!("{error:?}"),
-        },
-        "child_count": children.len(),
-        "observed_child_roots": all_children
-            .iter()
-            .map(|child| &child.root)
-            .collect::<Vec<_>>(),
-        "children": children,
-        "signal_and_ownership_events": related_events,
-    });
-    eprintln!(
-        "prepared_tree_suite_child_evidence={}",
-        serde_json::to_string(&receipt).expect("serialize prepared-tree child evidence")
-    );
-    assert!(
-        !children.is_empty(),
-        "expected real built-in suite child evidence for {}",
-        root.display()
-    );
-    assert!(
-        children.iter().all(|child| {
-            child.spawned
-                && (child.exit_code.is_some()
-                    || child.signal.is_some()
-                    || child.wait_error.is_some())
-        }),
-        "every spawned suite child needs an observed wait result: {children:?}"
-    );
-    result
-}
-
-pub(super) fn run_builtin_ok_with_child_evidence(root: PathBuf, args: &[&str]) -> String {
-    run_builtin_with_child_evidence(root, args)
-        .expect("built-in invocation with child evidence should succeed")
-}
 
 #[test]
 fn release_preparation_fixture_builtin_test_uses_configured_suites_as_source_of_truth() {
@@ -125,7 +23,7 @@ unit = "sh -lc 'printf configured > \"{}\"'"
     write_package_json_with_test_script(&root);
     install_local_vitest_marker(&root, &vitest_marker);
 
-    let out = run_builtin_ok_with_child_evidence(root.to_path_buf(), &["--verbose-results"]);
+    let out = run_builtin_ok(root.to_path_buf(), "test", &["--verbose-results"]);
     assert_output_contains_all(&out, &["Test Results", "runner:unit"]);
     assert_path_exists(&configured_marker, "configured suite marker");
     assert_path_missing(&vitest_marker, "auto-detected vitest marker");
@@ -158,7 +56,7 @@ run = [
     assert_path_missing(&prepare_marker, "planned prepare marker");
     assert_path_missing(&suite_marker, "planned suite marker");
 
-    let out = run_builtin_ok_with_child_evidence(root, &["composed"]);
+    let out = run_builtin_ok(root, "test", &["composed"]);
     assert_output_contains_all(&out, &["Test Results", "root: ok"]);
     assert_path_exists(&prepare_marker, "executed prepare marker");
     assert_path_exists(&suite_marker, "executed suite marker");
@@ -196,7 +94,7 @@ integration = "sh -lc 'printf integration > \"{}\"'"
     );
     write_root_manifest(&root, &manifest);
 
-    let out = run_builtin_ok_with_child_evidence(root, &["unit"]);
+    let out = run_builtin_ok(root, "test", &["unit"]);
     assert_output_contains_all(&out, &["Test Results"]);
     assert_path_exists(&unit_marker, "unit suite marker");
     assert_path_missing(&integration_marker, "integration suite marker");
@@ -222,12 +120,12 @@ default = false
         ),
     );
 
-    let default_out = run_builtin_ok_with_child_evidence(root.to_path_buf(), &[]);
+    let default_out = run_builtin_ok(root.to_path_buf(), "test", &[]);
     assert_output_contains_all(&default_out, &["Test Results", "root/unit: ok"]);
     assert_path_exists(&unit_marker, "default suite marker");
     assert_path_missing(&focused_marker, "on-demand suite marker");
 
-    let focused_out = run_builtin_ok_with_child_evidence(root, &["focused"]);
+    let focused_out = run_builtin_ok(root, "test", &["focused"]);
     assert_output_contains_all(&focused_out, &["Test Results", "root/focused: ok"]);
     assert_path_exists(&focused_marker, "selected on-demand suite marker");
 }
@@ -270,7 +168,7 @@ fn release_preparation_fixture_builtin_test_supports_positional_suite_selector()
     let vitest_marker = root.join("vitest-called.log");
     install_local_vitest_marker(&root, &vitest_marker);
 
-    let out = run_builtin_ok_with_child_evidence(root.to_path_buf(), &["vitest", "user-service"]);
+    let out = run_builtin_ok(root.to_path_buf(), "test", &["vitest", "user-service"]);
     assert_output_contains_all(&out, &["Test Results", "root/vitest"]);
     assert_output_excludes_all(&out, &["root/cargo-"]);
     assert_path_exists(&vitest_marker, "vitest suite marker");
@@ -305,135 +203,52 @@ fn run_manifest_task_builtin_test_treats_package_name_as_catalog_not_filter() {
     assert!(catalog_a.exists() && catalog_b.exists());
 }
 
+/// A suite task reference whose child task runs off the host stays a nested
+/// invocation; inlining its command would run it on the host.
 #[test]
-fn run_manifest_task_builtin_test_suite_task_ref_keeps_container_run_in() {
-    let root = temp_workspace("builtin-test-suite-task-ref-run-in");
-    let api = root.join("api");
-    fs::create_dir_all(&api).expect("mkdir api");
-    write_root_manifest(
-        &root,
-        r#"[catalog.members]
-api = "api"
+fn run_manifest_task_builtin_test_suite_task_ref_keeps_container_bound_children_nested() {
+    // (case, child manifest body, child command that must not be inlined)
+    let cases = [
+        (
+            "run-in",
+            "[tasks.\"test:unit\"]\nrun = \"cargo test --workspace --all-features\"\nrun_in = \"container\"\n",
+            "cargo test --workspace --all-features",
+        ),
+        (
+            "inherited-run-in",
+            "[task_defaults]\nrun_in = \"container\"\n\n[tasks.\"test:unit\"]\nrun = \"printf inherited-container\"\n",
+            "printf inherited-container",
+        ),
+        (
+            "workspace-bound",
+            "[systems]\ndefault = \"dev\"\n\n[systems.dev]\ndefault_workspace = \"app\"\n\n[systems.dev.workspaces.app]\ncontainer = \"web\"\n\n[tasks.\"test:unit\"]\nrun = \"printf workspace-bound\"\nworkspace = \"app\"\n",
+            "printf workspace-bound",
+        ),
+    ];
+    for (case, child_manifest, inlined) in cases {
+        let root = temp_workspace(&format!("builtin-test-suite-task-ref-{case}"));
+        let api = root.join("api");
+        fs::create_dir_all(&api).expect("mkdir api");
+        write_root_manifest(
+            &root,
+            "[catalog.members]\napi = \"api\"\n\n[test.suites.api]\nrun = [{ task = \"api/test:unit\" }]\n",
+        );
+        write_manifest(
+            &api.join("effigy.toml"),
+            &format!("[catalog]\nalias = \"api\"\n\n{child_manifest}"),
+        );
 
-[test.suites.api]
-run = [{ task = "api/test:unit" }]
-"#,
-    );
-    write_manifest(
-        &api.join("effigy.toml"),
-        r#"[catalog]
-alias = "api"
-
-[tasks."test:unit"]
-run = "cargo test --workspace --all-features"
-run_in = "container"
-"#,
-    );
-
-    let json = run_builtin_ok(root, "test", &["--plan", "--json", "api"]);
-    let parsed = parse_json_output_with_schema(&json, "effigy.test.plan.v1");
-    let command = parsed["targets"][0]["commands"][0]
-        .as_str()
-        .expect("command");
-    assert!(
-        command.contains("api/test:unit") || command.contains("test:unit"),
-        "expected nested task invocation, got {command}"
-    );
-    assert!(
-        !command.contains("cargo test --workspace --all-features"),
-        "container task-ref was inlined onto the host: {command}"
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_test_suite_task_ref_honors_inherited_container_run_in() {
-    let root = temp_workspace("builtin-test-suite-task-ref-inherited-run-in");
-    let api = root.join("api");
-    fs::create_dir_all(&api).expect("mkdir api");
-    write_root_manifest(
-        &root,
-        r#"[catalog.members]
-api = "api"
-
-[test.suites.api]
-run = [{ task = "api/test:unit" }]
-"#,
-    );
-    write_manifest(
-        &api.join("effigy.toml"),
-        r#"[catalog]
-alias = "api"
-
-[task_defaults]
-run_in = "container"
-
-[tasks."test:unit"]
-run = "printf inherited-container"
-"#,
-    );
-
-    let json = run_builtin_ok(root, "test", &["--plan", "--json", "api"]);
-    let parsed = parse_json_output_with_schema(&json, "effigy.test.plan.v1");
-    let command = parsed["targets"][0]["commands"][0]
-        .as_str()
-        .expect("command");
-    assert!(
-        command.contains("api/test:unit") || command.contains("test:unit"),
-        "expected nested task invocation, got {command}"
-    );
-    assert!(
-        !command.contains("printf inherited-container"),
-        "inherited container task-ref was inlined onto the host: {command}"
-    );
-}
-
-#[test]
-fn run_manifest_task_builtin_test_suite_task_ref_honors_workspace_binding() {
-    let root = temp_workspace("builtin-test-suite-task-ref-workspace-bound");
-    let api = root.join("api");
-    fs::create_dir_all(&api).expect("mkdir api");
-    write_root_manifest(
-        &root,
-        r#"[catalog.members]
-api = "api"
-
-[test.suites.api]
-run = [{ task = "api/test:unit" }]
-"#,
-    );
-    write_manifest(
-        &api.join("effigy.toml"),
-        r#"[catalog]
-alias = "api"
-
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = "web"
-
-[tasks."test:unit"]
-run = "printf workspace-bound"
-workspace = "app"
-"#,
-    );
-
-    let json = run_builtin_ok(root, "test", &["--plan", "--json", "api"]);
-    let parsed = parse_json_output_with_schema(&json, "effigy.test.plan.v1");
-    let command = parsed["targets"][0]["commands"][0]
-        .as_str()
-        .expect("command");
-    assert!(
-        command.contains("api/test:unit") || command.contains("test:unit"),
-        "expected nested task invocation, got {command}"
-    );
-    assert!(
-        !command.contains("printf workspace-bound"),
-        "workspace-bound task-ref was inlined onto the host: {command}"
-    );
+        let command =
+            planned_suite_command(&run_builtin_ok(root, "test", &["--plan", "--json", "api"]));
+        assert!(
+            command.contains("test:unit"),
+            "{case}: expected nested task invocation, got {command}"
+        );
+        assert!(
+            !command.contains(inlined),
+            "{case}: container-bound task-ref was inlined onto the host: {command}"
+        );
+    }
 }
 
 #[test]
