@@ -1,6 +1,8 @@
 #!/bin/sh
 # The command behind `effigy test` here: the whole workspace, or only the
-# packages the caller names, under the guard every test selector uses.
+# packages the caller names, under the guard every test selector uses and with
+# this checkout's own Effigy binary for nested invocations (ignoring any
+# `EFFIGY_EXECUTABLE` injected by the Effigy that started `effigy test`).
 set -eu
 here=$(dirname -- "$0")
 packages= workspace=
@@ -16,4 +18,4 @@ if [ -n "$packages" ] && [ -n "$workspace" ]; then
   exit 2
 fi
 [ -n "$packages$workspace" ] || set -- --workspace "$@"
-exec sh "$here/oxide-selector.sh" nextest run "$@"
+exec sh "$here/focused-executable.sh" sh "$here/oxide-selector.sh" nextest run "$@"

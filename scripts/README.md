@@ -45,8 +45,12 @@ pool instead of `target/`, so the bulk of the writes stay off the internal SSD
 - `local-codesign.sh` — selects or provisions the one stable macOS code-signing
   identity that `install:local` signs each activated binary with (guide 010)
 - `oxide-selector.sh` — Cargo-to-Oxide routing for Effigy selectors
-- `focused-executable.sh` — supplies `EFFIGY_EXECUTABLE` for `test:focused`, so
-  a test that nests an Effigy invocation re-execs this checkout's CLI
+- `focused-executable.sh` — ignores any inherited `EFFIGY_EXECUTABLE` and
+  exports this checkout's `target/debug/effigy` (building it once through
+  `oxide-selector.sh` when missing), so checkout test selectors (`test:focused`,
+  `test:focused:journal-heavy`, `test:ci:fixtures`, `qa:ci:fast`, `qa:ci:local`,
+  `prepush:ci`, `test:workspace:artifact-builder`, and `effigy test` via
+  `workspace-tests.sh`) run nested Effigy invocations against this checkout's CLI
 - `focused-package-scope.sh` — first in the `test:focused` chain: refuses an
   unscoped `package()` filter (it needs `-p` per package, or `--workspace`)
   before anything builds, since an unscoped run would skip those tests

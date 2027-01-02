@@ -206,11 +206,27 @@ class FocusedExecutableTests(unittest.TestCase):
         self.assertEqual(result.stdout, executable)
         self.assertFalse(os.path.exists(os.path.join(repo, "build.argv")))
 
-    def test_an_operator_choice_is_kept(self):
+    def test_an_inherited_effigy_executable_is_ignored(self):
+        # Since #1499, Effigy injects EFFIGY_EXECUTABLE pointing at itself for
+        # plain shell steps. The wrapper must ignore it so tests run against
+        # this checkout's binary, not the invoking installed build (#1522).
         repo = self._repo()
+        executable = self._built(repo)
         result = self._run(repo, {"EFFIGY_EXECUTABLE": "/opt/effigy"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "/opt/effigy")
+        self.assertEqual(result.stdout, executable)
+        self.assertFalse(os.path.exists(os.path.join(repo, "build.argv")))
+
+    def test_an_inherited_effigy_executable_still_builds_when_missing(self):
+        repo = self._repo(
+            build="mkdir -p \"$PWD/target/debug\" && printf '#!/bin/sh\\nexit 0\\n' "
+            "> \"$PWD/target/debug/effigy\" && chmod +x \"$PWD/target/debug/effigy\""
+        )
+        result = self._run(repo, {"EFFIGY_EXECUTABLE": "/opt/effigy"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, os.path.join(repo, "target", "debug", "effigy"))
+        with open(os.path.join(repo, "build.argv"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read().strip(), "build --bin effigy")
 
     def test_a_missing_binary_is_built_once_through_the_repository_route(self):
         # The first focused run on a checkout that never built the CLI used to
@@ -231,7 +247,7 @@ class FocusedExecutableTests(unittest.TestCase):
         result = self._run(repo)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("oxide build --bin effigy", result.stderr)
-        self.assertIn("EFFIGY_EXECUTABLE", result.stderr)
+        self.assertNotIn("EFFIGY_EXECUTABLE", result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_the_focused_selector_runs_through_the_wrapper(self):
@@ -242,6 +258,14 @@ class FocusedExecutableTests(unittest.TestCase):
             lines = [line for line in handle if line.startswith('"test:focused"')]
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("sh scripts/%s sh scripts/oxide-selector.sh" % FOCUSED_WRAPPER, lines[0])
+
+    def test_workspace_tests_runs_through_the_wrapper(self):
+        with open(os.path.join(SOURCE_ROOT, "scripts", "workspace-tests.sh"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn(
+            'exec sh "$here/%s" sh "$here/oxide-selector.sh" nextest run "$@"' % FOCUSED_WRAPPER,
+            text,
+        )
 
 
 class MktempGuardTests(unittest.TestCase):
