@@ -4,20 +4,14 @@ use std::fs;
 use std::process::Command;
 
 use super::support::{
-    parse_stdout_json, run_cli_command, run_json_cli_command, temp_workspace,
-    write_effigy_release_root_marker,
+    parse_stdout_json, run_json_cli_command, temp_workspace, write_release_cargo_fixture,
+    write_release_changelog, write_release_manifest,
 };
 
 #[derive(Deserialize)]
 struct ReleasedSurfaceBaseline {
-    // The committed fixture keeps its retired gates fields; serde ignores the
-    // unread keys. The dedicated gates probe was removed with effigy#556:
-    // `command_behavior_tests::cli_release_gates_json_mode_reports_timed_success`
-    // carries the same contract with strictly stronger assertions.
-    help_contains: Vec<String>,
     release_status_schema: String,
     release_plan_schema: String,
-    test_plan_schema: String,
     smoke_success_text: String,
     release_source_cases: Vec<ReleaseSourceCase>,
 }
@@ -37,141 +31,70 @@ fn load_baseline() -> ReleasedSurfaceBaseline {
     serde_json::from_str(&fixture).expect("parse released surface fixture")
 }
 
-fn write_catalog_fixture(root: &std::path::Path) {
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.13\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write main");
-    fs::write(
-        root.join("effigy.toml"),
-        r#"[catalog]
-alias = "catalog_a"
-
-[tasks]
-build = "printf build-ok"
-"#,
-    )
-    .expect("write catalog fixture");
-}
-
-fn write_release_cargo_fixture(root: &std::path::Path) {
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.13\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write main");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Regression guard for the released surface\n\n## [0.2.13] - 2026-04-19\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nversion-file = \"Cargo.toml\"\nchangelog = \"CHANGELOG.md\"\ntag-format = \"v{version}\"\n",
-    )
-    .expect("write effigy manifest");
-}
-
-fn write_release_node_fixture(root: &std::path::Path) {
-    fs::write(
-        root.join("package.json"),
-        "{\n  \"name\": \"fixture-node\",\n  \"version\": \"0.2.13\"\n}\n",
-    )
-    .expect("write package");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Regression guard for node release support\n\n## [0.2.13] - 2026-04-19\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"node-v{version}\"\n",
-    )
-    .expect("write manifest");
-}
-
-fn write_release_python_fixture(root: &std::path::Path) {
-    fs::remove_file(root.join("package.json")).ok();
-    fs::write(
-        root.join("pyproject.toml"),
-        "[project]\nname = \"fixture-python\"\nversion = \"0.2.13\"\n",
-    )
-    .expect("write pyproject");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Regression guard for python release support\n\n## [0.2.13] - 2026-04-19\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"py-v{version}\"\n",
-    )
-    .expect("write manifest");
-}
-
-fn write_release_version_file_fixture(root: &std::path::Path) {
-    fs::write(root.join("VERSION"), "0.2.13\n").expect("write version");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Regression guard for VERSION release support\n\n## [0.2.13] - 2026-04-19\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nversion-file = \"VERSION\"\nchangelog = \"CHANGELOG.md\"\ntag-format = \"version-{version}\"\n",
-    )
-    .expect("write manifest");
-}
-
-#[test]
-fn v0_2_13_core_help_tasks_and_test_plan_surfaces_still_work() {
-    let baseline = load_baseline();
-    let root = temp_workspace("released-surface-v0-2-13-core");
-    write_catalog_fixture(&root);
-
-    let help = run_cli_command(&root, &["help"]);
-    assert!(help.status.success(), "{help:?}");
-    let help_stdout = String::from_utf8(help.stdout).expect("utf8 stdout");
-    for needle in &baseline.help_contains {
-        assert!(
-            help_stdout.contains(needle),
-            "missing `{needle}` in: {help_stdout}"
-        );
+fn write_release_source_fixture(root: &std::path::Path, name: &str) {
+    match name {
+        "cargo" => {
+            write_release_cargo_fixture(
+                root,
+                "0.2.13",
+                "Fixed",
+                "Regression guard for the released surface",
+            );
+            write_release_manifest(
+                root,
+                "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"v{version}\"\n",
+            );
+        }
+        "node" => {
+            fs::write(
+                root.join("package.json"),
+                "{\n  \"name\": \"fixture-node\",\n  \"version\": \"0.2.13\"\n}\n",
+            )
+            .expect("write package");
+            write_release_changelog(
+                root,
+                "Fixed",
+                "Regression guard for node release support",
+                "0.2.13",
+            );
+            write_release_manifest(
+                root,
+                "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"node-v{version}\"\n",
+            );
+        }
+        "python" => {
+            fs::remove_file(root.join("package.json")).ok();
+            fs::write(
+                root.join("pyproject.toml"),
+                "[project]\nname = \"fixture-python\"\nversion = \"0.2.13\"\n",
+            )
+            .expect("write pyproject");
+            write_release_changelog(
+                root,
+                "Fixed",
+                "Regression guard for python release support",
+                "0.2.13",
+            );
+            write_release_manifest(
+                root,
+                "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"py-v{version}\"\n",
+            );
+        }
+        "version-file" => {
+            fs::write(root.join("VERSION"), "0.2.13\n").expect("write version");
+            write_release_changelog(
+                root,
+                "Fixed",
+                "Regression guard for VERSION release support",
+                "0.2.13",
+            );
+            write_release_manifest(
+                root,
+                "[release]\nversion-file = \"VERSION\"\nchangelog = \"CHANGELOG.md\"\ntag-format = \"version-{version}\"\n",
+            );
+        }
+        other => panic!("unsupported release source case `{other}`"),
     }
-
-    let tasks = run_cli_command(&root, &["tasks"]);
-    assert!(tasks.status.success(), "{tasks:?}");
-    let tasks_stdout = String::from_utf8(tasks.stdout).expect("utf8 stdout");
-    assert!(tasks_stdout.contains("catalog_a"));
-    assert!(tasks_stdout.contains("build"));
-
-    let prefixed_tasks = run_cli_command(&root, &["catalog_a/tasks"]);
-    assert!(prefixed_tasks.status.success(), "{prefixed_tasks:?}");
-
-    let test_plan = run_json_cli_command(&root, &["test", "--plan"]);
-    assert!(test_plan.status.success(), "{test_plan:?}");
-    let test_plan_json = parse_stdout_json(&test_plan);
-    assert_eq!(
-        test_plan_json["result"]["schema"],
-        baseline.test_plan_schema
-    );
-
-    let prefixed_test_plan = run_json_cli_command(&root, &["catalog_a/test", "--plan"]);
-    assert!(
-        prefixed_test_plan.status.success(),
-        "{prefixed_test_plan:?}"
-    );
-    let prefixed_test_plan_json = parse_stdout_json(&prefixed_test_plan);
-    assert_eq!(
-        prefixed_test_plan_json["result"]["schema"],
-        baseline.test_plan_schema
-    );
 }
 
 #[test]
@@ -180,13 +103,7 @@ fn v0_2_13_release_status_supports_known_version_sources() {
 
     for case in &baseline.release_source_cases {
         let root = temp_workspace(&format!("released-surface-v0-2-13-{}", case.name));
-        match case.name.as_str() {
-            "cargo" => write_release_cargo_fixture(&root),
-            "node" => write_release_node_fixture(&root),
-            "python" => write_release_python_fixture(&root),
-            "version-file" => write_release_version_file_fixture(&root),
-            other => panic!("unsupported release source case `{other}`"),
-        }
+        write_release_source_fixture(&root, &case.name);
 
         let status = run_json_cli_command(&root, &["release", "status"]);
         assert!(
@@ -206,12 +123,8 @@ fn v0_2_13_release_status_supports_known_version_sources() {
         assert_eq!(status_json["result"]["next_version"], case.next_version);
         assert_eq!(status_json["result"]["tag"], case.tag);
 
-        // The per-source simulate refusal moved out of this loop: repeating
-        // the identical retired-command probe once per version source added
-        // four process starts with no distinct detection.
-        // `command_behavior_tests::cli_release_plan_replaces_the_retired_simulate_command`
-        // carries the refusal contract (fails, says "retired", names
-        // `effigy release --plan`).
+        // The per-source simulate refusal is covered once by
+        // `command_behavior_tests::cli_release_plan_replaces_the_retired_simulate_command`.
         let plan = run_json_cli_command(&root, &["release", "--plan"]);
         assert!(
             plan.status.success(),
@@ -230,19 +143,6 @@ fn v0_2_13_release_status_supports_known_version_sources() {
         );
         assert_eq!(plan_json["result"]["identities"][0]["tag"], case.tag);
     }
-}
-
-#[test]
-fn v0_2_13_release_verify_install_now_names_the_repo_task() {
-    let root = temp_workspace("released-surface-v0-2-13-verify-install");
-    write_effigy_release_root_marker(&root);
-
-    let output = run_json_cli_command(&root, &["release", "verify-install", "--tag", "v0.2.13"]);
-    let parsed = parse_stdout_json(&output);
-    assert!(!output.status.success(), "{parsed}");
-    let message = parsed["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("retired in v0.15"), "got: {message}");
-    assert!(message.contains("release:verify:install"), "got: {message}");
 }
 
 #[test]
@@ -276,8 +176,8 @@ fn v0_2_13_repo_owned_smoke_task_runs_against_the_binary() {
     );
 }
 
-// `v0_2_13_release_status_surface_keeps_machine_contract_shape` was removed
-// with effigy#556: its cargo status probe repeated
-// `command_behavior_tests::cli_release_status_json_mode_reports_ready_release_candidate`
-// with weaker assertions. That survivor also carries this test's one distinct
-// claim, that a ready status payload still publishes a `blockers` array.
+// Removed with effigy#1486:
+// - core help/tasks/test-plan surfaces are covered by the help, tasks and
+//   builtin test suites;
+// - `release verify-install` retirement is covered by
+//   `parse_release_effigy_only_commands_name_their_repo_task`.

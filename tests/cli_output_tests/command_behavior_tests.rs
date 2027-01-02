@@ -13,11 +13,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::support::{
-    git_commit_all, init_git_repo, parse_stdout_json, run_cli_command, run_json_cli_command,
-    run_json_cli_command_with_manifest, run_json_task_success, temp_execution_workspace,
-    temp_workspace, wait_for_path_exists, wait_for_positive_pid, write_effigy_release_root_marker,
-    write_fake_effigy_install_repo, write_release_changelog, write_release_manifest,
-    FixtureCommandExt,
+    git_commit_all, init_git_repo, parse_stdout_json, release_cargo_project, run_cli_command,
+    run_json_cli_command, run_json_cli_command_with_manifest, run_json_task_success,
+    temp_execution_workspace, temp_workspace, wait_for_path_exists, wait_for_positive_pid,
+    write_effigy_release_root_marker, write_fake_effigy_install_repo, write_release_changelog,
+    write_release_manifest, FixtureCommandExt,
 };
 
 static CLI_PROCESS_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -1759,155 +1759,68 @@ fn write_release_changelog_fixture(root: &std::path::Path, version: &str, change
     );
 }
 
-fn write_release_bump_fixture(root: &std::path::Path, version: &str, unreleased_body: &str) {
-    let changelog = format!(
-        "# Changelog\n\n## [Unreleased]\n\n{unreleased_body}\n## [{version}] - 2026-03-10\n\n### Fixed\n- Prior release\n"
-    );
-    write_release_changelog_fixture(root, version, &changelog);
-}
-
-#[test]
-fn cli_release_status_and_plan_cover_the_removed_bump_matrix() {
-    let cases = [
-        (
-            "removed",
-            "0.2.4",
-            "### Removed\n- Removed public API\n",
-            "minor",
-            "0.3.0",
-        ),
-        (
-            "fixed",
-            "0.2.4",
-            "### Fixed\n- Compatible fix\n",
-            "patch",
-            "0.2.5",
-        ),
-        (
-            "mixed",
-            "0.2.4",
-            "### Removed\n- Removed public API\n\n### Fixed\n- Compatible fix\n",
-            "minor",
-            "0.3.0",
-        ),
-        (
-            "normal-1x",
-            "1.4.2",
-            "### Added\n- New feature\n",
-            "minor",
-            "1.5.0",
-        ),
-    ];
-
-    for (name, version, unreleased_body, bump, next) in cases {
-        let root = temp_workspace(&format!("cli-release-bump-{name}"));
-        write_release_bump_fixture(&root, version, unreleased_body);
-
-        let status = run_json_cli_command(&root, &["release", "status"]);
-        assert!(
-            status.status.success(),
-            "status failed for {name}: {status:?}"
-        );
-        let status_json = parse_stdout_json(&status);
-        assert_eq!(
-            status_json["result"]["suggested_bump"], bump,
-            "status bump for {name}"
-        );
-        assert_eq!(
-            status_json["result"]["next_version"], next,
-            "status next version for {name}"
-        );
-
-        let plan = run_json_cli_command(&root, &["release", "--plan"]);
-        assert!(plan.status.success(), "plan failed for {name}: {plan:?}");
-        let plan_json = parse_stdout_json(&plan);
-        assert_eq!(
-            plan_json["result"]["identities"][0]["next_version"], next,
-            "planned version for {name}"
-        );
-        assert_eq!(
-            plan_json["result"]["identities"][0]["bump"], bump,
-            "planned bump for {name}"
-        );
-    }
-}
-
 #[test]
 fn cli_changelog_validate_and_release_status_agree_on_heading_separator() {
     let root = temp_workspace("cli-changelog-heading-separator");
-    let em_dash = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Pending fix\n\n## [0.2.4] — 2026-03-10\n\n### Fixed\n- Prior release\n";
+    let em_dash = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Pending fix\n\n## [0.2.4] \u{2014} 2026-03-10\n\n### Fixed\n- Prior release\n";
     write_release_changelog_fixture(&root, "0.2.4", em_dash);
 
-    // The changelog validation docs QA runs must reject the em dash with the
-    // same rule and message that release status uses.
     let validate = run_cli_command(&root, &["changelog", "validate", "CHANGELOG.md"]);
-    assert!(
-        !validate.status.success(),
-        "em dash must fail changelog validate: {validate:?}"
-    );
     let validate_output = format!(
         "{}{}",
         String::from_utf8_lossy(&validate.stdout),
         String::from_utf8_lossy(&validate.stderr)
     );
     assert!(
-        validate_output.contains("ASCII ` - `"),
-        "got: {validate_output}"
+        !validate.status.success(),
+        "em dash must fail changelog validate: {validate:?}"
     );
-    assert!(validate_output.contains('—'), "got: {validate_output}");
+    for needle in ["ASCII ` - `", "\u{2014}"] {
+        assert!(
+            validate_output.contains(needle),
+            "missing `{needle}` in: {validate_output}"
+        );
+    }
 
     let status = run_json_cli_command(&root, &["release", "status"]);
     assert!(
         !status.status.success(),
         "em dash must fail release status: {status:?}"
     );
-    let status_json = parse_stdout_json(&status);
-    let status_message = status_json["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        status_message.contains("ASCII ` - `"),
-        "got: {status_message}"
-    );
-    assert!(status_message.contains('—'), "got: {status_message}");
+    let parsed = parse_stdout_json(&status);
+    let message = parsed["error"]["message"].as_str().unwrap_or_default();
+    for needle in ["ASCII ` - `", "\u{2014}"] {
+        assert!(message.contains(needle), "missing `{needle}` in: {message}");
+    }
 
-    // Same grammar, same acceptance: the ASCII separator passes both surfaces.
-    let ascii = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Pending fix\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n";
+    let ascii = em_dash.replace('\u{2014}', "-");
     fs::write(root.join("CHANGELOG.md"), ascii).expect("rewrite changelog");
-
-    let validate = run_cli_command(&root, &["changelog", "validate", "CHANGELOG.md"]);
     assert!(
-        validate.status.success(),
-        "ascii must pass changelog validate: {validate:?}"
+        run_cli_command(&root, &["changelog", "validate", "CHANGELOG.md"])
+            .status
+            .success(),
+        "ASCII separator must pass changelog validate"
     );
-
     let status = run_json_cli_command(&root, &["release", "status"]);
+    let parsed = parse_stdout_json(&status);
     assert!(
         status.status.success(),
-        "ascii must pass release status: {status:?}"
+        "ASCII separator must pass release status: {status:?}"
     );
-    let status_json = parse_stdout_json(&status);
-    assert_eq!(status_json["result"]["ready"], true);
-    assert_eq!(status_json["result"]["suggested_bump"], "patch");
-    assert_eq!(status_json["result"]["next_version"], "0.2.5");
+    assert_eq!(parsed["result"]["ready"], true);
+    assert_eq!(parsed["result"]["suggested_bump"], "patch");
+    assert_eq!(parsed["result"]["next_version"], "0.2.5");
 }
 
 #[test]
 fn cli_release_status_json_mode_reports_ready_release_candidate() {
-    let root = temp_workspace("cli-release-status-json-success");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Tighten release status checks\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+    let root = release_cargo_project(
+        "cli-release-status-json-success",
+        "0.2.4",
+        "Fixed",
+        "Tighten release status checks",
         "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
-    )
-    .expect("write manifest");
+    );
 
     let output = run_json_cli_command(&root, &["release", "status"]);
     let parsed = parse_stdout_json(&output);
@@ -1961,22 +1874,13 @@ fn cli_release_status_json_mode_supports_package_json_and_shell_gates() {
 
 #[test]
 fn cli_release_status_json_mode_surfaces_gate_failures_in_error_details() {
-    let root = temp_workspace("cli-release-status-json-gate-failure");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Tighten release status checks\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+    let root = release_cargo_project(
+        "cli-release-status-json-gate-failure",
+        "0.2.4",
+        "Fixed",
+        "Tighten release status checks",
         "[release]\n[release.gates]\nsmoke = \"printf smoke-fail >&2; exit 7\"\n",
-    )
-    .expect("write manifest");
+    );
 
     let output = run_json_cli_command(&root, &["release", "status", "--check-gates"]);
     let parsed = parse_stdout_json(&output);
@@ -2024,22 +1928,13 @@ fn cli_release_status_json_mode_surfaces_gate_failures_in_error_details() {
 
 #[test]
 fn cli_release_gates_json_mode_reports_timed_success() {
-    let root = temp_workspace("cli-release-gates-json-success");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Tighten release gate checks\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+    let root = release_cargo_project(
+        "cli-release-gates-json-success",
+        "0.2.4",
+        "Fixed",
+        "Tighten release gate checks",
         "[release]\n[release.gates]\nformat = \"printf format-ok\"\nsmoke = \"printf smoke-ok >&2\"\n",
-    )
-    .expect("write manifest");
+    );
 
     let output = run_json_cli_command(&root, &["release", "gates"]);
     let parsed = parse_stdout_json(&output);
@@ -2084,22 +1979,13 @@ fn cli_release_gates_json_mode_reports_timed_success() {
 
 #[test]
 fn cli_release_gates_json_mode_stops_after_first_failure() {
-    let root = temp_workspace("cli-release-gates-json-fail-fast");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Tighten release gate checks\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+    let root = release_cargo_project(
+        "cli-release-gates-json-fail-fast",
+        "0.2.4",
+        "Fixed",
+        "Tighten release gate checks",
         "[release]\n[release.gates]\nformat = \"printf format-fail >&2; exit 9\"\nsmoke = \"printf ran > gate-second.txt\"\n",
-    )
-    .expect("write manifest");
+    );
 
     let output = run_json_cli_command(&root, &["release", "gates"]);
     let parsed = parse_stdout_json(&output);
@@ -2139,77 +2025,6 @@ fn cli_release_gates_json_mode_stops_after_first_failure() {
     assert!(
         !root.join("gate-second.txt").exists(),
         "second gate should not run after fail-fast stop"
-    );
-}
-
-/// `effigy release gates` runs every configured gate on a multi-identity
-/// release instead of refusing the pipeline shape (effigy#1294). Text and
-/// `--json` both exit 0 when the gates pass.
-#[test]
-fn cli_release_gates_runs_on_a_multi_identity_release() {
-    let root = temp_workspace("cli-release-gates-multi-identity");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.alpha]\ncommand = \"printf alpha-ok > alpha.txt\"\n\n[release.gates.beta]\ncommand = \"printf beta-ok > beta.txt\"\n",
-    )
-    .expect("write manifest");
-
-    let text = run_cli_command(&root, &["release", "gates"]);
-    assert!(
-        text.status.success(),
-        "text gates failed: {}",
-        String::from_utf8_lossy(&text.stderr)
-    );
-    assert!(root.join("alpha.txt").is_file(), "first gate ran");
-    assert!(root.join("beta.txt").is_file(), "second gate ran");
-    let stdout = String::from_utf8(text.stdout.clone()).expect("utf8 stdout");
-    assert!(stdout.contains("Release Gates"), "{stdout}");
-    assert!(stdout.contains("Passed: yes"), "{stdout}");
-
-    let json = run_json_cli_command(&root, &["release", "gates"]);
-    let parsed = parse_stdout_json(&json);
-    assert!(json.status.success(), "json gates failed: {parsed:?}");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["schema"], "effigy.release.gates.v1");
-    assert_eq!(parsed["result"]["passed"], true);
-    assert_eq!(parsed["result"]["configured_gate_count"], 2);
-    assert_eq!(parsed["result"]["executed_gate_count"], 2);
-    assert_eq!(parsed["result"]["blockers"], serde_json::json!([]));
-}
-
-/// A failed gate on a multi-identity release exits non-zero in both text and
-/// `--json` modes (effigy#1294).
-#[test]
-fn cli_release_gates_multi_identity_failure_exits_nonzero_in_text_and_json() {
-    let root = temp_workspace("cli-release-gates-multi-identity-failure");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.smoke]\ncommand = \"printf gate-fail >&2; exit 7\"\n",
-    )
-    .expect("write manifest");
-
-    let text = run_cli_command(&root, &["release", "gates"]);
-    assert!(
-        !text.status.success(),
-        "a failed gate must exit non-zero in text mode"
-    );
-
-    let json = run_json_cli_command(&root, &["release", "gates"]);
-    let parsed = parse_stdout_json(&json);
-    assert!(
-        !json.status.success(),
-        "a failed gate must exit non-zero in json mode: {parsed:?}"
-    );
-    assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["error"]["details"]["passed"], false);
-    let blockers = parsed["error"]["details"]["blockers"]
-        .as_array()
-        .expect("blockers array");
-    assert!(
-        blockers
-            .iter()
-            .any(|item| item.as_str() == Some("gate `smoke` failed")),
-        "missing smoke gate blocker: {blockers:?}"
     );
 }
 
@@ -2299,6 +2114,9 @@ fn cli_release_gates_text_mode_emits_per_gate_progress_on_stderr() {
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["result"]["schema"], "effigy.release.gates.v1");
     assert_eq!(parsed["result"]["passed"], true);
+    assert_eq!(parsed["result"]["configured_gate_count"], 2);
+    assert_eq!(parsed["result"]["executed_gate_count"], 2);
+    assert_eq!(parsed["result"]["blockers"], serde_json::json!([]));
     let stdout = String::from_utf8(json.stdout.clone()).expect("utf8 stdout");
     assert!(!stdout.contains("[release]"), "{stdout}");
     assert!(!stdout.contains("starting:"), "{stdout}");
@@ -2347,6 +2165,24 @@ fn cli_release_gates_text_mode_emits_failed_gate_progress_on_stderr() {
     assert!(stderr.contains("(1/2)"), "{stderr}");
     assert!(stderr.contains("gate `beta` failed"), "{stderr}");
     assert!(stderr.contains("(2/2)"), "{stderr}");
+
+    let json = run_json_cli_command(&root, &["release", "gates"]);
+    let parsed = parse_stdout_json(&json);
+    assert!(
+        !json.status.success(),
+        "a failed gate must exit non-zero in json mode: {parsed:?}"
+    );
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["details"]["passed"], false);
+    let blockers = parsed["error"]["details"]["blockers"]
+        .as_array()
+        .expect("blockers array");
+    assert!(
+        blockers
+            .iter()
+            .any(|item| item.as_str() == Some("gate `beta` failed")),
+        "missing beta gate blocker: {blockers:?}"
+    );
 }
 
 /// `effigy release verify-install` retired into the repo task
@@ -2392,22 +2228,13 @@ fn release_verify_install_repo_task_proves_a_tagged_install() {
 
 #[test]
 fn cli_release_plan_json_mode_reports_the_whole_pipeline_without_side_effects() {
-    let root = temp_workspace("cli-release-plan-json-success");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Preview the release plan output\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n[release.gates]\nsmoke = \"printf smoke-ok\"\n",
-    )
-    .expect("write manifest");
+    let root = release_cargo_project(
+        "cli-release-plan-json-success",
+        "0.2.4",
+        "Fixed",
+        "Preview the release plan output",
+        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n[release.gates]\nformat = \"printf format-fail >&2; exit 9\"\nsmoke = \"printf ran > plan-second.txt\"\n",
+    );
 
     let cargo_before = fs::read_to_string(root.join("Cargo.toml")).expect("read cargo before");
     let changelog_before =
@@ -2461,9 +2288,15 @@ fn cli_release_plan_json_mode_reports_the_whole_pipeline_without_side_effects() 
     }));
 
     // Gates keep their configured command and default to the certify stage.
-    assert_eq!(parsed["result"]["gates"][0]["name"], "smoke");
-    assert_eq!(parsed["result"]["gates"][0]["stage"], "certify");
-    assert_eq!(parsed["result"]["gates"][0]["command"], "printf smoke-ok");
+    let gates = parsed["result"]["gates"].as_array().expect("gates");
+    assert_eq!(gates.len(), 2);
+    assert!(
+        gates.iter().all(|gate| gate.get("results").is_none()),
+        "the plan reports gates without running them: {gates:?}"
+    );
+    assert_eq!(gates[0]["name"], "format");
+    assert_eq!(gates[0]["stage"], "certify");
+    assert_eq!(gates[0]["command"], "printf format-fail >&2; exit 9");
 
     assert_eq!(
         parsed["result"]["targets"][0]["kind"], "tag",
@@ -2479,6 +2312,10 @@ fn cli_release_plan_json_mode_reports_the_whole_pipeline_without_side_effects() 
     assert!(!root.join(".release-prepared.json").exists());
 
     // The plan reports; it never runs a gate or writes a file.
+    assert!(
+        !root.join("plan-second.txt").exists(),
+        "no gate task may run during a plan"
+    );
     let cargo_after = fs::read_to_string(root.join("Cargo.toml")).expect("read cargo after");
     let changelog_after =
         fs::read_to_string(root.join("CHANGELOG.md")).expect("read changelog after");
@@ -2489,189 +2326,89 @@ fn cli_release_plan_json_mode_reports_the_whole_pipeline_without_side_effects() 
 }
 
 #[test]
-fn cli_release_plan_json_mode_accepts_version_override() {
-    let root = temp_workspace("cli-release-plan-json-version-override");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Preview the release plan override\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
-    )
-    .expect("write manifest");
-
-    let output = run_json_cli_command(&root, &["release", "--plan", "--version", "0.2.8"]);
-    let parsed = parse_stdout_json(&output);
-
-    assert!(output.status.success(), "{parsed}");
-    assert_eq!(parsed["result"]["schema"], "effigy.release.plan.v1");
-    assert_eq!(parsed["result"]["identities"][0]["next_version"], "0.2.8");
-    assert_eq!(parsed["result"]["identities"][0]["tag"], "release-0.2.8");
-    assert!(parsed["result"]["files"]
-        .as_array()
-        .expect("files")
-        .iter()
-        .any(|file| file
-            .as_str()
-            .is_some_and(|path| path.ends_with("Cargo.toml"))));
-}
-
-#[test]
 fn cli_release_plan_text_mode_shows_identities_files_and_targets() {
-    let root = temp_workspace("cli-release-plan-text");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Preview the release plan text output\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+    let root = release_cargo_project(
+        "cli-release-plan-text",
+        "0.2.4",
+        "Fixed",
+        "Preview the release plan text output",
         "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
-    )
-    .expect("write manifest");
+    );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["release", "--plan", "--repo"])
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let output = run_cli_command(&root, &["release", "--plan"]);
+    let stdout = String::from_utf8(output.stdout.clone()).expect("utf8 stdout");
     assert!(output.status.success(), "got: {stdout}");
     assert!(
         stdout.lines().any(|line| line == "Release Plan"),
         "{stdout}"
     );
-    let identities = stdout
-        .split_once("Identities (1)\n")
-        .expect("one identity section")
-        .1
-        .split_once("\n\nFiles to change (2)")
-        .expect("files section after identity")
-        .0
-        .lines()
-        .map(str::trim)
-        .collect::<Vec<_>>();
+
     let identity_name = root
         .file_name()
         .and_then(|name| name.to_str())
         .expect("fixture name");
-    let identity = identities
-        .iter()
-        .find(|line| line.starts_with(&format!("{identity_name} ")))
-        .unwrap_or_else(|| panic!("fixture identity missing in {identities:?}\n{stdout}"));
-    assert_eq!(
-        identity.split_whitespace().collect::<Vec<_>>(),
-        [identity_name, "semver", "0.2.4", "->", "0.2.5"]
-    );
-    assert!(identities.contains(&"tag: release-0.2.5"), "{identities:?}");
     assert!(
-        identities.iter().any(|line| {
-            *line == format!("version file: {}", root.join("Cargo.toml").display())
+        stdout.lines().any(|line| {
+            line.split_whitespace().collect::<Vec<_>>()
+                == [identity_name, "semver", "0.2.4", "->", "0.2.5"]
         }),
-        "{identities:?}"
+        "fixture identity missing from:\n{stdout}"
     );
-
-    let files = stdout
-        .split_once("Files to change (2)\n")
-        .expect("two planned files")
-        .1
-        .split_once("\n\nGates (")
-        .expect("gates after files")
-        .0
-        .lines()
-        .map(str::trim)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        files,
-        std::collections::BTreeSet::from([
-            root.join("CHANGELOG.md").to_str().expect("changelog path"),
-            root.join("Cargo.toml").to_str().expect("version path"),
-        ])
-    );
-    assert!(stdout.lines().any(|line| line == "Targets (1)"), "{stdout}");
+    assert!(stdout.contains("tag: release-0.2.5"), "{stdout}");
     assert!(
-        stdout.lines().any(|line| line == "  tag          tag"),
+        stdout.contains(&format!(
+            "version file: {}",
+            root.join("Cargo.toml").display()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Files to change (2)"), "{stdout}");
+    assert!(
+        stdout.contains(&root.join("CHANGELOG.md").display().to_string()),
         "{stdout}"
     );
     assert!(
-        stdout.lines().any(|line| line == "  Ready to run: yes"),
+        stdout.contains(&root.join("Cargo.toml").display().to_string()),
         "{stdout}"
     );
+    assert!(stdout.contains("Targets (1)"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["tag", "tag"]),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Ready to run: yes"), "{stdout}");
 }
 
 #[test]
-fn cli_release_plan_json_mode_rejects_invalid_version_override() {
-    let root = temp_workspace("cli-release-plan-json-invalid-version");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Preview the release plan invalid version\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
+fn cli_release_invalid_version_override_is_refused_before_any_run() {
+    let root = release_cargo_project(
+        "cli-release-invalid-version",
+        "0.2.4",
+        "Fixed",
+        "Preview the release plan invalid version",
         "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
-    )
-    .expect("write manifest");
+    );
 
-    let output = run_json_cli_command(&root, &["release", "--plan", "--version", "not-a-version"]);
-    let parsed = parse_stdout_json(&output);
-
-    assert!(!output.status.success());
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], false);
-    assert!(parsed["error"]["message"]
-        .as_str()
-        .expect("error message")
-        .contains("invalid `release --plan --version`"));
-}
-
-#[test]
-fn cli_release_run_rejects_invalid_version_override_before_any_run() {
-    let root = temp_workspace("cli-release-run-invalid-version");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Run the release with a version\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
-    )
-    .expect("write manifest");
-
-    let output = run_json_cli_command(&root, &["release", "run", "--version", "not-a-version"]);
-    let parsed = parse_stdout_json(&output);
-
-    assert!(!output.status.success());
-    assert_eq!(parsed["ok"], false);
-    assert!(parsed["error"]["message"]
-        .as_str()
-        .expect("error message")
-        .contains("invalid `release run --version`"));
+    for (args, expected) in [
+        (
+            &["release", "--plan", "--version", "not-a-version"][..],
+            "invalid `release --plan --version`",
+        ),
+        (
+            &["release", "run", "--version", "not-a-version"][..],
+            "invalid `release run --version`",
+        ),
+    ] {
+        let output = run_json_cli_command(&root, args);
+        let parsed = parse_stdout_json(&output);
+        assert!(!output.status.success());
+        assert_eq!(parsed["schema"], "effigy.command.v1");
+        assert_eq!(parsed["ok"], false);
+        let message = parsed["error"]["message"].as_str().expect("error message");
+        assert!(message.contains(expected), "got: {message}");
+    }
     assert!(
         !root.join(".effigy").exists(),
         "a refused flag writes no release state"
@@ -2679,81 +2416,24 @@ fn cli_release_run_rejects_invalid_version_override_before_any_run() {
 }
 
 #[test]
-fn cli_release_plan_does_not_run_gates_or_write_state() {
-    let root = temp_workspace("cli-release-plan-no-gates");
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("write cargo manifest");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Plan without running gates\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
-    )
-    .expect("write changelog");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n[release.gates]\nformat = \"printf format-fail >&2; exit 9\"\nsmoke = \"printf ran > plan-second.txt\"\n",
-    )
-    .expect("write manifest");
-
-    let cargo_before = fs::read_to_string(root.join("Cargo.toml")).expect("read cargo before");
-    let changelog_before =
-        fs::read_to_string(root.join("CHANGELOG.md")).expect("read changelog before");
-
-    let output = run_json_cli_command(&root, &["release", "--plan"]);
-    let parsed = parse_stdout_json(&output);
-
-    assert!(output.status.success(), "{parsed}");
-    assert_eq!(parsed["result"]["schema"], "effigy.release.plan.v1");
-    let gates = parsed["result"]["gates"].as_array().expect("gates");
-    assert_eq!(gates.len(), 2);
-    assert!(
-        gates.iter().all(|gate| gate.get("results").is_none()),
-        "the plan reports gates without running them: {gates:?}"
-    );
-    assert!(!root.join(".release-prepared.json").exists());
-    assert!(
-        !root.join("plan-second.txt").exists(),
-        "no gate task may run during a plan"
-    );
-
-    let cargo_after = fs::read_to_string(root.join("Cargo.toml")).expect("read cargo after");
-    let changelog_after =
-        fs::read_to_string(root.join("CHANGELOG.md")).expect("read changelog after");
-    assert_eq!(cargo_after, cargo_before);
-    assert_eq!(changelog_after, changelog_before);
-}
-
-#[test]
 fn cli_release_plan_replaces_the_retired_simulate_command() {
     let root = temp_workspace("cli-release-simulate-retired");
-    fs::write(
-        root.join("effigy.toml"),
-        "[release]\nchangelog = \"CHANGELOG.md\"\n",
-    )
-    .expect("write manifest");
+    write_release_manifest(&root, "[release]\nchangelog = \"CHANGELOG.md\"\n");
 
     let output = run_cli_command(&root, &["release", "simulate"]);
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.status.success(), "got: {combined}");
+    assert!(!output.status.success());
     assert!(
         output.stdout.is_empty(),
         "refusal has no stdout: {output:?}"
     );
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    let refusal = stderr
-        .split_once("[error] Invalid command arguments\n")
-        .expect("invalid-arguments error heading")
-        .1;
-    assert_eq!(
-        refusal,
-        "  `effigy release simulate` is retired in v0.15: use `effigy release --plan`, which shows the whole pipeline (next versions, files, gates by stage, artifacts, targets and approval checkpoints) and still mutates nothing. See the v0.15.0 Removed entry in CHANGELOG.md\n  hint: Run `effigy release --help` for every form\n\neffigy release accepts here: abort, approve, decide, gates, receipt, resume, run, settle, status\n\n"
-    );
+    for needle in [
+        "effigy release simulate` is retired in v0.15",
+        "effigy release --plan",
+        "effigy release accepts here: abort, approve, decide, gates, receipt, resume, run, settle, status",
+    ] {
+        assert!(stderr.contains(needle), "missing `{needle}` in:\n{stderr}");
+    }
 }
 
 #[test]

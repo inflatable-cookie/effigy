@@ -110,6 +110,33 @@ pub(super) fn write_release_manifest(root: &Path, manifest: &str) {
     fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
 }
 
+pub(super) fn write_release_cargo_fixture(
+    root: &Path,
+    version: &str,
+    unreleased_heading: &str,
+    unreleased_item: &str,
+) {
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname = \"fixture\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+    )
+    .expect("write cargo manifest");
+    write_release_changelog(root, unreleased_heading, unreleased_item, version);
+}
+
+pub(super) fn release_cargo_project(
+    name: &str,
+    version: &str,
+    unreleased_heading: &str,
+    unreleased_item: &str,
+    manifest: &str,
+) -> PathBuf {
+    let root = temp_workspace(name);
+    write_release_cargo_fixture(&root, version, unreleased_heading, unreleased_item);
+    write_release_manifest(&root, manifest);
+    root
+}
+
 pub(super) fn run_json_cli_command(root: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
     command.arg("--json");
