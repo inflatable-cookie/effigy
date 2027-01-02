@@ -43,21 +43,6 @@ pub(crate) struct MemoryGuard {
     abandoned: bool,
 }
 
-/// Owns a helper whose startup did not complete. Deliberately exposes no
-/// process-registration operation; only bounded cleanup is available.
-#[derive(Debug)]
-pub(crate) struct PartialMemoryGuard(MemoryGuard);
-
-impl PartialMemoryGuard {
-    pub(crate) fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
-        self.0.close(cx)
-    }
-
-    #[cfg(all(test, feature = "fault-injection"))]
-    pub(crate) fn identity(&self) -> Option<ProcessIdentity> {
-        self.0.identity.clone()
-    }
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
@@ -72,12 +57,6 @@ pub(super) struct Config {
     /// The checkout this guard settles into when its owner is verifiably gone:
     /// the journal it records the run's honest outcome in (effigy#986).
     pub(super) home: PathBuf,
-    /// Whether this guard serves a foreground run. Only a foreground guard
-    /// settles a run whose owner died: a durable run's outcome belongs to its
-    /// journal and its own sentinel, so its checkout-lease backup keeps holding
-    /// the lease until closure, exactly as before.
-    #[serde(default)]
-    pub(super) foreground: bool,
     /// The owner's original absolute ceiling on the system-wide monotonic
     /// clock, in nanoseconds. Every guard settlement path caps its cleanup at
     /// `min(60s, remaining)` and compares this value directly; the guard never
@@ -86,8 +65,10 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) deadline_nanos: Option<u64>,
 }
+/// What an owner tells its helper. A foreground guard and a run's sentinel
+/// speak the same receipt frames; only a foreground run finishes in two steps.
 #[derive(Serialize, Deserialize)]
-enum Message {
+pub(super) enum Message {
     /// A receipt frame names the request it answers, so its acknowledgement
     /// cannot be confused with a late acknowledgement of an earlier frame.
     Register { effect: Box<Effect>, request: u64 },
@@ -99,11 +80,6 @@ enum Message {
     Close { request: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemoryPurpose {
-    Foreground,
-    CheckoutLease,
-}
 /// Everything one memory-guard start needs, so a start is one call with one
 /// owner for each input. `root` is the state root the guard reopens when it
 /// must settle a run whose owner died; only its checkout is used.
@@ -114,7 +90,6 @@ pub(crate) struct MemoryStart<'a> {
     pub root: &'a StateRoot,
     pub run: RunId,
     pub fence: Fence,
-    pub purpose: MemoryPurpose,
     /// The owner's original absolute ceiling, in system-monotonic nanoseconds.
     pub deadline_nanos: Option<u64>,
 }
@@ -141,15 +116,6 @@ impl Config {
 }
 impl MemoryGuard {
     pub(crate) fn start(gate: &mut GateGuard, start: MemoryStart<'_>) -> Result<Self, RunError> {
-        Self::start_recoverable(gate, start).map_err(|(error, _guard)| error)
-    }
-
-    /// Preserve an already-started helper on startup failure. A returned
-    /// partial guard is not qualified to register any process.
-    pub(crate) fn start_recoverable(
-        gate: &mut GateGuard,
-        start: MemoryStart<'_>,
-    ) -> Result<Self, (RunError, Option<Box<PartialMemoryGuard>>)> {
         let MemoryStart {
             executable,
             ancestors,
@@ -157,19 +123,13 @@ impl MemoryGuard {
             root,
             run,
             fence,
-            purpose,
             deadline_nanos,
         } = start;
-        let (mut child, closure, config) = (|| -> Result<_, RunError> {
+        let (mut child, closure, config) = {
             // Memory custody never pins or copies an image into runtime state, and
             // never refuses over one: a rebuilt or missing binary beside a
             // foreground run is not a reason to stop it (K1).
-            cx.operation()
-                .check(if purpose == MemoryPurpose::Foreground {
-                    "foreground guard startup"
-                } else {
-                    "checkout lease backup startup"
-                })?;
+            cx.operation().check("foreground guard startup")?;
             let owner = ident::process_identity(std::process::id())
                 .verified()
                 .cloned()
@@ -194,51 +154,28 @@ impl MemoryGuard {
                 // The checkout this guard must reopen to record a run whose
                 // owner dies while the guard still holds its gates.
                 home: root.owning_directory().path().to_path_buf(),
-                foreground: purpose == MemoryPurpose::Foreground,
                 deadline_nanos,
             };
             let mut command = helper(executable, SENTINEL)?;
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let raw: Vec<_> = copies.iter().map(AsRawFd::as_raw_fd).collect();
-            // SAFETY: only async-signal-safe fcntl runs after fork. Each fd is
-            // already allocated and held by `copies` through spawn, so it cannot
-            // collide with a later stdio/error pipe. Only this helper child
-            // clears CLOEXEC; the owner's copies stay private to the owner.
-            unsafe {
-                command.pre_exec(move || {
-                    for source in &raw {
-                        if libc::fcntl(*source, libc::F_SETFD, 0) < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                    }
-                    // This live descriptor is already allocated >=128 in the
-                    // parent. Clearing CLOEXEC cannot overwrite std's error pipe.
-                    if libc::fcntl(watch.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            inherit_custody(&mut command, &config.gate_fds, config.watch);
             let child = command.spawn()?;
-            Ok((child, closure, config))
-        })()
-        .map_err(|error| (error, None))?;
-        #[cfg(all(test, feature = "fault-injection"))]
-        crate::fault::note_backup(child.id());
+            (child, closure, config)
+        };
         let stderr = child.stderr.take();
         let stderr = match stderr_capture(stderr) {
             Ok(capture) => capture,
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err((error.into(), None));
+                return Err(error.into());
             }
         };
         let input = child.stdin.take();
         let output = child.stdout.take();
         let identity = ident::process_identity(child.id()).verified().cloned();
-        // Install EOF ownership immediately. Recoverable startup returns this
-        // exact child and its pipes on any subsequent error.
+        // Install EOF ownership immediately: any later error drops this guard,
+        // which closes the pipes and waits for the exact child.
         let mut guard = Self {
             child,
             pending_finish: None,
@@ -257,49 +194,34 @@ impl MemoryGuard {
             ack_budget: ACK_BUDGET,
             abandoned: false,
         };
-        let started = (|| -> Result<(), RunError> {
-            if purpose == MemoryPurpose::CheckoutLease {
-                crate::fault_point!(WorkspaceBackupAfterSpawn)?;
-            }
-            let input = guard
-                .input
-                .as_ref()
-                .ok_or_else(|| io::Error::other("foreground guard input missing"))?;
-            let output = guard
-                .output
-                .as_ref()
-                .ok_or_else(|| io::Error::other("foreground guard output missing"))?;
-            nonblocking(input.as_raw_fd())?;
-            nonblocking(output.as_raw_fd())?;
-            let startup_frame = {
-                let input = guard.input.as_mut().expect("input checked");
-                memory_frame(
-                    input,
-                    &config,
-                    guard.cx.child(Duration::from_secs(30)).operation(),
-                )
-            };
-            startup_frame
-                .map_err(|error| guard.with_stderr(guard_frame_error(error, "startup frame")))?;
-            if purpose == MemoryPurpose::CheckoutLease {
-                crate::fault_point!(WorkspaceBackupAfterConfig)?;
-            }
-            guard.ready()?;
-            guard.protocol = true;
-            if purpose == MemoryPurpose::CheckoutLease {
-                crate::fault_point!(WorkspaceBackupAfterAck)?;
-            }
-            if identity.is_none() {
-                return Err(RunError::unavailable(
-                    "foreground guard identity unavailable",
-                ));
-            }
-            Ok(())
-        })();
-        match started {
-            Ok(()) => Ok(guard),
-            Err(error) => Err((error, Some(Box::new(PartialMemoryGuard(guard))))),
+        let input = guard
+            .input
+            .as_ref()
+            .ok_or_else(|| io::Error::other("foreground guard input missing"))?;
+        let output = guard
+            .output
+            .as_ref()
+            .ok_or_else(|| io::Error::other("foreground guard output missing"))?;
+        nonblocking(input.as_raw_fd())?;
+        nonblocking(output.as_raw_fd())?;
+        let startup_frame = {
+            let input = guard.input.as_mut().expect("input checked");
+            memory_frame(
+                input,
+                &config,
+                guard.cx.child(Duration::from_secs(30)).operation(),
+            )
+        };
+        startup_frame
+            .map_err(|error| guard.with_stderr(guard_frame_error(error, "startup frame")))?;
+        guard.ready()?;
+        guard.protocol = true;
+        if identity.is_none() {
+            return Err(RunError::unavailable(
+                "foreground guard identity unavailable",
+            ));
         }
+        Ok(guard)
     }
 
     /// A guard around a helper this test spawned itself, for driving the
@@ -562,6 +484,7 @@ impl MemoryGuard {
     }
 
     /// Close a guard that has no active foreground terminal-record obligation.
+    #[cfg(test)]
     pub(crate) fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
         if self.terminal_expected {
             return Err(RunError::broken(
@@ -707,13 +630,13 @@ fn stderr_capture(stderr: Option<ChildStderr>) -> io::Result<StderrCapture> {
 }
 
 /// How long one receipt frame waits for its own acknowledgement.
-const ACK_BUDGET: Duration = Duration::from_secs(30);
+pub(super) const ACK_BUDGET: Duration = Duration::from_secs(30);
 
 /// The per-guard receipt request numbers. A number is reserved before its frame
 /// is written, so a frame that may have reached the guard — or whose answer was
 /// lost — can never share its number with a later frame.
 #[derive(Debug, Default)]
-pub(super) struct Requests {
+pub(crate) struct Requests {
     last: u64,
 }
 impl Requests {
@@ -726,10 +649,13 @@ impl Requests {
     }
 }
 
+/// The answer that refuses a receipt. [`Requests`] never issues this number.
+pub(super) const REFUSED_REQUEST: u64 = 0;
+
 /// Read the one answer a frame may accept: eight big-endian bytes naming that
 /// exact request. Any other value is a stale or foreign answer and is refused;
 /// it must never stand in for the acknowledgement of the frame just written.
-fn read_acknowledgement(
+pub(super) fn read_acknowledgement(
     reader: &mut impl Read,
     request: u64,
     cx: &crate::ctx::OperationContext,
@@ -737,7 +663,13 @@ fn read_acknowledgement(
     let mut bytes = [0u8; 8];
     frame::read_exact(reader, &mut bytes, cx)
         .map_err(|_| RunError::unavailable("foreground guard closed acknowledgement pipe"))?;
-    if u64::from_be_bytes(bytes) != request {
+    let answered = u64::from_be_bytes(bytes);
+    if answered == REFUSED_REQUEST {
+        return Err(RunError::unavailable(
+            "the run's sentinel could not verify this process and its group anchor, so it was not started",
+        ));
+    }
+    if answered != request {
         return Err(RunError::broken(
             "foreground guard acknowledged another request",
         ));
@@ -747,7 +679,10 @@ fn read_acknowledgement(
 
 /// Read one registration frame whose first byte the open wait consumed. Each
 /// frame gets its own bounded budget; the open wait itself has none.
-fn read_frame_after_first(reader: &mut impl Read, first: u8) -> Result<Vec<u8>, RunError> {
+pub(super) fn read_frame_after_first(
+    reader: &mut impl Read,
+    first: u8,
+) -> Result<Vec<u8>, RunError> {
     let cx = context(CancelToken::default(), Duration::from_secs(30));
     frame::read_after_first(reader, first, &cx).map_err(|error| match error {
         frame::FrameError::TooLarge(_) => RunError::broken("foreground guard frame too large"),
@@ -755,7 +690,7 @@ fn read_frame_after_first(reader: &mut impl Read, first: u8) -> Result<Vec<u8>, 
     })
 }
 
-fn memory_frame(
+pub(super) fn memory_frame(
     writer: &mut impl Write,
     value: &impl Serialize,
     cx: &OperationContext,
@@ -799,32 +734,38 @@ pub(crate) fn test_frame(
         "fence": fence,
         "watch": watch,
         "home": home,
-        "foreground": true,
     })
 }
 
-pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<(), RunError> {
-    // The version before the shape: an update that changed this frame still
-    // reads as a version mismatch, not as a broken store value (F8).
-    let declared = config
-        .get("protocol")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            RunError::refused("this helper frame declares no protocol, so rerun the command")
-        })?;
-    super::check_protocol(u32::try_from(declared).unwrap_or(u32::MAX))?;
-    let config: Config = serde_json::from_value(config)?;
-    if !config.memory
-        || config.gates == 0
-        || config.gates > GATE_MAX
-        || ident::process_identity(config.owner.pid).verified() != Some(&config.owner)
-    {
-        return Err(RunError::broken("invalid foreground guard owner or gates"));
+/// Let only this helper child inherit the owner's custody descriptors.
+pub(super) fn inherit_custody(command: &mut Command, gate_fds: &[RawFd], watch: RawFd) {
+    let raw: Vec<_> = gate_fds.iter().copied().chain([watch]).collect();
+    // SAFETY: only async-signal-safe fcntl runs after fork. The caller holds
+    // each descriptor, allocated >=128, through spawn, so none can collide with
+    // a later stdio or error pipe. Only the child clears CLOEXEC; the owner's
+    // copies stay private to the owner.
+    unsafe {
+        command.pre_exec(move || {
+            for source in &raw {
+                if libc::fcntl(*source, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
-    let mut inherited = config.gate_fds.clone();
-    inherited.push(config.watch);
+}
+
+/// Take ownership of the closure pipe and gate copies named by a start frame.
+pub(super) fn adopt_custody(
+    gate_fds: &[RawFd],
+    watch: RawFd,
+) -> Result<(std::fs::File, Vec<OwnedFd>), RunError> {
+    let mut inherited = gate_fds.to_vec();
+    inherited.push(watch);
     inherited.sort_unstable();
-    if config.gate_fds.len() != config.gates
+    if gate_fds.is_empty()
+        || gate_fds.len() > GATE_MAX
         || inherited.iter().any(|fd| *fd < 128)
         || inherited.windows(2).any(|pair| pair[0] == pair[1])
     {
@@ -832,9 +773,9 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
             "invalid or aliased foreground custody descriptors",
         ));
     }
-    let mut watch = inherited_pipe(config.watch, libc::O_RDONLY)?;
+    let watch = inherited_pipe(watch, libc::O_RDONLY)?;
     let mut gates: Vec<OwnedFd> = Vec::new();
-    for &raw in &config.gate_fds {
+    for &raw in gate_fds {
         // fstat validates each inherited fd before it is adopted. These fds
         // are private regular gate files, never sockets or workload pipes.
         let stat = crate::fs::fstat(raw)?;
@@ -853,6 +794,27 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
             return Err(io::Error::last_os_error().into());
         }
     }
+    Ok((watch, gates))
+}
+
+pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<(), RunError> {
+    // The version before the shape: an update that changed this frame still
+    // reads as a version mismatch, not as a broken store value (F8).
+    let declared = config
+        .get("protocol")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            RunError::refused("this helper frame declares no protocol, so rerun the command")
+        })?;
+    super::check_protocol(u32::try_from(declared).unwrap_or(u32::MAX))?;
+    let config: Config = serde_json::from_value(config)?;
+    if !config.memory
+        || config.gates != config.gate_fds.len()
+        || ident::process_identity(config.owner.pid).verified() != Some(&config.owner)
+    {
+        return Err(RunError::broken("invalid foreground guard owner or gates"));
+    }
+    let (mut watch, gates) = adopt_custody(&config.gate_fds, config.watch)?;
     let mut output = std::io::stdout().lock();
     output.write_all(&[1])?;
     output.flush()?;
@@ -883,7 +845,6 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                         }
                         Message::TerminalRecordCommitted { request } => {
                             if !finishing
-                                || !config.foreground
                                 || request < last_request
                                 || request == 0
                                 || (terminal_resolved && request != last_request)
@@ -917,7 +878,8 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                                 request,
                                 last_request,
                                 effects.last().map_or(0, |last| last.sequence),
-                                &config,
+                                &config.fence,
+                                config.run,
                             )?;
                             effects.push(*effect);
                             request
@@ -969,7 +931,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     // report the run then, so the wait also observes the owner this guard
     // recorded: a verifiably gone owner ends the wait, and the guard takes the
     // settlement over instead of holding the lock forever (effigy#986).
-    let closure = wait_for_closure(&mut watch, &config, finishing, terminal_resolved);
+    let closure = wait_for_closure(&mut watch, &config, terminal_resolved);
     // The run's own coordinates, read while the gate descriptions are still
     // open: the journal row names the task and checkout the dead owner wrote.
     let coordinates = gates.iter().find_map(|gate| {
@@ -1030,16 +992,12 @@ pub(super) struct ClosureWait {
 /// Wait for the cleanup pin, and — until a foreground terminal obligation is
 /// resolved — stop waiting when the recorded owner is verifiably gone. A pin
 /// nobody releases is exactly the case in which the owner is the only process
-/// that could have reported the run (effigy#986). A checkout-lease backup
-/// keeps waiting: a durable run's outcome and custody belong to its own journal
-/// and sentinel.
+/// that could have reported the run (effigy#986).
 fn wait_for_closure(
     watch: &mut std::fs::File,
     config: &Config,
-    finishing: bool,
     terminal_resolved: bool,
 ) -> ClosureWait {
-    debug_assert!(!terminal_resolved || finishing);
     let mut bytes = [0u8; 4096];
     // The pin is polled every 5 ms; the owner's identity costs one process
     // observation, so it is re-read every twentieth poll (100 ms). A
@@ -1049,8 +1007,7 @@ fn wait_for_closure(
     loop {
         match watch.read(&mut bytes) {
             Ok(0) => {
-                let owner_lost =
-                    config.foreground && !terminal_resolved && wait_for_owner_loss(config);
+                let owner_lost = !terminal_resolved && wait_for_owner_loss(config);
                 return ClosureWait {
                     closed: true,
                     owner_lost,
@@ -1064,11 +1021,7 @@ fn wait_for_closure(
                 ) => {}
             Err(_) => {}
         }
-        if config.foreground
-            && !terminal_resolved
-            && ticks.is_multiple_of(20)
-            && owner_is_gone(config)
-        {
+        if !terminal_resolved && ticks.is_multiple_of(20) && owner_is_gone(config) {
             return ClosureWait {
                 closed: false,
                 owner_lost: true,
@@ -1080,7 +1033,7 @@ fn wait_for_closure(
         if config.deadline_passed() {
             return ClosureWait {
                 closed: false,
-                owner_lost: config.foreground && !terminal_resolved && owner_is_gone(config),
+                owner_lost: !terminal_resolved && owner_is_gone(config),
             };
         }
         ticks = ticks.wrapping_add(1);
@@ -1121,7 +1074,7 @@ fn owner_lost_after_settlement(
     closure: ClosureWait,
     terminal_resolved: bool,
 ) -> bool {
-    closure.owner_lost || (config.foreground && !terminal_resolved && owner_is_gone(config))
+    closure.owner_lost || (!terminal_resolved && owner_is_gone(config))
 }
 
 /// Whether the owner this guard recorded is verifiably gone: no process holds
@@ -1157,7 +1110,7 @@ pub(super) fn owner_is_gone(config: &Config) -> bool {
 
 /// Non-blocking EOF on the cleanup pin. A still-open pin is not group
 /// evidence; the park loop re-checks it every tick.
-fn pin_is_closed(watch: &mut std::fs::File) -> bool {
+pub(super) fn pin_is_closed(watch: &mut std::fs::File) -> bool {
     let mut bytes = [0u8; 64];
     match watch.read(&mut bytes) {
         Ok(0) => true,
@@ -1197,6 +1150,37 @@ fn park_unproved(
     let task = coordinates
         .map(|diag| diag.task.task().to_owned())
         .unwrap_or_default();
+    let holder = super::park::ParkedHolder {
+        schema: super::park::PARKED_SCHEMA.into(),
+        run: config.run.to_string(),
+        task,
+        sentinel_pid: std::process::id(),
+        owner_pid: config.owner.pid,
+        checkout,
+        pgids: pgids.to_vec(),
+        state: "parked".into(),
+    };
+    let released = park_until_closed(root.as_ref(), &holder, watch);
+    drop(gates);
+    record_owner_loss(
+        config,
+        coordinates,
+        true,
+        if released { "released" } else { "interrupted" },
+    );
+    if let Some(root) = root.as_ref() {
+        let _ = super::park::remove_snapshot(root, &holder.run);
+    }
+}
+
+/// Wait, naming this holder, until its groups are empty and its pin is closed,
+/// or the operator releases it. Returns whether the operator did. The caller
+/// still holds the gates, and removes the snapshot after dropping them.
+pub(super) fn park_until_closed(
+    root: Option<&StateRoot>,
+    holder: &super::park::ParkedHolder,
+    watch: &mut std::fs::File,
+) -> bool {
     // Nothing in the snapshot changes while this sentinel parks, so it is
     // published once. A failed publication stays unpublished and is retried on
     // the next tick, which bounds the retry rate to the park loop (effigy#1054).
@@ -1204,40 +1188,16 @@ fn park_unproved(
     loop {
         let pin_closed = pin_is_closed(watch);
         let inventory =
-            super::park::inventory_groups(pgids).unwrap_or(super::park::GroupInventory {
+            super::park::inventory_groups(&holder.pgids).unwrap_or(super::park::GroupInventory {
                 live_pids: Vec::new(),
                 unproven: true,
             });
         if !published {
-            if let Some(root) = root.as_ref() {
-                let holder = super::park::ParkedHolder {
-                    schema: super::park::PARKED_SCHEMA.into(),
-                    run: config.run.to_string(),
-                    task: task.clone(),
-                    sentinel_pid: std::process::id(),
-                    owner_pid: config.owner.pid,
-                    checkout: checkout.clone(),
-                    pgids: pgids.to_vec(),
-                    state: "parked".into(),
-                };
-                published = super::park::write_snapshot(root, &holder).is_ok();
-            }
+            published = root.is_some_and(|root| super::park::write_snapshot(root, holder).is_ok());
         }
-        let release = root
-            .as_ref()
-            .is_some_and(|root| super::park::release_requested(root, &config.run.to_string()));
+        let release = root.is_some_and(|root| super::park::release_requested(root, &holder.run));
         if inventory.proved_empty() && (pin_closed || release) {
-            drop(gates);
-            record_owner_loss(
-                config,
-                coordinates,
-                true,
-                if release { "released" } else { "interrupted" },
-            );
-            if let Some(root) = root.as_ref() {
-                let _ = super::park::remove_snapshot(root, &config.run.to_string());
-            }
-            return;
+            return release;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -1290,12 +1250,13 @@ pub(super) fn validate_register(
     request: u64,
     last_request: u64,
     last_sequence: i64,
-    config: &Config,
+    fence: &Fence,
+    run: RunId,
 ) -> Result<(), RunError> {
     if effect.spec.kind != crate::custody::KIND
         || effect.state != EffectState::Applied
         || effect.sequence <= last_sequence
-        || effect.spec.target != config.fence
+        || effect.spec.target != *fence
     {
         return Err(RunError::broken("invalid foreground custody receipt"));
     }
@@ -1304,7 +1265,7 @@ pub(super) fn validate_register(
             "foreground custody request did not advance",
         ));
     }
-    crate::custody::verify_foreground_receipt(effect, config.run)
+    crate::custody::verify_foreground_receipt(effect, run)
 }
 
 fn inherited_pipe(fd: RawFd, access: i32) -> io::Result<std::fs::File> {
@@ -1527,7 +1488,6 @@ mod tests {
             },
             watch: 3,
             home: PathBuf::from("/nonexistent"),
-            foreground: true,
             deadline_nanos: None,
         };
         assert!(!owner_is_gone(&config));
@@ -1555,7 +1515,6 @@ mod tests {
             },
             watch: -1,
             home: PathBuf::from("/nonexistent"),
-            foreground: true,
             deadline_nanos: None,
         };
         assert!(!owner_is_gone(&config), "owner is live before EOF");
@@ -1571,7 +1530,7 @@ mod tests {
             assert_eq!(unsafe { libc::kill(owner_pid as i32, libc::SIGKILL) }, 0);
         });
 
-        let closure = wait_for_closure(&mut watch, &config, false, false);
+        let closure = wait_for_closure(&mut watch, &config, false);
         killer.join().expect("owner killer thread");
         owner.wait().expect("reap killed owner");
         assert!(closure.closed, "the cleanup pin reached EOF: {closure:?}");
@@ -1613,7 +1572,6 @@ mod tests {
             },
             watch: 3,
             home: PathBuf::from("/nonexistent"),
-            foreground: true,
             deadline_nanos: None,
         };
         let now = effigy_core::run_deadline::system_monotonic_nanos();

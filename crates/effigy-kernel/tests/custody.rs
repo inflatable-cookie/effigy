@@ -3405,7 +3405,7 @@ fn foreground_and_durable_exclusion_survives_first_token_creation() {
 }
 
 #[test]
-fn custody_sentinel_recovery_meets_the_filesystem_gate_alias() {
+fn custody_sentinel_holds_every_gate_from_owner_death_until_settled() {
     use effigy_kernel::{
         gate::{Gate, GateState},
         ident,
@@ -3465,23 +3465,22 @@ fn custody_sentinel_recovery_meets_the_filesystem_gate_alias() {
     });
     owner.0.kill().unwrap();
     owner.0.wait().unwrap();
+    // The stopped sentinel can do nothing yet, so only the gates it already
+    // shares can keep a successor out of this unsettled run.
     let effects_root = StateRoot::effects(&cx, home.path()).unwrap();
-    let blocker = Gate::acquire(&cx, &effects_root, &[alias], Wait::FailFast).unwrap();
-    drop(resume);
-    // The multi-gate acquire writes diagnostics only after every lock is
-    // held. While blocked on our alias, the owner gate can still name the
-    // dead predecessor; observe the lock and the exact live sentinel itself.
-    eventually(|| {
-        matches!(
-            Gate::probe(&observe, &root, &invocation().spec().owner),
-            Observed::Verified(GateState::Held(_), _)
-        )
-    });
-    assert_eq!(
-        ident::process_identity(sentinel.pid).verified(),
-        Some(&sentinel)
-    );
-    std::thread::sleep(Duration::from_millis(100));
+    for gate in [&alias, &invocation().spec().owner] {
+        assert!(
+            Gate::acquire(
+                &cx,
+                &effects_root,
+                std::slice::from_ref(gate),
+                Wait::FailFast
+            )
+            .is_err(),
+            "the dead owner's gate was free before its run settled: {}",
+            gate.label()
+        );
+    }
     assert_eq!(
         ident::process_identity(process.identity.pid).verified(),
         Some(&process.identity)
@@ -3490,7 +3489,7 @@ fn custody_sentinel_recovery_meets_the_filesystem_gate_alias() {
         fresh_status(&observe, &root, RunId::new(1, [9; 10]).unwrap()),
         Observed::Verified(RunStatus::Closed { .. }, _)
     ));
-    drop(blocker);
+    drop(resume);
     eventually(|| {
         matches!(
             fresh_status(&observe, &root, RunId::new(1, [9; 10]).unwrap()),
@@ -3502,102 +3501,175 @@ fn custody_sentinel_recovery_meets_the_filesystem_gate_alias() {
     });
 }
 
-#[test]
-fn custody_deleted_checkout_lease_survives_owner_kill_until_positive_group_closure() {
-    let home = home();
-    let mut owner = ChildGuard(
-        Command::new(fixture())
-            .arg("checkout-lease-owner")
-            .arg(home.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    eventually(|| home.path().join("lease-ready.json").is_file());
-    let value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(home.path().join("lease-ready.json")).unwrap())
+/// Whether this exact process incarnation has ended.
+fn ended(identity: &effigy_kernel::ident::ProcessIdentity) -> bool {
+    use effigy_kernel::ident::{process_identity, process_state, ProcessState};
+    match process_identity(identity.pid) {
+        Observed::Absent(_) => true,
+        Observed::Verified(current, _) if current != *identity => true,
+        _ => matches!(
+            process_state(identity.pid),
+            Observed::Verified(ProcessState::Zombie, _)
+        ),
+    }
+}
+
+/// A live saved run whose checkout can be deleted under it.
+struct DeletedCheckout {
+    home: support::Home,
+    _client: ChildGuard,
+    owner: effigy_kernel::ident::ProcessIdentity,
+    sentinel: effigy_kernel::ident::ProcessIdentity,
+    /// Each workload leader and its anchor, from the run's own journal.
+    processes: Vec<effigy_kernel::ident::ProcessIdentity>,
+}
+impl DeletedCheckout {
+    fn start(kind: &str) -> Self {
+        let home = home();
+        let client = ChildGuard(
+            Command::new(fixture())
+                .arg("deleted-checkout-owner")
+                .arg(home.path())
+                .arg(kind)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        eventually(|| home.path().join("owner-ready").is_file());
+        let cx = context();
+        let root = StateRoot::checkout_effects(
+            &cx,
+            &home.path().join("machine"),
+            &effigy_kernel::location::CheckoutLocation {
+                root: home.path().join("checkout"),
+            },
+        )
+        .unwrap();
+        let observed = metadata(
+            &cx.operation().observe().unwrap(),
+            &root,
+            RunId::new(1, [9; 10]).unwrap(),
+        );
+        let run = observed.verified().expect("run metadata");
+        let journal = checkout_journal(&root);
+        let mut rows = journal
+            .prepare("SELECT receipt FROM events WHERE kind='kernel:process' AND state='applied'")
             .unwrap();
-    let expected: effigy_kernel::gate::CheckoutFenceIdentity =
-        serde_json::from_value(value["identity"].clone()).unwrap();
-    let process: ProcessReceipt = serde_json::from_value(value["child"].clone()).unwrap();
-    // Contract 052 keeps the anchor as positive evidence of the original group
-    // identity: deleting the checkout does not prove group closure.
-    let anchor: effigy_kernel::ident::ProcessIdentity =
-        serde_json::from_value(value["anchor"].clone()).unwrap();
-    let anchor_live = || {
-        matches!(
-            effigy_kernel::ident::process_state(anchor.pid),
-            Observed::Verified(
-                effigy_kernel::ident::ProcessState::Active
-                    | effigy_kernel::ident::ProcessState::Stopped,
-                _
-            )
-        )
-    };
-    let cx = context();
-    let machine = StateRoot::runtime_machine_effects(&cx, &home.path().join("machine")).unwrap();
-    let token = "04040404040404040404040404040404";
-    assert!(effigy_kernel::gate::Gate::checkout_retirement(
-        &cx,
-        &machine,
-        token,
-        expected,
-        Wait::FailFast
-    )
-    .is_err());
-    std::fs::remove_dir_all(home.path().join("checkout")).unwrap();
-    assert!(
-        anchor_live(),
-        "the anchor is the group evidence a deleted checkout still needs"
-    );
-    assert!(effigy_kernel::gate::Gate::checkout_retirement(
-        &cx,
-        &machine,
-        token,
-        expected,
-        Wait::FailFast
-    )
-    .is_err());
-    owner.0.kill().unwrap();
-    owner.0.wait().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        effigy_kernel::gate::Gate::checkout_retirement(
-            &cx,
-            &machine,
-            token,
-            expected,
-            Wait::FailFast
-        )
-        .is_err(),
-        "cleanup retains the shared lease through the resistant process grace"
-    );
-    eventually(|| {
-        effigy_kernel::gate::Gate::checkout_retirement(
-            &cx,
-            &machine,
-            token,
-            expected,
-            Wait::FailFast,
-        )
-        .is_ok()
-    });
-    assert!(
-        matches!(
-            effigy_kernel::ident::process_identity(process.identity.pid),
-            Observed::Absent(_)
-        ) || matches!(
-            effigy_kernel::ident::process_state(process.identity.pid),
-            Observed::Verified(effigy_kernel::ident::ProcessState::Zombie, _)
-        )
-    );
-    assert!(
-        !anchor_live(),
-        "settlement stops the anchor once the workload group is closed"
-    );
-    assert!(!machine.path().join("machine.db").exists());
-    assert!(!machine.path().join("kernel.db").exists());
+        let processes = rows
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .flat_map(|receipt| {
+                let receipt: serde_json::Value = serde_json::from_str(&receipt.unwrap()).unwrap();
+                ["identity", "anchor"]
+                    .map(|field| serde_json::from_value(receipt[field].clone()).unwrap())
+            })
+            .collect();
+        Self {
+            _client: client,
+            owner: run
+                .supervisor
+                .clone()
+                .or_else(|| run.owner.clone())
+                .expect("recorded owner"),
+            sentinel: run.sentinel.clone().expect("recorded sentinel"),
+            processes,
+            home,
+        }
+    }
+    fn journal(&self) -> PathBuf {
+        self.home.path().join("checkout/.effigy/state/kernel.db")
+    }
+    fn delete_checkout(&self) {
+        // The live run can still write a log beside the deletion.
+        let checkout = self.home.path().join("checkout");
+        eventually(|| std::fs::remove_dir_all(&checkout).is_ok() || !checkout.exists());
+        assert!(
+            !self.processes.iter().any(ended) && !ended(&self.sentinel),
+            "deleting a checkout ends nothing by itself"
+        );
+    }
+    fn kill_owner(&self) {
+        assert!(!ended(&self.owner));
+        // SAFETY: the exact owner identity this fixture's run recorded.
+        assert_eq!(
+            unsafe { libc::kill(self.owner.pid as i32, libc::SIGKILL) },
+            0
+        );
+    }
+}
+
+impl Drop for DeletedCheckout {
+    fn drop(&mut self) {
+        // A failed proof may leave a supervisor that nothing else here owns.
+        if !ended(&self.owner) {
+            // SAFETY: the exact owner identity this fixture's run recorded.
+            unsafe { libc::kill(self.owner.pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+/// effigy#1475: one sentinel has to clean up after every kind of saved run,
+/// even though the checkout holding the journal and gates is already gone.
+#[test]
+fn custody_deleted_checkout_and_killed_owner_leave_no_process() {
+    for (kind, lanes) in [
+        ("environment", 1),
+        ("attached", 1),
+        ("managed", 2),
+        ("detached", 1),
+    ] {
+        let run = DeletedCheckout::start(kind);
+        assert_eq!(run.processes.len(), lanes * 2, "{kind}: recorded processes");
+        run.delete_checkout();
+        run.kill_owner();
+        eventually(|| run.processes.iter().all(ended));
+        eventually(|| ended(&run.sentinel));
+    }
+}
+
+/// Journal one more process of this run whose recorded ID now belongs to `pid`.
+fn recycle_receipt(journal: &rusqlite::Connection, pid: u32) {
+    journal
+        .execute_batch(&format!(
+            "CREATE TEMP TABLE recycled AS
+                 SELECT * FROM events WHERE kind='kernel:process' ORDER BY seq DESC LIMIT 1;
+             UPDATE recycled SET seq=seq+1,
+                 receipt=json_set(receipt,'$.identity.pid',{pid},'$.pgid',{pid},
+                     '$.anchor.pid',{pid},'$.nonce',run_id||':'||(seq+1));
+             INSERT INTO events SELECT * FROM recycled;"
+        ))
+        .unwrap();
+}
+
+/// A recorded process ID that now belongs to someone else is never signalled,
+/// and never stops the sentinel from cleaning up the run's own processes.
+#[test]
+fn custody_deleted_checkout_cleanup_never_signals_a_recycled_process_id() {
+    use std::os::unix::process::CommandExt;
+    for kind in ["environment", "detached"] {
+        let run = DeletedCheckout::start(kind);
+        let mut bystander = ChildGuard(
+            Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        // The same number, another incarnation: what a receipt written before
+        // the kernel reused this process ID looks like.
+        let journal = rusqlite::Connection::open(run.journal()).unwrap();
+        recycle_receipt(&journal, bystander.0.id());
+        drop(journal);
+        run.delete_checkout();
+        run.kill_owner();
+        eventually(|| run.processes.iter().all(ended));
+        eventually(|| ended(&run.sentinel));
+        assert!(
+            bystander.0.try_wait().unwrap().is_none(),
+            "{kind}: an unrelated process was signalled"
+        );
+    }
 }
 
 /// A failing custody proof must print the exact identities it recorded before

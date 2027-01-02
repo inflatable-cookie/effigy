@@ -83,7 +83,6 @@ impl MergedLog {
     /// readable. If `path` holds an unrecognized file (such as an older
     /// version's raw log), it is set aside without deleting it and never shown.
     pub fn prepare(run: &mut crate::run::Run<'_>, path: &Path) -> Result<Self, super::SpawnError> {
-        run.verify_custody()?;
         if run.fence().resource.kind() != crate::id::ResourceKind::HostProcess
             || run.phase()? != crate::run::Phase::Admitted
         {

@@ -1,8 +1,6 @@
 //! Gates (§5.4): a never-unlinked `flock` on a stable inode. Holding it is
 //! the holder's liveness (K2); there are no heartbeats, staleness or unlinks.
-mod checkout_fence;
 mod foreground;
-pub use checkout_fence::{CheckoutFenceGuard, CheckoutFenceIdentity};
 pub use foreground::{ForegroundDiag, ForegroundHolder};
 
 use crate::ctx::{Capability, EffectClass, EffectContext, Interrupt, ObserveContext};
@@ -234,13 +232,9 @@ pub(crate) fn duplicate_custody(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 impl GateGuard {
-    /// The Run has closed its exact backup and all registered workloads.
-    /// Close our descriptions without an explicit unlock; this never releases
-    /// any description another custodian might still hold. Ordinary park
-    /// retains its shared-custody refusal.
-    /// Foreground backup custody retains these same open descriptions. Once
-    /// shared, closing a custodian must not explicitly unlock the other's
-    /// flock. Workload forks still inherit only CLOEXEC copies.
+    /// A run's helper retains these same open descriptions. Once shared,
+    /// closing one custodian must not explicitly unlock the other's flock.
+    /// Workload forks still inherit only CLOEXEC copies.
     pub(crate) fn share_custody(&mut self) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
         let mut copies = Vec::new();
         for file in self
@@ -262,8 +256,7 @@ impl GateGuard {
         Ok(copies)
     }
 
-    /// The foreground owner proved every workload and descendant closed and
-    /// waited for its exact backup to exit. Remaining inherited descriptions
+    /// The owner settled its workloads and waited for its exact helper to exit. Remaining inherited descriptions
     /// can only be incidental fork copies, so they must not retain this gate.
     /// Never call on failed/unknown custody closure or an unconfirmed descendant.
     pub(crate) fn release_closed_custody(&mut self) {
@@ -275,6 +268,39 @@ impl GateGuard {
         {
             file.unlock_on_drop = true;
         }
+    }
+
+    /// What [`GateGuard::share_custody`]'s copies lock, in the same order.
+    pub(crate) fn custody_names(&self) -> (Vec<ResourceId>, Vec<String>) {
+        (
+            self.gates.iter().map(|(id, _)| id.clone()).collect(),
+            self.scopes.iter().map(|(name, _)| name.clone()).collect(),
+        )
+    }
+    /// The same locks in the helper that inherited [`GateGuard::share_custody`]'s
+    /// copies. The flock belongs to the shared description, so this never
+    /// acquires, and dropping it never unlocks a live owner's gates.
+    pub(crate) fn adopt(
+        root: &StateRoot,
+        ids: Vec<ResourceId>,
+        scopes: Vec<String>,
+        copies: Vec<std::os::fd::OwnedFd>,
+    ) -> Result<Self, FsError> {
+        if ids.len() + scopes.len() != copies.len() {
+            return Err(FsError::untrusted(
+                root.path(),
+                "inherited gates do not match their names",
+            ));
+        }
+        let mut files = copies.into_iter().map(|copy| GateFile {
+            file: File::from(copy),
+            unlock_on_drop: false,
+        });
+        Ok(Self {
+            root: root.state_directory().identity()?,
+            gates: ids.into_iter().zip(files.by_ref()).collect(),
+            scopes: scopes.into_iter().zip(files).collect(),
+        })
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &ResourceId> {

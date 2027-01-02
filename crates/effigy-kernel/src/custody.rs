@@ -409,7 +409,7 @@ trait ProcessOwner {
 }
 impl ProcessOwner for Run<'_> {
     fn closure_pin(&self) -> Result<Option<crate::closure::ClosurePin>, RunError> {
-        self.checkout_closure_pin()
+        Ok(self.workload_pin())
     }
     fn id(&self) -> crate::id::RunId {
         self.id()
@@ -421,14 +421,13 @@ impl ProcessOwner for Run<'_> {
         self.has_sentinel()
     }
     fn intend_process(&mut self, spec: EffectSpec) -> Result<EffectTicket, RunError> {
-        self.verify_custody()?;
         self.intend_process(spec)
     }
     fn applied(&mut self, ticket: &EffectTicket, receipt: Value) -> Result<(), RunError> {
         self.applied(ticket, receipt)
     }
     fn ack_process(&mut self, ticket: &EffectTicket) -> Result<(), RunError> {
-        self.acknowledge_checkout_process(ticket)
+        self.register_receipt(ticket)
     }
     fn anchor_image(&self) -> Result<crate::supervise::anchor::Image, RunError> {
         self.anchor_image()
@@ -813,7 +812,7 @@ impl Custody {
                 })
                 .transpose()?;
             crate::fault_point!(AnchorSpawn)?;
-            // No receipt, backup registration or go for an anchor this process
+            // No receipt, helper registration or go for an anchor this process
             // cannot positively prove. The child is still behind its barrier,
             // so a refusal is a pre-exec reaping, not an unknown workload.
             qualify_anchor(&receipt, anchor.as_ref())?;
@@ -828,7 +827,7 @@ impl Custody {
             )
             .map_err(SpawnError::Unrecorded)?;
             crate::fault_point!(AnchorRecord)?;
-            // The memory backup retains the receipt before go.
+            // The run's helper retains the receipt before go.
             run.ack_process(&ticket)?;
             let (stdout, stderr, terminal) = pending.take_streams();
             let stdin = pending.take_input();
@@ -1580,7 +1579,7 @@ impl ProcessCore {
 /// Authenticate a qualification preparation child against the actual applied
 /// process receipt, purpose-tagged intent digest, current Env fence, live parent/sentinel
 /// and held Env gate. Declarative argv or a copied nonce alone cannot authorize preparation.
-/// The memory backup independently validates the complete pre-go receipt.
+/// The run's helper independently validates the complete pre-go receipt.
 /// Only a ready, tagged anchor and the exact run/sequence nonce can be acked.
 pub(crate) fn verify_foreground_receipt(
     effect: &Effect,
@@ -1631,6 +1630,24 @@ pub(crate) fn diagnostic_tail(core: &Arc<Mutex<ProcessCore>>) -> String {
         .copied()
         .collect::<Vec<_>>();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Whether another process now leads the group this receipt names. The kernel
+/// never hands out a process ID that is still a live group's number, so the
+/// recorded group is then empty and its number belongs to someone else.
+pub(crate) fn recycled_group(effect: &Effect) -> bool {
+    effect
+        .receipt
+        .clone()
+        .and_then(|receipt| serde_json::from_value::<StoredProcessRecord>(receipt).ok())
+        .map(|record| record.into_record().process.identity)
+        .is_some_and(|recorded| {
+            matches!(
+                crate::ident::process_identity(recorded.pid),
+                Observed::Verified(current, _)
+                    if current.boot == recorded.boot && current.start != recorded.start
+            )
+        })
 }
 
 pub(crate) fn settle_effect(

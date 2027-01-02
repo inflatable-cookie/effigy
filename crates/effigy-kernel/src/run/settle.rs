@@ -148,7 +148,7 @@ pub(super) fn compact_machine_closed(
     }
 }
 impl Run<'_> {
-    pub(super) fn settle_inner(
+    pub(crate) fn settle_inner(
         &mut self,
         cleanup: &CleanupContext,
         adapter: &mut impl SettlementAdapter,
@@ -466,10 +466,14 @@ impl Run<'_> {
         }
         // K4: only Run closes the owner-only sentinel writer, after the Closed
         // transaction and while its owner gate is still held.
-        self.close_checkout_custody(cleanup)?;
-        if let Some(mut sentinel) = self.sentinel.take() {
+        if let Some(sentinel) = self.sentinel.as_mut() {
+            // A failed close is not proof of exit: keep the lease, so a
+            // recoverable settle still owns this exact helper.
             sentinel.close(cleanup)?;
+            self.sentinel = None;
+            self.guard.release_closed_custody();
         }
+        self.ancestor_closure = None;
         if delete_after_sentinel {
             self.store.transaction_within(&cx, BusyWait::AtLeast(SETTLE_BUSY_WAIT), |txn| {
                 txn.conn().execute("DELETE FROM runs WHERE run_id=?1 AND phase='closed' AND cleanup_outcome='complete'", [self.id.to_string()])?;
@@ -477,6 +481,51 @@ impl Run<'_> {
             })?;
         }
         outcome(self.id, &self.next, workload, effects)
+    }
+
+    /// Stop what this run started without writing its journal: the sentinel's
+    /// fallback when the journal cannot be settled, which is what a deleted
+    /// checkout leaves. `receipts` are the ones the sentinel acknowledged, so
+    /// an unreadable journal hides no process. Returns what stayed unproved.
+    pub(crate) fn settle_receipts(
+        &self,
+        receipts: &[Effect],
+        cleanup: &CleanupContext,
+        adapter: &mut impl SettlementAdapter,
+    ) -> Vec<Effect> {
+        let mut effects = self.effects().unwrap_or_default();
+        for receipt in receipts {
+            match effects
+                .iter_mut()
+                .find(|effect| effect.sequence == receipt.sequence)
+            {
+                // The journal knows whether it ended; the held receipt was
+                // proved against the live process before its go.
+                Some(effect) => effect.receipt.clone_from(&receipt.receipt),
+                None => effects.push(receipt.clone()),
+            }
+        }
+        effects.sort_by_key(|effect| effect.sequence);
+        let mut unproved = Vec::new();
+        for mut effect in effects
+            .into_iter()
+            .rev()
+            .filter(|effect| !effect.state.terminal())
+        {
+            let (state, reason) = if effect.spec.kind == crate::custody::KIND {
+                crate::custody::settle_effect(&effect, None, cleanup, || false)
+            } else if effect.spec.kind == crate::remote::KIND {
+                crate::remote::settle_effect(&effect, cleanup, adapter.remote())
+            } else {
+                continue;
+            };
+            if !state.terminal() && !crate::custody::recycled_group(&effect) {
+                effect.state = state;
+                effect.reason = reason;
+                unproved.push(effect);
+            }
+        }
+        unproved
     }
 }
 
@@ -648,27 +697,11 @@ pub(crate) fn settle_interrupted_wait(
     if record.owner != owner.name().to_string() {
         return Err(RunError::broken("wrong run owner"));
     }
-    Run {
-        root,
-        store,
-        guard,
-        cx: cx.clone(),
-        id,
-        owner: Fence {
-            resource: owner.clone(),
-            generation: record.generation,
-        },
-        next,
-        poisoned: false,
-        completed: Default::default(),
-        sentinel: None,
-        closed_effects: None,
-        machine_startup: None,
-        checkout_custody: None,
-        ancestor_closure: None,
-        processes: Default::default(),
-    }
-    .settle(cleanup, adapter)
+    let owner = Fence {
+        resource: owner.clone(),
+        generation: record.generation,
+    };
+    Run::recovering(cx, root, store, guard, id, owner, next).settle(cleanup, adapter)
 }
 pub(super) fn evidence() -> Evidence {
     Evidence::new("kernel run journal".into(), None).expect("fixed evidence")

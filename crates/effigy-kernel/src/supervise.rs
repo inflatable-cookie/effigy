@@ -1,6 +1,7 @@
 //! Per-run re-executed supervisor and sentinel (§5.8). A binary calls
 //! `internal_entry` from main, after installing its one signal router. Engines
 //! keep their settlement adapter and next-command parser; no grammar lives here.
+use crate::closure::ClosurePin;
 use crate::ctx::{
     CancelToken, CleanupContext, Deadline, EffectClass, EffectContext, Limits, OpenReason,
     OperationContext, StopCause,
@@ -26,7 +27,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -89,7 +90,9 @@ impl Executable {
 /// (effigy#992), so a pre-992 guard cannot settle a post-992 owner's run.
 /// 7: the foreground guard no longer accepts Compose interpolation frames and
 /// acknowledges `Finish` with the request number alone (effigy#1462).
-pub const HELPER_PROTOCOL: u32 = 7;
+/// 8: a run's sentinel inherits its gates and acknowledges each process receipt,
+/// so no second helper is started (effigy#1475).
+pub const HELPER_PROTOCOL: u32 = 8;
 /// Refuse a helper frame this binary cannot read, naming both versions.
 fn check_protocol(version: u32) -> Result<(), RunError> {
     if version == HELPER_PROTOCOL {
@@ -127,6 +130,11 @@ pub(crate) struct SentinelLease {
     pub(crate) executable: Executable,
     child: Child,
     writer: Option<ChildStdin>,
+    answers: ChildStdout,
+    requests: memory::Requests,
+    /// The writing end of the pipe the sentinel watches before it lets the
+    /// run's gates go. A machine run has none: it keeps its own gates.
+    pub(crate) closure: Option<ClosurePin>,
 }
 
 impl SentinelLease {
@@ -135,8 +143,54 @@ impl SentinelLease {
         self.writer.as_ref().expect("live writer").as_raw_fd()
     }
 
+    /// Hand the sentinel one process receipt and wait until it holds it.
+    pub(crate) fn register(
+        &mut self,
+        effect: &crate::run::Effect,
+        cx: &EffectContext,
+    ) -> Result<(), RunError> {
+        // The unreaped child cannot be another process, so its exit is the
+        // only thing that can make this write reach nobody.
+        if self.child.try_wait()?.is_some() {
+            return Err(RunError::unavailable(
+                "the run's sentinel exited before workload go",
+            ));
+        }
+        let request = self.requests.reserve()?;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| RunError::broken("the run's sentinel is already closing"))?;
+        memory::memory_frame(
+            writer,
+            &memory::Message::Register {
+                effect: Box::new(effect.clone()),
+                request,
+            },
+            cx.child(Duration::from_secs(30)).operation(),
+        )?;
+        memory::read_acknowledgement(
+            &mut self.answers,
+            request,
+            cx.child(memory::ACK_BUDGET).operation(),
+        )
+    }
+
+    /// The owner keeps (or has finished) this run's settlement: tell the
+    /// sentinel, close its pipes and wait for it. Safe to repeat.
     pub fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
-        self.writer.take();
+        if let Some(mut writer) = self.writer.take() {
+            // A sentinel that already died needs no answer, and one that
+            // misses this frame still reads the committed `Closed` row.
+            let _ = self.requests.reserve().and_then(|request| {
+                memory::memory_frame(
+                    &mut writer,
+                    &memory::Message::Close { request },
+                    cx.operation(),
+                )
+            });
+        }
+        self.closure.take();
         crate::fault_point!(SentinelClose)?;
         loop {
             if self.child.try_wait()?.is_some() {
@@ -155,10 +209,21 @@ struct SentinelConfig {
     machine: bool,
     #[serde(default)]
     machine_gates: Option<crate::root::MachineGateAddress>,
-    owner: ResourceId,
+    fence: Fence,
     run: RunId,
     next: Vec<Vec<u8>>,
     executable: Executable,
+    owner_pid: u32,
+    /// Absent for a machine run, whose home cannot be deleted under it.
+    custody: Option<SentinelCustody>,
+}
+/// The open gate copies and closure pipe one sentinel inherits.
+#[derive(Serialize, Deserialize)]
+struct SentinelCustody {
+    gates: Vec<ResourceId>,
+    scopes: Vec<String>,
+    gate_fds: Vec<RawFd>,
+    watch: RawFd,
 }
 /// How a helper ended before acknowledging its handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +285,7 @@ fn spawn_helper(
     entry: &str,
     log: &std::fs::File,
     launch: Option<&EngineLaunch>,
+    custody: Option<&SentinelCustody>,
 ) -> Result<Child, RunError> {
     let mut busy = 0;
     loop {
@@ -247,6 +313,9 @@ fn spawn_helper(
                     });
                 }
             }
+        }
+        if let Some(custody) = custody {
+            memory::inherit_custody(&mut command, &custody.gate_fds, custody.watch);
         }
         command
             .stdout(Stdio::piped())
@@ -391,7 +460,7 @@ pub(crate) fn helper(executable: &Executable, entry: &str) -> io::Result<Command
     Ok(command)
 }
 pub(crate) fn spawn_sentinel(
-    run: &Run<'_>,
+    run: &mut Run<'_>,
     root: &StateRoot,
     plan: &LifecyclePlan,
     next: &Invocation,
@@ -406,10 +475,16 @@ pub(crate) fn spawn_sentinel(
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| RunError::unavailable("invalid state root"))?;
-    sentinel_attempt(run, root, home, plan, next)
+    let lease = sentinel_attempt(run, root, home, plan, next);
+    if lease.is_err() {
+        // A failed attempt has no live helper: it never started, or it was
+        // stopped and reaped before this returns.
+        run.reclaim_gates();
+    }
+    lease
 }
 fn sentinel_attempt(
-    run: &Run<'_>,
+    run: &mut Run<'_>,
     root: &StateRoot,
     home: &Path,
     plan: &LifecyclePlan,
@@ -426,7 +501,24 @@ fn sentinel_attempt(
         env: std::env::vars_os().collect(),
         handoff: None,
     });
-    let mut child = spawn_helper(executable, SENTINEL, &log, inherited.as_ref())?;
+    // Both sides hold the same open gate descriptions from here, so the owner's
+    // death leaves no moment in which nobody excludes a successor.
+    let shared = (!root.is_machine())
+        .then(|| -> Result<_, RunError> { Ok((run.share_gates()?, ClosurePin::new()?)) })
+        .transpose()?;
+    let custody = shared.as_ref().map(|(gates, (watch, _))| SentinelCustody {
+        gates: gates.ids.clone(),
+        scopes: gates.scopes.clone(),
+        gate_fds: gates.copies.iter().map(AsRawFd::as_raw_fd).collect(),
+        watch: watch.as_raw_fd(),
+    });
+    let mut child = spawn_helper(
+        executable,
+        SENTINEL,
+        &log,
+        inherited.as_ref(),
+        custody.as_ref(),
+    )?;
     // The fault driver waits for every helper, registered or not (§12.1).
     #[cfg(all(test, feature = "fault-injection"))]
     crate::fault::note_helper(child.id());
@@ -439,38 +531,44 @@ fn sentinel_attempt(
         home: home.into(),
         machine: root.is_machine(),
         machine_gates: root.machine_gate_address(),
-        owner: run.fence().resource.clone(),
+        fence: run.fence().clone(),
         run: run.id(),
         next: next.argv().iter().map(|a| a.as_bytes().to_vec()).collect(),
         executable: executable.clone(),
+        owner_pid: std::process::id(),
+        custody,
     };
-    let mut ready = child
+    let mut answers = child
         .stdout
         .take()
         .ok_or_else(|| RunError::unavailable("sentinel ready pipe missing"))?;
     let acknowledged = (|| {
         nonblocking(writer.as_raw_fd())?;
         write_frame(&mut writer, &config)?;
-        nonblocking(ready.as_raw_fd())?;
+        nonblocking(answers.as_raw_fd())?;
         let mut ack = [0u8];
-        read_exact(&mut ready, &mut ack)?;
+        read_exact(&mut answers, &mut ack)?;
         if ack != [1] {
             return Err(io::Error::other("invalid sentinel ready acknowledgement"));
         }
-        Ok(())
+        // Unidentified, it must not see EOF and settle this live owner's run.
+        ident::process_identity(child.id())
+            .verified()
+            .cloned()
+            .ok_or_else(|| io::Error::other("sentinel identity unavailable"))
     })();
-    if let Err(error) = acknowledged {
-        return Err(helper_failed(SENTINEL, &mut child, &log, error));
-    }
-    let identity = ident::process_identity(child.id())
-        .verified()
-        .cloned()
-        .ok_or_else(|| RunError::unavailable("sentinel identity unavailable"))?;
+    let identity = match acknowledged {
+        Ok(identity) => identity,
+        Err(error) => return Err(helper_failed(SENTINEL, &mut child, &log, error)),
+    };
     Ok(SentinelLease {
         identity,
         executable: plan.executable.clone(),
         child,
         writer: Some(writer),
+        answers,
+        requests: memory::Requests::default(),
+        closure: shared.map(|(_, (_, pin))| pin),
     })
 }
 
@@ -650,48 +748,103 @@ fn sentinel(
             RunError::refused("this helper frame declares no protocol, so rerun the command")
         })?;
     check_protocol(u32::try_from(declared).unwrap_or(u32::MAX))?;
-    let config: SentinelConfig = serde_json::from_value(config)?;
+    let mut config: SentinelConfig = serde_json::from_value(config)?;
     let next = Invocation::validated(
-        config.next.into_iter().map(OsString::from_vec).collect(),
+        std::mem::take(&mut config.next)
+            .into_iter()
+            .map(OsString::from_vec)
+            .collect(),
         validate_next,
     )
     .map_err(|_| RunError::broken("invalid recovery invocation"))?;
+    // Before acknowledging, so that deleting or replacing the checkout later
+    // cannot take the run's state away from its only other custodian.
+    let opening = context(CancelToken::default(), Duration::from_secs(20));
+    let root = match &config.custody {
+        Some(_) => {
+            let cx = opening
+                .effects()
+                .map_err(|_| RunError::broken("sentinel context"))?;
+            Some(helper_root(
+                &cx,
+                &config.home,
+                false,
+                config.machine_gates.clone(),
+            )?)
+        }
+        None => None,
+    };
+    let mut held = match (&root, config.custody.as_ref()) {
+        (Some(root), Some(custody)) => {
+            let cx = opening
+                .effects()
+                .map_err(|_| RunError::broken("sentinel context"))?;
+            let (watch, copies) = memory::adopt_custody(&custody.gate_fds, custody.watch)?;
+            let guard = crate::gate::GateGuard::adopt(
+                root,
+                custody.gates.clone(),
+                custody.scopes.clone(),
+                copies,
+            )
+            .map_err(|error| RunError::Gate(error.into()))?;
+            let mut store = crate::store::Store::open(&cx, root)?;
+            store.set_run(config.run);
+            let run = Run::recovering(
+                &cx,
+                root,
+                store,
+                guard,
+                config.run,
+                config.fence.clone(),
+                next.clone(),
+            );
+            Some((run, watch))
+        }
+        _ => None,
+    };
     {
         let mut ready = std::io::stdout().lock();
         ready.write_all(&[1])?;
         ready.flush()?;
     }
     release_helper_log();
-    // Only this read is intentionally open-ended: its lifetime is exactly the
-    // owning run. The sole writer is CLOEXEC and lives inside Run.
-    let mut byte = [0u8; 1];
-    loop {
-        match input.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => return Err(RunError::broken("unexpected sentinel pipe payload")),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            Err(e) => return Err(e.into()),
+    let mut receipts = Vec::new();
+    let closed = hold_receipts(
+        &mut input,
+        &mut std::io::stdout().lock(),
+        &config.fence,
+        config.run,
+        &mut receipts,
+    )?;
+    if let Some((run, watch)) = &mut held {
+        let unproved = if closed || run.phase().is_ok_and(|phase| phase == run::Phase::Closed) {
+            Vec::new()
+        } else {
+            settle_dead_owner(run, &receipts, adapter)?
+        };
+        hold_until_unpinned(&config, root.as_ref(), watch, &unproved);
+        let parked = root.as_ref().map(|root| (root, config.run.to_string()));
+        drop(held);
+        if let Some((root, run)) = parked {
+            let _ = park::remove_snapshot(root, &run);
         }
+        return Ok(());
+    }
+    if closed {
+        return Ok(());
     }
     let op = context(CancelToken::default(), Duration::from_secs(30));
     let cx = op
         .effects()
         .map_err(|_| RunError::broken("sentinel context"))?;
+    let owner = &config.fence.resource;
     let root = helper_root(&cx, &config.home, config.machine, config.machine_gates)?;
-    if root.is_machine() && config.owner.kind() == crate::id::ResourceKind::Gateway {
+    if root.is_machine() && owner.kind() == crate::id::ResourceKind::Gateway {
         let observe = op
             .observe()
             .map_err(|_| RunError::unavailable("sentinel observe"))?;
         if let Observed::Verified(reader, _) = crate::store::Store::read(&observe, &root) {
-            if matches!(run::machine_completion(&reader, &config.owner), Observed::Verified(completion, _) if completion.run == config.run)
+            if matches!(run::machine_completion(&reader, owner), Observed::Verified(completion, _) if completion.run == config.run)
             {
                 return Ok(());
             }
@@ -726,7 +879,7 @@ fn sentinel(
                     &op.observe()
                         .map_err(|_| RunError::unavailable("sentinel observe"))?,
                     &root,
-                    &config.owner
+                    owner
                 ),
                 Observed::Verified(crate::gate::GateState::Held(_), _)
             )
@@ -741,7 +894,7 @@ fn sentinel(
     match run::settle_interrupted_wait(
         &cx,
         &root,
-        (&config.owner, config.run),
+        (owner, config.run),
         next,
         &cleanup,
         adapter,
@@ -755,6 +908,137 @@ fn sentinel(
     }
     crate::fault_point!(SentinelAfterSettle)?;
     Ok(())
+}
+
+/// Hold every receipt the owner registers until its pipe closes. Returns
+/// whether the owner said it keeps the settlement. This wait is intentionally
+/// open-ended: it lasts exactly as long as the owning run, whose `Run` holds
+/// the only writer.
+fn hold_receipts(
+    input: &mut impl Read,
+    answers: &mut impl Write,
+    fence: &Fence,
+    run: RunId,
+    receipts: &mut Vec<run::Effect>,
+) -> Result<bool, RunError> {
+    let mut closed = false;
+    let mut last_request = 0;
+    // A broken frame ends the protocol, because the next one cannot be found.
+    // It never ends custody: acknowledged receipts still wait for EOF.
+    let mut broken = false;
+    let mut first = [0u8; 1];
+    loop {
+        match input.read(&mut first) {
+            Ok(0) => return Ok(closed),
+            Ok(_) if broken => {}
+            Ok(_) => {
+                let answer = match memory::read_frame_after_first(input, first[0]) {
+                    Ok(frame) => match serde_json::from_slice(&frame) {
+                        Ok(memory::Message::Close { .. }) => {
+                            closed = true;
+                            continue;
+                        }
+                        Ok(memory::Message::Register { effect, request })
+                            if memory::validate_register(
+                                &effect,
+                                request,
+                                last_request,
+                                receipts.last().map_or(0, |last| last.sequence),
+                                fence,
+                                run,
+                            )
+                            .is_ok() =>
+                        {
+                            receipts.push(*effect);
+                            last_request = request;
+                            request
+                        }
+                        _ => memory::REFUSED_REQUEST,
+                    },
+                    Err(_) => {
+                        broken = true;
+                        memory::REFUSED_REQUEST
+                    }
+                };
+                // An owner that died before reading this is the next EOF, so a
+                // lost answer is not an error here.
+                let _ = answers
+                    .write_all(&answer.to_be_bytes())
+                    .and_then(|()| answers.flush());
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Settle a dead owner's run through its journal. When the journal cannot be
+/// written, as after its checkout was deleted, stop its processes from the
+/// receipts this sentinel holds. Returns the effects nobody could prove closed.
+fn settle_dead_owner(
+    run: &mut Run<'_>,
+    receipts: &[run::Effect],
+    adapter: &mut impl SettlementAdapter,
+) -> Result<Vec<run::Effect>, RunError> {
+    let budget = |seconds| {
+        context(CancelToken::default(), Duration::from_secs(seconds))
+            .cleanup(Duration::from_secs(seconds))
+            .map_err(|_| RunError::broken("cleanup overflow"))
+    };
+    crate::fault_point!(SentinelBeforeSettle)?;
+    if run.settle_inner(&budget(30)?, adapter).is_ok() {
+        crate::fault_point!(SentinelAfterSettle)?;
+        // Anything unresolved is journalled residue, which the next holder of
+        // this gate retries.
+        return Ok(Vec::new());
+    }
+    Ok(run.settle_receipts(receipts, &budget(60)?, adapter))
+}
+
+/// How long pinned descendants may take to exit before this sentinel names
+/// itself as the holder that waits for them.
+const PIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Keep the gates while a descendant still carries the run's closure pin or a
+/// recorded group is unproved.
+fn hold_until_unpinned(
+    config: &SentinelConfig,
+    root: Option<&StateRoot>,
+    watch: &mut std::fs::File,
+    unproved: &[run::Effect],
+) {
+    let deadline = Instant::now() + PIN_GRACE;
+    while unproved.is_empty() {
+        if memory::pin_is_closed(watch) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let owner = &config.fence.resource;
+    let holder = park::ParkedHolder {
+        schema: park::PARKED_SCHEMA.into(),
+        run: config.run.to_string(),
+        task: owner.label().to_string(),
+        sentinel_pid: std::process::id(),
+        owner_pid: config.owner_pid,
+        checkout: match owner.scope() {
+            crate::id::Scope::Checkout(id) => id.text(),
+            crate::id::Scope::Machine => String::new(),
+        },
+        pgids: park::effect_pgids(unproved),
+        state: "parked".into(),
+    };
+    memory::park_until_closed(root, &holder, watch);
 }
 #[derive(Serialize, Deserialize)]
 struct WireProcess {
@@ -1154,7 +1438,7 @@ fn launch(
         work,
     };
     let log = helper_log(root)?;
-    let mut child = spawn_helper(executable, SUPERVISOR, &log, engine)?;
+    let mut child = spawn_helper(executable, SUPERVISOR, &log, engine, None)?;
     let mut writer = child
         .stdin
         .take()

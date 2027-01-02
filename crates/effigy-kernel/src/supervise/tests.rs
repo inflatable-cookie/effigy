@@ -464,10 +464,15 @@ fn a_helper_protocol_mismatch_reaches_the_parent_stderr_tail() {
         home: world.home(),
         machine: false,
         machine_gates: None,
-        owner: owner("protocol"),
+        fence: Fence {
+            resource: owner("protocol"),
+            generation: crate::id::Generation::new(1),
+        },
         run: RunId::new(1, [1; 10]).unwrap(),
         next: vec![b"recover".to_vec()],
         executable: executable.clone(),
+        owner_pid: std::process::id(),
+        custody: None,
     };
     let log = helper_log(&root).unwrap();
     let mut child = helper(&executable, SENTINEL)
@@ -863,7 +868,6 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         },
         watch: 3,
         home: fixture(),
-        foreground: true,
         deadline_nanos: None,
     };
     let frame = |sequence| Effect {
@@ -879,12 +883,12 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         receipt: None,
         reason: None,
     };
-    let stale = validate_register(&frame(2), 1, 1, 1, &config)
+    let stale = validate_register(&frame(2), 1, 1, 1, &config.fence, config.run)
         .expect_err("a repeated request number must be refused");
     assert!(stale.to_string().contains("did not advance"), "{stale}");
     // The advancing request passes the binding and reaches receipt proof, which
     // this deliberate empty receipt does not satisfy: a different refusal.
-    let fresh = validate_register(&frame(2), 2, 1, 1, &config)
+    let fresh = validate_register(&frame(2), 2, 1, 1, &config.fence, config.run)
         .expect_err("a receiptless frame is still refused");
     assert!(!fresh.to_string().contains("did not advance"), "{fresh}");
     // A foreign target and a replayed sequence are refused before any request
@@ -895,8 +899,8 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         "other",
     )
     .expect("other owner");
-    assert!(validate_register(&foreign, 1, 0, 1, &config).is_err());
-    assert!(validate_register(&frame(1), 1, 0, 1, &config).is_err());
+    assert!(validate_register(&foreign, 1, 0, 1, &config.fence, config.run).is_err());
+    assert!(validate_register(&frame(1), 1, 0, 1, &config.fence, config.run).is_err());
 }
 
 /// A memory-backup frame from a binary that speaks another protocol refuses

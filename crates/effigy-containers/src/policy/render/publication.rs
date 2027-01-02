@@ -47,27 +47,7 @@ pub(super) fn prepare_identity(
             "host authority is required for checkout runtime state",
         ));
     }
-    let cx = OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(30)),
-        CancelToken::default(),
-        Limits {
-            capture_tail: 1024,
-            log_rotate: 4096,
-            log_keep: 2,
-            line_max: 512,
-            queue_bytes: 2048,
-            probe_concurrency: 2,
-        },
-        EffectClass::Prepare,
-        Placement::Host,
-    )
-    .effects()
-    .map_err(|_| error("Prepare capability refused"))?;
-    let root = crate::environment::state_root(&cx, &policy.repo_root).map_err(error)?;
-    let token =
-        effigy_core::worktree_scope::prepare_checkout_token(&policy.repo_root).map_err(error)?;
-    effigy_kernel::gate::Gate::prepare_checkout_fence(&cx, &root, &token, Wait::FailFast)
-        .map_err(error)?;
+    effigy_core::worktree_scope::prepare_checkout_token(&policy.repo_root).map_err(error)?;
     Ok(())
 }
 
