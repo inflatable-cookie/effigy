@@ -2,5 +2,3 @@
 mod bootstrap_option_tests;
 #[path = "lib_tests_parse_tests/refusal_command_tests.rs"]
 mod refusal_command_tests;
-#[path = "lib_tests_parse_tests/selector_restoration_tests.rs"]
-mod selector_restoration_tests;

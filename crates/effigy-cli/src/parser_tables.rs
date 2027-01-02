@@ -11,6 +11,7 @@ mod release;
 mod retired;
 mod rhai;
 mod secrets;
+mod selector_restoration;
 mod skill;
 mod state;
 
