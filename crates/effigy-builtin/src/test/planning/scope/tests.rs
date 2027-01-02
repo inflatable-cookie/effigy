@@ -30,6 +30,10 @@ fn package_scope_compose_drops_the_auto_workspace_flag_for_every_package_form() 
         ),
         (vec!["-pscope-good"], "cargo nextest run '-pscope-good'"),
         (
+            vec!["-p", "scope-good", "-p", "scope-bad"],
+            "cargo nextest run '-p' 'scope-good' '-p' 'scope-bad'",
+        ),
+        (
             vec!["-p", "scope-good", "--package", "scope-bad"],
             "cargo nextest run '-p' 'scope-good' '--package' 'scope-bad'",
         ),
@@ -54,13 +58,16 @@ fn package_scope_compose_preserves_cargo_test_fallback_base() {
 /// also drops the auto flag, but it is not a package narrowing.
 #[test]
 fn package_scope_compose_yields_the_auto_flag_to_explicit_workspace_selections() {
-    for form in [["--workspace"], ["--all"]] {
+    for (form, expected) in [
+        (vec!["--workspace"], "cargo nextest run '--workspace'"),
+        (vec!["--all"], "cargo nextest run '--all'"),
+        (
+            vec!["--workspace", "--exclude", "scope-bad"],
+            "cargo nextest run '--workspace' '--exclude' 'scope-bad'",
+        ),
+    ] {
         let scoped = compose_scoped_command(NEXTEST_WORKSPACE, true, &args(&form));
-        assert_eq!(
-            scoped.command,
-            format!("cargo nextest run '{}'", form[0]),
-            "form {form:?}"
-        );
+        assert_eq!(scoped.command, expected, "form {form:?}");
         assert!(scoped.workspace_flag_dropped, "{form:?}");
         assert!(!scoped.package_scope_narrowed, "{form:?}");
     }

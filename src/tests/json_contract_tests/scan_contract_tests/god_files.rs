@@ -19,6 +19,8 @@ fn builtin_scan_god_files_json_contract_has_versioned_shape() {
     assert_eq!(parsed["scanned_files"], 1);
     assert_eq!(parsed["skipped_generated"], 0);
     assert_eq!(parsed["findings"][0]["language"], "ts");
+    assert_eq!(parsed["findings"][0]["path"], "src/app.ts");
+    assert_eq!(parsed["findings"][0]["severity"], "warning");
     let mut keys = parsed
         .as_object()
         .expect("scan json object")

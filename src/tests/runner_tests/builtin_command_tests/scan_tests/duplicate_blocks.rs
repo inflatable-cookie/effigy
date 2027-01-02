@@ -35,31 +35,6 @@ fn run_manifest_task_builtin_scan_duplicate_blocks_hides_then_lists_warning_rows
 }
 
 #[test]
-fn run_manifest_task_builtin_scan_duplicate_blocks_json_emits_machine_payload() {
-    let root = temp_workspace("builtin-scan-duplicate-blocks-json");
-    write_root_manifest(&root, "");
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    write_duplicate_block_file(&root.join("src/alpha.rs"), "shared");
-    write_duplicate_block_file(&root.join("src/beta.rs"), "shared");
-
-    let out = run_builtin_ok(root, "scan", &["duplicate-blocks", "--json"]);
-
-    let parsed = parse_json_output_with_schema(&out, "effigy.scan.duplicate-blocks.v1");
-    assert_json_string_field_eq(&parsed, "scan", "duplicate-blocks");
-    assert_json_string_field_eq(&parsed, "format", "text");
-    assert_eq!(parsed["candidate_blocks"].as_u64(), Some(6));
-    assert_eq!(parsed["finding_count"].as_u64(), Some(1));
-    assert_json_array_field_non_empty(&parsed, "findings");
-    assert_json_string_field_eq(&parsed["findings"][0], "severity", "warning");
-    assert_eq!(
-        parsed["findings"][0]["locations"]
-            .as_array()
-            .map(|v| v.len()),
-        Some(2)
-    );
-}
-
-#[test]
 fn run_manifest_task_builtin_scan_duplicate_blocks_markdown_out_writes_report() {
     let root = temp_workspace("builtin-scan-duplicate-blocks-markdown-out");
     write_root_manifest(&root, "");

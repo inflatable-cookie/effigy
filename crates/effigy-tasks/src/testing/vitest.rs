@@ -360,4 +360,89 @@ mod tests {
         assert!(plan.is_none());
         assert!(!candidate.available);
     }
+
+    #[test]
+    fn detect_vitest_config_variants_and_parent_isolation() {
+        let cases = [
+            (
+                "vite-config-ts",
+                "vite.config.ts",
+                "export default { test: { dir: './tests' } };\n",
+                Some("vitest run --dir './tests'"),
+                Some("test` block"),
+            ),
+            (
+                "vite-commented",
+                "vite.config.ts",
+                "// test: { dir: 'src' }\nexport default { plugins: [] };\n",
+                None,
+                None,
+            ),
+            (
+                "vitest-cts",
+                "vitest.config.cts",
+                "export default { test: { dir: 'src' } };\n",
+                Some("vitest run --dir 'src'"),
+                Some("vitest.config.cts"),
+            ),
+            (
+                "vite-cts",
+                "vite.config.cts",
+                "export default { test: { dir: './tests' } };\n",
+                Some("vitest run --dir './tests'"),
+                Some("vite.config.cts"),
+            ),
+            (
+                "vite-quoted",
+                "vite.config.ts",
+                r#"export default { "test": { "dir": "src" } };"#,
+                Some("vitest run --dir 'src'"),
+                Some("vite.config.ts"),
+            ),
+        ];
+
+        for (label, filename, body, expected_command, expected_evidence) in cases {
+            let root = effigy_test_support::Fixture::new(&format!("effigy-vitest-{label}-"))
+                .expect("fixture directory");
+            std::fs::write(root.path().join(filename), body).expect("write config");
+            let (plan, _) = detect_vitest(root.path());
+            match expected_command {
+                Some(command) => {
+                    let plan = plan.unwrap_or_else(|| panic!("{label}: expected vitest plan"));
+                    assert_eq!(plan.command, command, "{label}");
+                    if let Some(needle) = expected_evidence {
+                        assert!(
+                            plan.evidence.iter().any(|line| line.contains(needle)),
+                            "{label}: {:?}",
+                            plan.evidence
+                        );
+                    }
+                }
+                None => assert!(plan.is_none(), "{label}: expected no plan, got {plan:?}"),
+            }
+        }
+
+        // Parent package.json vitest dependency must not activate a child package.
+        let parent = effigy_test_support::Fixture::new("effigy-vitest-parent-isolation-")
+            .expect("fixture directory");
+        std::fs::write(
+            parent.path().join("package.json"),
+            r#"{ "devDependencies": { "vitest": "^2.0.0" } }"#,
+        )
+        .expect("write parent package");
+        let child = parent.path().join("packages/app");
+        std::fs::create_dir_all(child.join("node_modules/.bin")).expect("mkdir child bin");
+        std::fs::write(
+            child.join("package.json"),
+            r#"{ "name": "app", "dependencies": { "left-pad": "1.0.0" } }"#,
+        )
+        .expect("write child package");
+        std::fs::write(
+            child.join("node_modules/.bin/vitest"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .expect("write child vitest bin");
+        let (plan, _) = detect_vitest(&child);
+        assert!(plan.is_none(), "parent package.json must not satisfy child");
+    }
 }

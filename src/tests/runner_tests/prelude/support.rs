@@ -1,7 +1,6 @@
 pub(in crate::runner::tests) mod runtime {
     pub(in crate::runner::tests) use crate::runner::error::RunnerError;
     pub(in crate::runner::tests) use effigy_cli::{DoctorArgs, TaskInvocation};
-    pub(in crate::runner::tests) use effigy_tasks::TaskRuntimeArgs;
     pub(in crate::runner::tests) use std::fs;
     #[cfg(unix)]
     pub(in crate::runner::tests) use std::os::unix::fs::symlink;
@@ -18,11 +17,6 @@ pub(in crate::runner::tests) mod runtime {
 pub(in crate::runner::tests) mod catalog {
     pub(in crate::runner::tests) use effigy_builtin::test_support::builtin_test_max_parallel;
     pub(in crate::runner::tests) use effigy_routing::load_effective_catalogs;
-}
-
-pub(in crate::runner::tests) mod parsing {
-    pub(in crate::runner::tests) use crate::runner::util::parse_task_runtime_args;
-    pub(in crate::runner::tests) use effigy_tasks::parse_task_selector;
 }
 
 pub(in crate::runner::tests) mod builtin_contracts {

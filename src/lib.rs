@@ -66,10 +66,6 @@ mod contract_test_support;
 #[path = "tests/lib_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "tests/testing_tests.rs"]
-mod testing_tests;
-
 /// Main-only kernel helper and signal dispatch, before command discovery.
 pub fn run_main(raw_args: Vec<String>) -> std::io::Result<()> {
     use effigy_kernel::signal::{RouterPolicy, SignalRouter};

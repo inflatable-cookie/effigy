@@ -218,6 +218,17 @@ fn god_file_scan_skips_generated_vendored_and_ignored_files_then_reports_the_gen
     );
     assert_eq!(result.findings[0].severity, GodFileSeverity::Critical);
     assert_eq!(result.findings[0].language, "rs");
+    let rendered = render_god_file_text(
+        &result,
+        TextRenderOptions {
+            show_warnings: true,
+            color_enabled: false,
+        },
+    );
+    assert!(
+        rendered.contains("skipped-generated: 2"),
+        "expected skipped-generated count in rendered text: {rendered}"
+    );
 }
 
 #[test]

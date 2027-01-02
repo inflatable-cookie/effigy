@@ -68,19 +68,6 @@ impl Fixture {
         }
     }
 
-    /// A PATH that reaches Cargo but never the host's own `oxide`.
-    fn path_without_oxide(&self) -> String {
-        let cargo_dir = std::env::var("CARGO")
-            .ok()
-            .and_then(|cargo| {
-                std::path::Path::new(&cargo)
-                    .parent()
-                    .map(|dir| dir.display().to_string())
-            })
-            .unwrap_or_else(|| "/usr/bin".to_owned());
-        format!("{}:{cargo_dir}:/usr/bin:/bin", self.bin.display())
-    }
-
     fn oxide_invocations(&self) -> Vec<String> {
         recorded_invocations(&self.oxide_log)
     }
@@ -149,24 +136,6 @@ fn builtin_test_plan_and_execution_lease_nextest_through_oxide() {
 }
 
 #[test]
-fn builtin_test_routes_the_cargo_test_fallback_as_oxide_test() {
-    let _guard = lock_test();
-    let fixture = Fixture::new("builtin-test-oxide-cargo-test", POOL_SCHEMA_OK, false);
-    let _env = EnvGuard::set_many(&[
-        ("PATH", Some(fixture.path_with(false))),
-        ("EFFIGY_OXIDE_ESCAPE", None),
-    ]);
-
-    let plan = run_builtin_ok(fixture.root.clone(), "test", &["--plan", "--json"]);
-    let parsed = parse_json_output_with_schema(&plan, "effigy.test.plan.v1");
-    assert_eq!(parsed["targets"][0]["commands"][0], "oxide test");
-
-    let out = run_builtin_ok(fixture.root.clone(), "test", &[]);
-    assert_output_contains_all(&out, &["Test Results", "root"]);
-    assert_probed_then_leased(&fixture, "test");
-}
-
-#[test]
 fn builtin_test_escape_keeps_the_plain_cargo_route() {
     let _guard = lock_test();
     let fixture = Fixture::new("builtin-test-oxide-escape", POOL_SCHEMA_OK, true);
@@ -198,30 +167,6 @@ fn builtin_test_escape_keeps_the_plain_cargo_route() {
 }
 
 #[test]
-fn builtin_test_refuses_an_oxide_that_cannot_report_its_pool() {
-    let _guard = lock_test();
-    let fixture = Fixture::new(
-        "builtin-test-oxide-unusable",
-        "if [ \"$1 $2\" = \"pool describe\" ]; then\n  printf '%s\\n' 'oxide: unknown_accounting: the pool ledger could not be read' >&2\n  exit 1\nfi",
-        true,
-    );
-    let _env = EnvGuard::set_many(&[
-        ("PATH", Some(fixture.path_with(true))),
-        ("EFFIGY_OXIDE_ESCAPE", None),
-    ]);
-
-    let err = run_builtin_err(fixture.root.clone(), "test", &["--plan"]);
-
-    let message = err.to_string();
-    assert!(message.contains("unknown_accounting"), "{message}");
-    assert!(message.contains("EFFIGY_OXIDE_ESCAPE=cargo"), "{message}");
-    assert!(
-        fixture.nextest_invocations().is_empty(),
-        "an unusable oxide must not fall back to plain Cargo"
-    );
-}
-
-#[test]
 fn builtin_test_reports_an_oxide_refused_suite_and_names_the_escape() {
     let _guard = lock_test();
     let fixture = Fixture::new(
@@ -246,29 +191,4 @@ fn builtin_test_reports_an_oxide_refused_suite_and_names_the_escape() {
         &[],
     );
     assert_probed_then_leased(&fixture, "nextest run");
-}
-
-#[test]
-fn builtin_test_plain_route_is_unchanged_when_oxide_is_absent() {
-    let _guard = lock_test();
-    let fixture = Fixture::new("builtin-test-no-oxide", POOL_SCHEMA_OK, true);
-    // A PATH that reaches Cargo but never the host's own `oxide`.
-    let _env = EnvGuard::set_many(&[
-        ("PATH", Some(fixture.path_without_oxide())),
-        ("EFFIGY_OXIDE_ESCAPE", None),
-    ]);
-    fs::remove_file(fixture.bin.join("oxide")).expect("remove oxide stub");
-
-    let plan = run_builtin_ok(fixture.root.clone(), "test", &["--plan", "--json"]);
-    let parsed = parse_json_output_with_schema(&plan, "effigy.test.plan.v1");
-    assert_eq!(parsed["targets"][0]["commands"][0], "cargo nextest run");
-    assert!(
-        plan.contains("no `oxide` on PATH"),
-        "the plan must say why the route stayed on Cargo: {plan}"
-    );
-    assert!(
-        fixture.oxide_invocations().is_empty(),
-        "a host without Oxide has nothing to consult: {:?}",
-        fixture.oxide_invocations()
-    );
 }

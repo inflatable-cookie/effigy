@@ -16,6 +16,13 @@ fn selector_parse_and_render_are_stable() {
         }),
         "api/test"
     );
+    assert_eq!(
+        parse_task_selector("../froyo/validate").expect("relative selector"),
+        TaskSelector {
+            prefix: Some("../froyo".to_owned()),
+            task_name: "validate".to_owned(),
+        }
+    );
 }
 
 /// Effigy's own flags parse from the unbounded form; everything unknown or
@@ -52,6 +59,13 @@ fn runtime_args_reject_invalid_lock_wait_ms() {
     let err = parse_task_runtime_args(&["--lock-wait-ms".to_owned(), "-1".to_owned()])
         .expect_err("invalid lock wait");
     assert!(err.contains("--lock-wait-ms must be a non-negative integer"));
+    for flag in ["--repo", "--env-schema", "--lock-wait-ms"] {
+        let err = parse_task_runtime_args(&[flag.to_owned()]).expect_err("missing value");
+        assert!(
+            err.contains(&format!("task argument {flag} requires a value")),
+            "flag={flag}: {err}"
+        );
+    }
 }
 
 /// Builtin suite names normalize to their canonical selector form; anything

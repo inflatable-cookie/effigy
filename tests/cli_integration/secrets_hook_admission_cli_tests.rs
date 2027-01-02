@@ -138,6 +138,7 @@ fn ran_durable(root: &Path) -> bool {
         .any(|run| run["evidence_source"] == "checkout-journal")
 }
 
+/// Sole surviving proof (replaces runner `task_env_tests::run_manifest_task_required_secrets_generate_missing_vault_before_spawn`).
 #[test]
 fn required_task_generates_a_missing_vault_before_its_body() {
     let root = support::temp_workspace("effigy-hook-admission", "missing-vault");
@@ -156,6 +157,7 @@ fn required_task_generates_a_missing_vault_before_its_body() {
     );
 }
 
+/// Sole surviving proof (replaces runner `task_env_tests::run_manifest_task_required_secrets_generate_missing_key_in_existing_vault`).
 #[test]
 fn required_task_generates_a_missing_key_in_an_existing_vault() {
     let root = support::temp_workspace("effigy-hook-admission", "missing-key");

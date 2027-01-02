@@ -17,6 +17,13 @@ fn builtin_scan_duplicate_blocks_json_contract_has_versioned_shape() {
     );
     assert_eq!(parsed["candidate_blocks"], 6);
     assert!(parsed["thresholds"].is_object());
+    assert_eq!(parsed["findings"][0]["severity"], "warning");
+    assert_eq!(
+        parsed["findings"][0]["locations"]
+            .as_array()
+            .map(|locations| locations.len()),
+        Some(2)
+    );
 }
 
 #[test]

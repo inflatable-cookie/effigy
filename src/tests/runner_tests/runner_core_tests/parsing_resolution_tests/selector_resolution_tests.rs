@@ -1,22 +1,8 @@
 use crate::runner::tests::prelude::{
     assert_catalog_prefix_not_found, assert_output_contains_all, assert_run_task_ok_empty, fs,
-    lock_test, parse_task_selector, run_task, temp_workspace, write_executable, write_manifest,
-    write_root_manifest, EnvGuard,
+    lock_test, run_task, temp_workspace, write_executable, write_manifest, write_root_manifest,
+    EnvGuard,
 };
-
-#[test]
-fn parse_task_selector_supports_prefixed_task() {
-    let selector = parse_task_selector("catalog_a/reset-db").expect("selector");
-    assert_eq!(selector.prefix, Some("catalog_a".to_owned()));
-    assert_eq!(selector.task_name, "reset-db");
-}
-
-#[test]
-fn parse_task_selector_supports_relative_prefixed_task() {
-    let selector = parse_task_selector("../froyo/validate").expect("selector");
-    assert_eq!(selector.prefix, Some("../froyo".to_owned()));
-    assert_eq!(selector.task_name, "validate");
-}
 
 #[test]
 fn run_manifest_task_unknown_prefix_returns_catalog_error() {
