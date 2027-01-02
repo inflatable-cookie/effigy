@@ -2876,7 +2876,15 @@ case "$*" in
               esac
               exit 0
             fi
-            printf "exec-ok\n"
+            if [ -n "${EFFIGY_TEST_EXEC_STDOUT:-}" ]; then
+              printf "%s" "$EFFIGY_TEST_EXEC_STDOUT"
+            else
+              printf "exec-ok\n"
+            fi
+            if [ -n "${EFFIGY_TEST_EXEC_STDERR:-}" ]; then
+              printf "%s" "$EFFIGY_TEST_EXEC_STDERR" >&2
+            fi
+            exit "${EFFIGY_TEST_EXEC_EXIT:-0}"
             ;;
         esac
         ;;
@@ -7040,6 +7048,272 @@ fn cli_container_shell_command_runs_via_sh_lc() {
             .ends_with(" sh -lc export PATH='/usr/local/bin':$PATH; printf shell-ok"),
         "exact shell command and argv form: {shell_invocations:?}"
     );
+}
+
+#[test]
+fn cli_container_shell_command_keeps_exit_status_and_both_streams() {
+    let private = effigy_test_support::Fixture::workspace("effigy-1463-shell-io-")
+        .expect("exclusive fake runtime fixture");
+    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
+    write_container_fixture_without_host_ports(&root, None, "./:/workspace");
+    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
+    let docker_args = root.join("docker-args.log");
+    let colima_args = root.join("colima-args.log");
+    let log_follow = root.join("log-follow.marker");
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").expect("PATH")
+    );
+    fs::write(&colima_state, "running\n").expect("seed colima state");
+
+    let run = |cmd: &str, out: &str, err: &str, code: &str| {
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .arg("container")
+            .arg("web")
+            .arg("shell")
+            .arg("--repo")
+            .arg(&root)
+            .arg("--command")
+            .arg(cmd)
+            .env("NO_COLOR", "1")
+            .env("HOME", private_home(&root))
+            .env(
+                "EFFIGY_TEST_CONTAINERS_HOME",
+                private_home(&root).join(".effigy"),
+            )
+            .env("PATH", &path)
+            .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
+            .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
+            .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
+            .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
+            .env("EFFIGY_TEST_EXEC_STDOUT", out)
+            .env("EFFIGY_TEST_EXEC_STDERR", err)
+            .env("EFFIGY_TEST_EXEC_EXIT", code)
+            .output_owned()
+            .expect("run effigy")
+    };
+
+    let ok = run(
+        "printf shell-ok",
+        "shell-stdout-ok\n",
+        "shell-stderr-ok\n",
+        "0",
+    );
+    assert!(ok.status.success(), "success case failed: {ok:?}");
+    let ok_stdout = String::from_utf8(ok.stdout).expect("utf8 ok stdout");
+    let ok_stderr = String::from_utf8(ok.stderr).expect("utf8 ok stderr");
+    let ok_lines = ok_stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert!(
+        ok_lines.ends_with(&[
+            "shell-stdout-ok",
+            "[ok] finished container shell for `web` service `app`",
+        ]),
+        "success stdout: {ok_stdout}"
+    );
+    assert!(
+        ok_stderr.contains("shell-stderr-ok"),
+        "success stderr: {ok_stderr}"
+    );
+
+    let fail = run(
+        "printf shell-fail",
+        "shell-fail-stdout\n",
+        "shell-fail-stderr\n",
+        "7",
+    );
+    assert_eq!(fail.status.code(), Some(1), "failure exit code: {fail:?}");
+    let fail_stdout = String::from_utf8(fail.stdout).expect("utf8 fail stdout");
+    let fail_stderr = String::from_utf8(fail.stderr).expect("utf8 fail stderr");
+    assert!(
+        fail_stdout.contains("shell-fail-stdout"),
+        "failure stdout missing inner output: {fail_stdout}"
+    );
+    assert!(
+        !fail_stdout.contains("finished container shell"),
+        "failure stdout must not report completion: {fail_stdout}"
+    );
+    assert!(
+        fail_stderr.contains("shell-fail-stderr"),
+        "failure stderr missing inner output: {fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("docker compose exec exited with status exit status: 7"),
+        "failure stderr missing inner exit status: {fail_stderr}"
+    );
+
+    let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
+    let shell_invocations = colima_invocations
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, command)| command))
+        .filter(|command| command.starts_with("nerdctl --profile dev -- exec -w /workspace "))
+        .collect::<Vec<_>>();
+    assert_eq!(shell_invocations.len(), 2, "{colima_invocations}");
+}
+
+#[test]
+fn cli_container_shell_command_delivers_managed_secret_without_leak() {
+    const SECRET: &str = "super-secret-shell-'quoted'-value";
+    for colima in [false, true] {
+        let private = effigy_test_support::Fixture::workspace("effigy-1463-shell-secret-")
+            .expect("exclusive fake runtime fixture");
+        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+        fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
+        write_container_fixture_without_host_ports(&root, None, "./:/workspace");
+        let home = private_home(&root);
+        fs::create_dir_all(home.join(".colima")).expect("mkdir .colima");
+        let inspect = write_owned_runtime_inspect(&root);
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let argv_log = root.join("argv.jsonl");
+        let marker = root.join("delivered-secret.txt");
+
+        let runtime = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["PROOF_ROOT"])
+inspect_path = pathlib.Path(os.environ["PROOF_INSPECT"])
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (root / "argv.jsonl").open("a") as log:
+    log.write(json.dumps([name] + args) + "\n")
+
+if name == "colima":
+    if args[:1] == ["status"]:
+        print("Running")
+        sys.exit(0)
+    if args[:2] == ["ssh", "--profile"]:
+        cmd = args[args.index("--") + 1:]
+        env = dict(os.environ)
+        for key in list(env):
+            if key == "API_SECRET" or key.startswith("EFFIGY_INTERNAL_MANAGED_"):
+                del env[key]
+        os.execvpe(cmd[0], cmd, env)
+    if args[:4] == ["nerdctl", "--profile", "dev", "--"]:
+        args = args[4:]
+    else:
+        raise AssertionError(f"unexpected colima args: {args}")
+elif name == "sudo":
+    assert args[0] == "--preserve-env=API_SECRET", args
+    cmd = args[1:]
+    if cmd[:1] == ["nerdctl"]:
+        cmd = [str(root / "bin" / "docker")] + cmd[1:]
+    os.execvpe(cmd[0], cmd, os.environ)
+
+if args[:1] == ["compose"]:
+    args = args[1:]
+if args[:1] == ["ps"] or ("--format" in args and "ps" in args):
+    if "--format" in args:
+        fmt = args[args.index("--format") + 1]
+        if "{{.ID}}" in fmt and "{{.Status}}" in fmt:
+            print(f"{'a'*64}\tUp 10 seconds\tFalse\t{root}\t\t")
+        elif "{{.ID}}" in fmt:
+            print(f"{'a'*64}\tfixture-web-dev\t{root}\t\t")
+        else:
+            print(f"fixture-web-dev-app-1\tUp 10 seconds\t0.0.0.0:8080->80/tcp\tfixture-web-dev\t{root}\tapp\tFalse")
+    else:
+        print("NAME\tSTATUS\napp\trunning")
+    sys.exit(0)
+if args[:1] == ["inspect"]:
+    print(inspect_path.read_text(), end="")
+    sys.exit(0)
+if args[:1] == ["exec"]:
+    rest = args[1:]
+    forwarded = {}
+    while rest and rest[0].startswith("-"):
+        flag = rest.pop(0)
+        if flag == "-e":
+            key = rest.pop(0)
+            if "=" in key:
+                k, v = key.split("=", 1)
+                assert k != "API_SECRET", f"secret value leaked in -e flag: {key}"
+                forwarded[k] = v
+            else:
+                forwarded[key] = os.environ[key]
+        elif flag in ("-w", "-u"):
+            rest.pop(0)
+        elif flag not in ("-T", "-i", "-t"):
+            raise AssertionError(f"unexpected exec flag: {flag}")
+    rest.pop(0)  # verified container id
+    forwarded["PATH"] = "/usr/bin:/bin"
+    os.execvpe(rest[0], rest, forwarded)
+raise AssertionError(f"unexpected {name} args: {args}")
+"#;
+        for tool in ["colima", "docker", "nerdctl", "sudo"] {
+            write_executable(&bin_dir.join(tool), runtime);
+        }
+        let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let shell_cmd = format!(
+            "printf '%s' \"$API_SECRET\" > '{}' && printf guest-ran",
+            marker.display()
+        );
+        let script = format!(
+            "set +xv\nexport API_SECRET='{}'\n",
+            SECRET.replace('\'', "'\\''")
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .arg("container")
+            .arg("web")
+            .arg("shell")
+            .arg("--repo")
+            .arg(&root)
+            .arg("--command")
+            .arg(&shell_cmd)
+            .env("NO_COLOR", "1")
+            .env("HOME", &home)
+            .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
+            .env("PATH", &path)
+            .env(
+                "EFFIGY_COMPOSE_BACKEND",
+                if colima { "colima" } else { "docker" },
+            )
+            .env("PROOF_ROOT", &root)
+            .env("PROOF_INSPECT", &inspect)
+            .env("EFFIGY_INTERNAL_MANAGED_ENV_NAMES", "API_SECRET")
+            .env("EFFIGY_INTERNAL_MANAGED_ENV_SCRIPT", &script)
+            .env_remove("EFFIGY_INTERNAL_MANAGED_ENV_DIRECTORY")
+            .env_remove("API_SECRET")
+            .output_owned()
+            .expect("run effigy");
+
+        assert!(
+            output.status.success(),
+            "colima={colima} shell failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        assert!(
+            stdout.contains("guest-ran"),
+            "colima={colima} stdout missing guest marker: {stdout}"
+        );
+        assert!(
+            stdout.contains("[ok] finished container shell for `web` service `app`"),
+            "colima={colima} stdout missing completion line: {stdout}"
+        );
+        assert_eq!(
+            fs::read_to_string(&marker).expect("read delivered secret marker"),
+            SECRET,
+            "colima={colima} guest did not receive the managed secret"
+        );
+        let argv_trace = fs::read_to_string(&argv_log).expect("read argv trace");
+        assert!(
+            argv_trace.contains("\"-e\", \"API_SECRET\""),
+            "colima={colima} expected name-only -e API_SECRET forwarding: {argv_trace}"
+        );
+        assert!(
+            !argv_trace.contains(SECRET) && !argv_trace.contains("export API_SECRET="),
+            "colima={colima} secret leaked into runtime argv: {argv_trace}"
+        );
+        assert!(
+            !stdout.contains(SECRET) && !stderr.contains(SECRET),
+            "colima={colima} secret leaked into CLI output"
+        );
+    }
 }
 
 #[test]
