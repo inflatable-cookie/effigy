@@ -26,11 +26,10 @@ mod state;
 use crate::command_surface;
 use crate::{
     BundleArgs, BundleSubcommand, Command, ContractsArgs, ContractsSelectionPrintMode,
-    ContractsSubcommand, DeferArgs, DepsArgs, DepsManager, DepsSubcommand, DoctorArgs,
-    GatewayPrivateArgs, HelpGroup, HelpTopic, InternalContainerLeaseReaperArgs,
-    InternalGatewayArgs, InternalScriptRunArgs, RhaiArgs, RhaiSubcommand, RunsAction, RunsArgs,
-    SkillArgs, SkillStdioMode, SkillSubcommand, TaskInvocation, TasksArgs, TasksQaCommand,
-    UninstallArgs,
+    ContractsSubcommand, DeferArgs, DoctorArgs, GatewayPrivateArgs, HelpGroup, HelpTopic,
+    InternalContainerLeaseReaperArgs, InternalGatewayArgs, InternalScriptRunArgs, RhaiArgs,
+    RhaiSubcommand, RunsAction, RunsArgs, SkillArgs, SkillStdioMode, SkillSubcommand,
+    TaskInvocation, TasksArgs, TasksQaCommand, UninstallArgs,
 };
 use bootstrap::parse_bootstrap_command;
 use changelog::parse_changelog_command;
@@ -73,7 +72,6 @@ where
         "deploy" => Err(CliParseError::InvalidArguments(
             "`effigy deploy` was removed: deployment belongs in each project's own scripts. Define a `[tasks.deploy]` task in `effigy.toml` to run `effigy deploy …` (see CHANGELOG.md)".to_owned(),
         )),
-        "deps" => parse_deps_command(args),
         "fmt" => parse_fmt_command(args),
         "fmt-rust" => parse_fmt_rust_command(args),
         "secrets" => parse_secrets_command(args),
@@ -309,141 +307,6 @@ where
         },
         output_json: common.output_json,
     }))
-}
-
-fn parse_deps_command<I>(args: I) -> Result<Command, CliParseError>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut args = args.into_iter().peekable();
-    let subcommand = match args.peek().map(String::as_str) {
-        None | Some("--repo" | "--json") => DepsSubcommand::Status { manager: None },
-        Some("--help" | "-h") => return Ok(Command::Help(HelpTopic::Deps)),
-        Some("status") => {
-            args.next();
-            let manager = match args.peek().map(String::as_str) {
-                Some("cargo" | "bun") => Some(parse_deps_manager(&args.next().unwrap())?),
-                _ => None,
-            };
-            DepsSubcommand::Status { manager }
-        }
-        Some("link" | "unlink" | "pin" | "unpin") => {
-            let action = args.next().unwrap();
-            let manager = args.next().ok_or_else(|| {
-                CliParseError::InvalidArguments(format!(
-                    "`effigy deps {action}` requires a package manager (`cargo` or `bun`)"
-                ))
-            })?;
-            let manager = parse_deps_manager(&manager)?;
-            let library_path = args.next().ok_or_else(|| {
-                CliParseError::InvalidArguments(format!(
-                    "`effigy deps {action} {}` requires a library path",
-                    manager.as_str()
-                ))
-            })?;
-            if library_path.starts_with('-') {
-                return Err(CliParseError::InvalidArguments(format!(
-                    "`effigy deps {action} {}` requires a library path before flags",
-                    manager.as_str()
-                )));
-            }
-            match action.as_str() {
-                "link" => DepsSubcommand::Link {
-                    manager,
-                    library_path: PathBuf::from(library_path),
-                    dry_run: false,
-                },
-                "unlink" => DepsSubcommand::Unlink {
-                    manager,
-                    library_path: PathBuf::from(library_path),
-                    dry_run: false,
-                },
-                "pin" => DepsSubcommand::Pin {
-                    manager,
-                    library_path: PathBuf::from(library_path),
-                    dry_run: false,
-                },
-                "unpin" => DepsSubcommand::Unpin {
-                    manager,
-                    library_path: PathBuf::from(library_path),
-                    dry_run: false,
-                },
-                _ => unreachable!("action was matched above"),
-            }
-        }
-        Some(other) => return Err(unknown_argument(other)),
-    };
-
-    let mut common = CommonArgs::default();
-    let mut dry_run = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--dry-run" => dry_run = true,
-            other => shared_flag_arm!(other, &mut args, common, HelpTopic::Deps),
-        }
-    }
-
-    let subcommand = match subcommand {
-        DepsSubcommand::Status { manager: _ } if dry_run => {
-            return Err(CliParseError::InvalidArguments(
-                "`--dry-run` is accepted only by dependency mutation commands (`link`, `unlink`, `pin`, and `unpin`)"
-                    .to_owned(),
-            ));
-        }
-        DepsSubcommand::Status { manager } => DepsSubcommand::Status { manager },
-        DepsSubcommand::Link {
-            manager,
-            library_path,
-            ..
-        } => DepsSubcommand::Link {
-            manager,
-            library_path,
-            dry_run,
-        },
-        DepsSubcommand::Unlink {
-            manager,
-            library_path,
-            ..
-        } => DepsSubcommand::Unlink {
-            manager,
-            library_path,
-            dry_run,
-        },
-        DepsSubcommand::Pin {
-            manager,
-            library_path,
-            ..
-        } => DepsSubcommand::Pin {
-            manager,
-            library_path,
-            dry_run,
-        },
-        DepsSubcommand::Unpin {
-            manager,
-            library_path,
-            ..
-        } => DepsSubcommand::Unpin {
-            manager,
-            library_path,
-            dry_run,
-        },
-    };
-
-    Ok(Command::Deps(DepsArgs {
-        subcommand,
-        repo_override: common.repo_override,
-        output_json: common.output_json,
-    }))
-}
-
-fn parse_deps_manager(value: &str) -> Result<DepsManager, CliParseError> {
-    match value {
-        "cargo" => Ok(DepsManager::Cargo),
-        "bun" => Ok(DepsManager::Bun),
-        other => Err(CliParseError::InvalidArguments(format!(
-            "invalid dependency package manager `{other}` (expected `cargo` or `bun`)"
-        ))),
-    }
 }
 
 fn parse_uninstall_command<I>(args: I) -> Result<Command, CliParseError>

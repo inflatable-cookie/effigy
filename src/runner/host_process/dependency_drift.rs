@@ -10,9 +10,9 @@
 //! The check is driven by the manifest's declared `[package_manager].js` and a
 //! lockfile this build can read. It is never a universal `node_modules` rule: a
 //! checkout with no declaration, a lock format this build cannot read, a
-//! machine-local `effigy deps link` package, and a declared dependency with no
-//! installed copy at all are left alone. Only an installed copy that exists and
-//! disagrees with the lock is proof of drift.
+//! package symlinked outside the checkout, and a dependency with no installed
+//! copy are left alone. Only a comparable installed copy that disagrees with
+//! the lock is proof of drift.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -125,7 +125,6 @@ pub(super) fn validate_dependency_install(
     if manager.install_command().is_none() {
         return Ok(());
     }
-    let linked = linked_package_names(checkout_root);
     let mut package_roots = BTreeSet::new();
     for process in &policy.host_processes {
         let cwd = resolve_host_process_cwd(checkout_root, process)?;
@@ -134,7 +133,7 @@ pub(super) fn validate_dependency_install(
         }
     }
     for root in package_roots {
-        let Some(drift) = drifted_install(&root, checkout_root, manager, &linked) else {
+        let Some(drift) = drifted_install(&root, checkout_root, manager) else {
             continue;
         };
         return Err(drift_refusal(&manifest, manager, &drift));
@@ -159,27 +158,10 @@ fn nearest_package_root(cwd: &Path, checkout_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Packages this checkout deliberately links to a local checkout. A linked
-/// package's version is the linked checkout's, not the lock's, so it is not
-/// drift. An unreadable ledger claims nothing.
-fn linked_package_names(checkout_root: &Path) -> BTreeSet<String> {
-    effigy_deps::RepoLinkStateStore::for_checkout(checkout_root)
-        .read()
-        .map(|state| {
-            state
-                .links
-                .iter()
-                .flat_map(|link| link.packages.iter().map(|package| package.name.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn drifted_install(
     package_root: &Path,
     checkout_root: &Path,
     manager: ManifestJsPackageManager,
-    linked: &BTreeSet<String>,
 ) -> Option<DependencyDrift> {
     let (lock_file, expected) = manager_lock(package_root, checkout_root, manager)?;
     let declared = declared_dependency_names(&package_root.join("package.json"));
@@ -187,7 +169,7 @@ fn drifted_install(
     let mut entries = Vec::new();
     let mut total = 0;
     for name in declared {
-        if linked.contains(&name) || !is_resolvable_package_name(&name) {
+        if !is_resolvable_package_name(&name) {
             continue;
         }
         // Compare against the resolution visible to this package: its scoped
@@ -328,12 +310,20 @@ fn is_resolvable_package_name(name: &str) -> bool {
 
 /// The version of the first installed copy found on the resolution path:
 /// this package root's `node_modules`, then each ancestor's inside the
-/// checkout, which is how a hoisted workspace install resolves.
+/// checkout, which is how a hoisted workspace install resolves. An entry
+/// symlinked to an external directory is a deliberate local link.
 fn installed_version(package_root: &Path, checkout_root: &Path, name: &str) -> Option<String> {
     let mut current = Some(package_root);
     while let Some(directory) = current {
         let installed = directory.join("node_modules").join(name);
         if installed.is_dir() {
+            if installed.is_symlink()
+                && installed
+                    .canonicalize()
+                    .is_ok_and(|target| !target.starts_with(checkout_root))
+            {
+                return None;
+            }
             let metadata = installed.join("package.json");
             if let Ok(raw) = fs::read_to_string(&metadata) {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -754,39 +744,52 @@ run = "bun run dev"
         assert!(remediation.contains("npm ci"), "{remediation}");
     }
 
-    /// A machine-local link is a deliberate different version, not drift.
+    #[cfg(unix)]
     #[test]
-    fn a_machine_linked_package_is_not_drift() {
-        let (_fixture, root) = fixture("drift-linked", Some("bun"), None);
-        write_package_json(&root, "app", &[("praxis", "0.7.1")]);
+    fn dependency_drift_accepts_a_package_symlink_to_another_checkout() {
+        let (fixture, root) = fixture("drift-linked", Some("bun"), Some("web"));
+        let web = root.join("web");
+        write_package_json(&web, "web", &[("praxis", "0.7.1")]);
         write_bun_lock(&root, "praxis", "0.7.1");
         write_installed(&root, "praxis", "0.6.0");
-        let library = root.join("local-praxis");
-        fs::create_dir_all(&library).expect("library");
-        let mut state = effigy_deps::RepoLinkState::empty();
-        state.links.push(effigy_deps::DesiredDependencyLink {
-            key: effigy_deps::DependencyLinkKey {
-                manager: effigy_deps::PackageManager::Bun,
-                consumer_repo: root.clone(),
-                library_path: library.clone(),
-            },
-            mechanism: effigy_deps::LinkMechanism::BunLink,
-            consumer_roots: vec![effigy_deps::ConsumerRoot {
-                canonical_path: root.clone(),
-            }],
-            packages: vec![effigy_deps::DependencyPackage {
-                name: "praxis".to_owned(),
-                local_path: library,
-                committed_sources: Vec::new(),
-            }],
-            cargo_resolutions: Vec::new(),
-            cargo_ownership: None,
-            cargo_pending_verification: false,
-        });
-        effigy_deps::RepoLinkStateStore::for_checkout(&root)
-            .write(&state)
-            .expect("link ledger");
+        let library = fixture.path().join("library");
+        fs::create_dir(&library).expect("external package");
+        fs::write(
+            library.join("package.json"),
+            r#"{"name":"praxis","version":"0.5.0"}"#,
+        )
+        .expect("external package metadata");
+        // A manual link in this workspace takes precedence over the stale
+        // hoisted copy. Other workspaces can still resolve that hoisted copy.
+        fs::create_dir(web.join("node_modules")).expect("local node_modules");
+        std::os::unix::fs::symlink("../../../library", web.join("node_modules/praxis"))
+            .expect("external package link");
         validate_host_process_preflight(&root, &policy(&root)).expect("a deliberate link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_drift_refuses_a_stale_bun_symlink_inside_the_checkout() {
+        let (_fixture, root) = fixture("drift-bun-store", Some("bun"), None);
+        write_package_json(&root, "app", &[("praxis", "0.7.1")]);
+        write_bun_lock(&root, "praxis", "0.7.1");
+        let store = root.join("node_modules/.bun/praxis@0.6.0");
+        write_installed(&store, "praxis", "0.6.0");
+        std::os::unix::fs::symlink(
+            ".bun/praxis@0.6.0/node_modules/praxis",
+            root.join("node_modules/praxis"),
+        )
+        .expect("Bun's isolated install link");
+        let error = validate_host_process_preflight(&root, &policy(&root))
+            .expect_err("a stale package in Bun's store refuses the start");
+        let RunnerError::HostDependencyDrift { detail, .. } = error else {
+            panic!("expected a typed dependency drift refusal");
+        };
+        assert!(detail.contains("praxis"), "{detail}");
+        assert!(
+            detail.contains("0.6.0") && detail.contains("0.7.1"),
+            "{detail}"
+        );
     }
 
     /// The package root follows the process working directory, so a nested

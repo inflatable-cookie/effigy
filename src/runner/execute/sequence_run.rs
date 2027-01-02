@@ -404,7 +404,6 @@ fn classify_builtin(command: &Command) -> bool {
             RunsAction::List { .. } | RunsAction::Status { .. } | RunsAction::Logs { .. }
         ),
         Command::Gateway(args) => matches!(args.subcommand, effigy_cli::GatewaySubcommand::Status),
-        Command::Deps(args) => matches!(args.subcommand, effigy_cli::DepsSubcommand::Status { .. }),
         Command::Bundle(args) => matches!(args.subcommand, effigy_cli::BundleSubcommand::Inspect),
         Command::Service(args) => matches!(args.subcommand, effigy_cli::ServiceSubcommand::List),
         Command::Changelog(args) => !matches!(
@@ -2007,7 +2006,6 @@ mod tests {
                 "tasks --json",
                 |command| matches!(command, Command::Tasks(args) if args.output_json),
             ),
-            ("deps", |command| matches!(command, Command::Deps(_))),
             ("changelog validate", |command| {
                 matches!(command, Command::Changelog(_))
             }),

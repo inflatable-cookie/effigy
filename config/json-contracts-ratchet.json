@@ -13,7 +13,6 @@
     "src/runner/container_command/support/report_annotations.rs": 10,
     "src/runner/container_command/support/shared_services.rs": 1,
     "src/runner/db_seed.rs": 2,
-    "src/runner/deps_command/pin.rs": 1,
     "src/runner/exec_command/mod.rs": 1,
     "src/runner/execute/json_payload/payload.rs": 14,
     "src/runner/execute/pipeline/standard.rs": 2,

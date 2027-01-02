@@ -7,7 +7,6 @@ pub mod check_id {
     pub const TASK_REFERENCES_RESOLVE: &str = "tasks.references.resolve";
     pub const PINNED_SOURCES_DRIFT: &str = "sources.pinned-drift";
     pub const BUNDLE_COMPATIBILITY: &str = "sources.bundle-compatibility";
-    pub const DEPENDENCY_LINK_HEALTH: &str = "dependencies.link-health";
     pub const SCAN_GOD_FILES: &str = "scan.god-files";
     pub const SCAN_DUPLICATE_BLOCKS: &str = "scan.duplicate-blocks";
     pub const HEALTH_TASK_DISCOVERY: &str = "health.task.discovery";
@@ -23,7 +22,7 @@ pub mod check_id {
     pub const RUNTIME_LEGACY_COMPOSE_ENV: &str = "runtime.legacy-compose-env";
 }
 
-pub const ALL_CHECK_IDS: [&str; 17] = [
+pub const ALL_CHECK_IDS: [&str; 16] = [
     check_id::WORKSPACE_ROOT_RESOLUTION,
     check_id::ENVIRONMENT_TOOLS_REQUIRED,
     check_id::MANIFEST_PARSE,
@@ -32,7 +31,6 @@ pub const ALL_CHECK_IDS: [&str; 17] = [
     check_id::TASK_REFERENCES_RESOLVE,
     check_id::PINNED_SOURCES_DRIFT,
     check_id::BUNDLE_COMPATIBILITY,
-    check_id::DEPENDENCY_LINK_HEALTH,
     check_id::SCAN_GOD_FILES,
     check_id::SCAN_DUPLICATE_BLOCKS,
     check_id::HEALTH_TASK_DISCOVERY,

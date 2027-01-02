@@ -269,7 +269,6 @@ pub fn run_cli(raw_args: Vec<String>) {
         command @ (Command::Bundle(_)
         | Command::Changelog(_)
         | Command::Fmt(_)
-        | Command::Deps(_)
         | Command::Defer(_)
         | Command::Exec(_)
         | Command::Secrets(_)

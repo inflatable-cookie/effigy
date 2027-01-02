@@ -14,10 +14,9 @@ mod text;
 use crate::DoctorError;
 use crate::DoctorReport;
 
-/// Info findings stay out of the report except those an operator acts on.
+/// Reports show sections at warning severity and above.
 pub(crate) fn renders_section(section: &crate::DoctorFindingSection) -> bool {
     section.severity != crate::DoctorSeverity::Info
-        || section.check_id == crate::check_id::DEPENDENCY_LINK_HEALTH
 }
 
 pub(super) fn render_text(report: &DoctorReport, verbose: bool) -> Result<String, DoctorError> {

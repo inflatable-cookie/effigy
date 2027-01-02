@@ -124,7 +124,7 @@ Engines on the kernel, each the single authority for its resources:
 | Run supervisor | supervisor | managed runs and their workloads |
 | Environment reconciler | environment | environments, data claims, sidecar workloads |
 | Gateway | gateway | endpoint claims and the user-owned daemon |
-| Delivery, vault, deps, graph, bundles | owning lanes | their `Run`s and `Store` families |
+| Delivery, vault, graph, bundles | owning lanes | their `Run`s and `Store` families |
 
 The kernel contains no command grammar, Compose, Docker, Colima, launchd,
 mkcert, scheduler or deployment code. Those sit behind adapters that call
@@ -544,7 +544,7 @@ name      := base32_lower(SHA-256(canonical)[0..20])
 | Env | checkout | environment name |
 | Data | machine | backend id (engine kind, context or profile), volume name |
 | Endpoint | machine | endpoint kind (domain, address, port), normalized value |
-| Store | checkout or machine | store name (`vault`, `bundles`, `graph`, `deps`, `migrate:<scope>`) |
+| Store | checkout or machine | store name (`vault`, `bundles`, `graph`, `migrate:<scope>`) |
 | Gateway | machine | instance (`default`, or the private home's digest) |
 | HostProcess | checkout | environment name, profile, host process name |
 
@@ -3188,7 +3188,7 @@ as historical evidence.
 | Data | environment reconciler | through `Env` claims | — | claim reserve, commit, release | release claim |
 | Endpoint | gateway engine | through claims; `Gateway` for lifecycle | inline; daemon | reserve, commit revision, applied acknowledgement | release |
 | Gateway | gateway engine | `Gateway(instance)` | daemon lifecycle run | bind, publish | stop |
-| Store (vault, bundles, graph, deps) | owning lane | `Store(name)` | inline | replace commits | restore previous generation where declared |
+| Store (vault, bundles, graph) | owning lane | `Store(name)` | inline | replace commits | restore previous generation where declared |
 | Delivery (release, state, deploy) | owning lane | `Task` or `Store` | inline | checkpoints | `Irreversible` reported; reconcile, never replay |
 
 ## 11. Legacy state

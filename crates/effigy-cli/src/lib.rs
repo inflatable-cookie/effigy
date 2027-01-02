@@ -27,7 +27,6 @@ pub enum Command {
     Bundle(BundleArgs),
     Changelog(ChangelogArgs),
     Fmt(FmtArgs),
-    Deps(DepsArgs),
     Secrets(SecretsArgs),
     Defer(DeferArgs),
     Exec(ExecArgs),
@@ -105,55 +104,6 @@ pub struct FmtArgs {
     pub subcommand: FmtSubcommand,
     pub repo_override: Option<PathBuf>,
     pub output_json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepsArgs {
-    pub subcommand: DepsSubcommand,
-    pub repo_override: Option<PathBuf>,
-    pub output_json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DepsSubcommand {
-    Status {
-        manager: Option<DepsManager>,
-    },
-    Link {
-        manager: DepsManager,
-        library_path: PathBuf,
-        dry_run: bool,
-    },
-    Unlink {
-        manager: DepsManager,
-        library_path: PathBuf,
-        dry_run: bool,
-    },
-    Pin {
-        manager: DepsManager,
-        library_path: PathBuf,
-        dry_run: bool,
-    },
-    Unpin {
-        manager: DepsManager,
-        library_path: PathBuf,
-        dry_run: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DepsManager {
-    Cargo,
-    Bun,
-}
-
-impl DepsManager {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cargo => "cargo",
-            Self::Bun => "bun",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

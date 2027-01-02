@@ -156,7 +156,7 @@ to the **selected task catalog**. Prefix selection from the workspace root
 and cwd-nearest selection inside the child directory load the same catalog
 declarations and vault. Nested generate-hook builtins (`secrets init`,
 `secrets set`) keep that catalog as `--repo`. Other nested builtins whose
-public grammar accepts `--repo` (`tasks`, `deps`, `changelog`, `doctor`,
+public grammar accepts `--repo` (`tasks`, `changelog`, `doctor`,
 `release`, `deploy`, `bundle inspect`) pin the same way so a child catalog
 does not walk up to the workspace root. A stored parsed `--repo` override
 is not a license to append the flag when that would break the subcommand:

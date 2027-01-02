@@ -85,27 +85,6 @@
       "std.process.Command.output": 1,
       "std::fs::remove_file": 1
     },
-    "crates/effigy-deps/src/bun_apply.rs": {
-      "std::fs::remove_file": 2,
-      "std::fs::rename": 2
-    },
-    "crates/effigy-deps/src/bun_owner.rs": {
-      "signal_hook.registration": 1
-    },
-    "crates/effigy-deps/src/cargo_lock_record.rs": {
-      "std::fs::remove_file": 1
-    },
-    "crates/effigy-deps/src/process.rs": {
-      "nix::sys::signal::kill": 5,
-      "std.process.Command.new": 2,
-      "std.process.Command.spawn": 1
-    },
-    "crates/effigy-deps/src/state.rs": {
-      "fs2.FileExt.lock": 2,
-      "std.fs.OpenOptions.write": 4,
-      "std::fs::remove_file": 2,
-      "std::fs::rename": 1
-    },
     "crates/effigy-doctor/src/render/scan_reports.rs": {
       "std::fs::remove_file": 1,
       "std::fs::write": 1
@@ -575,37 +554,6 @@
     "crates/effigy-core/src/worktree_scope.rs": {
       "std::fs::write": 14
     },
-    "crates/effigy-deps/src/bun.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.status": 1,
-      "std::fs::write": 13
-    },
-    "crates/effigy-deps/src/bun_apply/tests.rs": {
-      "std::fs::remove_file": 5,
-      "std::fs::write": 1
-    },
-    "crates/effigy-deps/src/bun_owner.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
-    },
-    "crates/effigy-deps/src/bun_plan.rs": {
-      "std::fs::remove_file": 1,
-      "std::fs::write": 1
-    },
-    "crates/effigy-deps/src/cargo.rs": {
-      "std::fs::write": 1
-    },
-    "crates/effigy-deps/src/cargo_plan.rs": {
-      "std::fs::remove_file": 1,
-      "std::fs::write": 1
-    },
-    "crates/effigy-deps/src/process.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
-    },
-    "crates/effigy-deps/src/state.rs": {
-      "std::fs::write": 7
-    },
     "crates/effigy-doctor/src/health/tests.rs": {
       "std.process.Command.new": 1,
       "std.process.Command.output": 1
@@ -822,10 +770,6 @@
     },
     "src/runner/db_seed.rs": {
       "std::fs::write": 18
-    },
-    "src/runner/deps_command.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
     },
     "src/runner/doctor_ports.rs": {
       "nix::sys::signal::kill": 1,

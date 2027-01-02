@@ -322,7 +322,8 @@ actionable error.
   Longhorn and Underlay.
 - **Keep:**
   - `tasks qa-group`. The planner first proposed cutting it as "replaced by `runs`", but that premise was wrong. Group execution exists only through `tasks qa-group run` (contract 051: a group name isn't a task selector), Longhorn declares 18 groups, and agents ran it 383 times in 60 days. Tom, 2026-10-22, took the planner's recommendation to keep it as it is. Whether groups should become ordinary selectors is a v0.16 question;
-  - `deps`: Tom: "the only way to test them in anger before release in consuming projects";
+  - Local dependency linking was retained for v0.15. Tom superseded that
+    decision on 2 January 2027. See [library development](vision.md);
   - `workspace` and `exec`, the daily entry verbs;
   - trailing `<task> --plan` and `--json` through v0.15, with their note, and removed in v0.16. No released version has shown the note yet.
 - **Keep and fix:**

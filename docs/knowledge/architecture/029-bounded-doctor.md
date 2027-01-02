@@ -15,7 +15,7 @@ catalog-scoped inventory, and a deadline that produces useful partial evidence.
 
 `effigy doctor` is the fast structural tier. It checks manifest preparation,
 composition conflicts, environment tools, task references, draft lifecycle,
-graph-index state, dependency health, and runtime diagnostics. It does not walk
+graph-index state, and runtime diagnostics. It does not walk
 repository content for scan findings and does not execute `health`.
 
 Manifest shape findings come from the production manifest grammar:

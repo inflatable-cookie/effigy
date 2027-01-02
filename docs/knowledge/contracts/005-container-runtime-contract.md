@@ -595,11 +595,12 @@ resolution path. The refusal names the dependency, the installed and resolved
 versions, and the preparation that fixes it: the manager's frozen install and,
 when `[bootstrap].setup` is declared, `effigy bootstrap`. Only proof refuses:
 a lock format this build cannot read (the binary Bun lock, pnpm's and yarn's
-locks), a package in the machine-local `effigy deps link` ledger, and a
-dependency with no installed copy at all are left alone. An install that never
-ran stays the `doctor --deep` missing-install finding rather than a start
-refusal, because a checkout may keep its JavaScript install beside the
-container that runs it.
+locks) and a dependency with no installed copy at all are left alone. When
+the resolved package's own `node_modules` entry is a symlink to a directory
+outside the checkout, Effigy treats it as deliberately linked. Targets inside
+the checkout are still checked, including Bun's isolated install store.
+`doctor --deep` reports missing installs. A checkout may keep its JavaScript
+install beside the container that runs it.
 
 For Bun's text lock, the compared resolution is the one visible to the
 importing package. Bun records a non-hoisted resolution per importer under
