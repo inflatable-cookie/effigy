@@ -276,22 +276,27 @@ stayed ambiguous — parks the sentinel as the verified holder: it publishes
 `.effigy/state/parked/<run>.json` once, re-inventories every 250 ms, and never
 signals. Live members are observed on demand, never cached in the snapshot, so
 an unchanged holder is never rewritten and a failed first publication is
-retried by the same loop (effigy#1054). `effigy run release <run>`
-re-inventories now; only a proved-empty group writes
-`.effigy/state/parked/<run>.release`, which the parked loop honours by dropping
-the gates and recording `released`. Live members are named and nothing is
-signalled. KILL is not the supported path. It settles its
-registered effects and then releases its gate descriptions, and only after that
-release does it record the run's honest outcome (below). The order is
-deliberate: a reader that found both a held foreground gate and a terminal
-record for one run would report conflicting evidence instead of the run, so the
-record follows the release, and a reader that needs the settled result
-(`effigy run stop <run>` or `effigy run release <run>`) observes the release
+retried by the same loop (effigy#1054). `effigy run stop <run>`
+re-inventories a parked run's recorded groups now: when they are proven empty,
+it removes a dead sentinel's stale snapshot directly (even if the stale snapshot
+recorded `pipe_held: true`, since nothing holds custody once the sentinel is
+dead) or writes `.effigy/state/parked/<run>.release`, which the parked loop
+honours by dropping the gates and recording `released`. When a live sentinel
+still has an escaped process holding its watch pipe (or an older Effigy snapshot
+did not record watch-pipe state), plain `effigy run stop <run>` refuses without
+signalling and requires `--abandon-pipe-holders` to let the sentinel drop
+custody without signalling that process. Live members are named and nothing is signalled. KILL is not the
+supported path. It settles its registered effects and then releases its gate
+descriptions, and only after that release does it record the run's honest
+outcome (below). The order is deliberate: a reader that found both a held
+foreground gate and a terminal record for one run would report conflicting
+evidence instead of the run, so the record follows the release, and a reader
+that needs the settled result (`effigy run stop <run>`) observes the release
 first and then waits for the record within its own bounded wait. An observation
 the guard cannot verify is never proof of death, so custody stays held and
-nothing is recorded. `run stop`, a lock-wait timeout and `doctor` name the
-holding run id, task, sentinel or owner PID, checkout path and state, and the
-exact `effigy run release <run>` command when a parked snapshot exists.
+nothing is recorded. `run status`, `run stop`, a lock-wait timeout and `doctor`
+name the holding run id, task, sentinel or owner PID, checkout path and state,
+and the exact `effigy run stop <run>` command when a parked snapshot exists.
 
 Bound checkout admission takes the checkout's one gate spelling: the digest of
 its canonical path. A run's persisted-token scope and that spelling are the same
@@ -1119,10 +1124,10 @@ bounded observations. History never stands in for current state.
 - A non-closed predecessor and a `Closed` predecessor with `Incomplete`
   cleanup both get a settle attempt from the next `begin`. With residue left,
   `begin` refuses `PredecessorUnsettled` and directs the operator to
-  `effigy run acknowledge <RUN_ID>`. `effigy run acknowledge <RUN_ID>` verifies
-  the run is `closed`, `incomplete`, and unacknowledged, re-checks that every
-  recorded owner, supervisor, sentinel, and residue effect PID/group is dead
-  (refusing by PID and signalling nothing if anything is alive), and records
+  `effigy run stop <RUN_ID>`. `effigy run stop <RUN_ID>` verifies the run is
+  `closed`, `incomplete`, and unacknowledged, re-checks that every recorded
+  owner, supervisor, sentinel, and residue effect PID/group is dead (refusing
+  by PID and signalling nothing if anything is alive), and records
   `runs.residue_ack` through the kernel store. With an acknowledgement `begin`
   admits and the residue stays listed. The reader retains support for legacy
   Compose interpolation receipts, including their process identities. The
@@ -1924,7 +1929,7 @@ after `Admitted` whenever a run's custody is non-empty, in either placement.
 | Owner commits `Closed`, sends `Close`, closes the pipe | EOF; exits once every pin closes |
 | Owner dies | EOF; settles through the journal under the gates it already holds. If the journal cannot be written, it stops every process from its held receipts. Then it releases the gates and exits. |
 | Checkout deleted, then the owner dies | The same: open descriptors and held receipts need no path. |
-| Group closure unproved without a journal, or a pin still open after 2 s | Parks with the gates held, as a foreground guard does (`effigy run release`). A group whose number another process now leads is proved empty and is never signalled. |
+| Group closure unproved without a journal, or a pin still open after 2 s | Parks with the gates held, as a foreground guard does (`effigy run stop`, or `--abandon-pipe-holders` if an escaped process still holds the watch pipe). A group whose number another process now leads is proved empty and is never signalled. |
 | Sentinel dies first | Running work is unaffected and the owner still settles, but no new process starts. On later owner death the next gate holder settles. Status names the gap. |
 | Owner stopped (SIGSTOP) | No EOF; nothing happens; the gate stays held. |
 

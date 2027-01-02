@@ -1261,8 +1261,15 @@ fn a_foreground_run_whose_owner_is_gone_offers_its_supported_settlement() {
 
     let root = directory.path().to_path_buf();
     let selector = id.to_string();
-    let stopping =
-        std::thread::spawn(move || stop(&root, &selector, Duration::from_secs(20), false));
+    let stopping = std::thread::spawn(move || {
+        stop(
+            &root,
+            &selector,
+            Duration::from_secs(20),
+            PipePolicy::RefuseEscaped,
+            false,
+        )
+    });
     // The real owner in this fixture can still prove closure. Its interrupted
     // settlement upgrades the parked row before releasing the gate.
     std::thread::sleep(Duration::from_millis(200));
@@ -1417,6 +1424,28 @@ fn checkout_identity(checkout: &Path, run: RunId) -> String {
 }
 
 fn write_parked_snapshot(checkout: &Path, run: &str, task: &str, pgids: Vec<u32>) {
+    write_parked_snapshot_with(
+        checkout,
+        run,
+        task,
+        pgids,
+        std::process::id(),
+        effigy_kernel::ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        Some(false),
+    );
+}
+
+fn write_parked_snapshot_with(
+    checkout: &Path,
+    run: &str,
+    task: &str,
+    pgids: Vec<u32>,
+    sentinel_pid: u32,
+    sentinel_identity: Option<effigy_kernel::ident::ProcessIdentity>,
+    pipe_held: Option<bool>,
+) {
     let root = checkout_effects_root(checkout).expect("checkout journal");
     effigy_kernel::supervise::park::write_snapshot(
         root,
@@ -1424,20 +1453,23 @@ fn write_parked_snapshot(checkout: &Path, run: &str, task: &str, pgids: Vec<u32>
             schema: effigy_kernel::supervise::park::PARKED_SCHEMA.into(),
             run: run.to_owned(),
             task: task.to_owned(),
-            sentinel_pid: std::process::id(),
+            sentinel_pid,
             owner_pid: 1,
             checkout: checkout.display().to_string(),
             pgids,
             state: "parked".into(),
+            sentinel_identity,
+            pipe_held,
         },
     )
     .expect("parked snapshot");
 }
 
-/// `run release` refuses while a named member lives, then succeeds once the
-/// fixture process is gone and a stand-in drops the snapshot.
+/// `run stop` on a parked run refuses while a named member lives (even with
+/// `--abandon-pipe-holders`), then succeeds once the fixture process is gone
+/// and a stand-in drops the snapshot.
 #[test]
-fn run_release_refuses_named_live_members_then_releases_once_gone() {
+fn run_stop_refuses_named_live_members_then_releases_once_gone() {
     use std::os::unix::process::CommandExt;
     let directory = tempfile::tempdir().expect("checkout");
     let mut command = std::process::Command::new("/bin/sleep");
@@ -1455,13 +1487,25 @@ fn run_release_refuses_named_live_members_then_releases_once_gone() {
     let pid = child.id();
     let run = "releasefixture0000000001";
     write_parked_snapshot(directory.path(), run, "validate:release", vec![pid]);
-    let error =
-        release(directory.path(), run, Duration::from_millis(200), false).expect_err("live member");
-    let crate::runner::error::RunnerError::TaskInvocation(detail) = error else {
-        panic!("expected a refusal, got {error:?}");
-    };
-    assert!(detail.contains(&pid.to_string()), "{detail}");
-    assert!(detail.contains("signals nothing"), "{detail}");
+    for policy in [PipePolicy::RefuseEscaped, PipePolicy::AbandonEscaped] {
+        let error = stop(
+            directory.path(),
+            run,
+            Duration::from_millis(200),
+            policy,
+            false,
+        )
+        .expect_err("live member");
+        let crate::runner::error::RunnerError::TaskInvocation(detail) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        assert!(detail.contains(&pid.to_string()), "{detail}");
+        assert!(detail.contains("signals nothing"), "{detail}");
+    }
+    assert!(
+        child.try_wait().expect("poll live group child").is_none(),
+        "run stop must never signal a live parked group member"
+    );
     let _ = child.kill();
     let _ = child.wait();
     let root = directory.path().to_path_buf();
@@ -1469,7 +1513,9 @@ fn run_release_refuses_named_live_members_then_releases_once_gone() {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(5) {
             let state = checkout_effects_root(&root).expect("root");
-            if effigy_kernel::supervise::park::release_requested(state, run) {
+            if effigy_kernel::supervise::park::release_requested(state, run)
+                != effigy_kernel::supervise::park::ReleaseRequest::None
+            {
                 let _ = effigy_kernel::supervise::park::remove_snapshot(state, run);
                 return;
             }
@@ -1477,13 +1523,20 @@ fn run_release_refuses_named_live_members_then_releases_once_gone() {
         }
         panic!("release file never appeared");
     });
-    let text = release(directory.path(), run, Duration::from_secs(5), false).expect("released");
+    let text = stop(
+        directory.path(),
+        run,
+        Duration::from_secs(5),
+        PipePolicy::RefuseEscaped,
+        false,
+    )
+    .expect("released");
     dropping.join().expect("stand-in sentinel");
     assert!(text.contains("released"), "{text}");
     assert!(text.contains("validate:release"), "{text}");
 }
 
-/// `run stop` names the parked holder and the exact release command when the
+/// `run stop` names the parked holder and the exact stop command when the
 /// sentinel has not dropped custody.
 #[test]
 fn run_stop_names_a_parked_holder_when_custody_stays() {
@@ -1508,15 +1561,16 @@ fn run_stop_names_a_parked_holder_when_custody_stays() {
         directory.path(),
         &id.to_string(),
         Duration::from_millis(50),
+        PipePolicy::RefuseEscaped,
         false,
     )
     .expect_err("still held");
     let crate::runner::error::RunnerError::RunControl { detail, .. } = error else {
-        panic!("expected run-control unknown, got {error:?}");
+        panic!("expected run-control pending, got {error:?}");
     };
     assert!(detail.contains("sentinel pid"), "{detail}");
     assert!(
-        detail.contains(&format!("effigy run release {id}")),
+        detail.contains(&format!("effigy run stop {id}")),
         "{detail}"
     );
     assert!(detail.contains("parked-stop"), "{detail}");
@@ -1543,8 +1597,8 @@ fn run_stop_names_a_parked_holder_when_the_owner_is_unverified() {
     })
     .expect("foreground admitted");
     let id = memory.id();
-    // pid 0 is Observed::Unknown, so view.state is `unknown` and stop takes
-    // the state != "interrupted" early return (effigy#1034).
+    // pid 0 is Observed::Unknown, so view.state is `unknown`; `run stop` still
+    // handles the parked snapshot directly without signalling any owner.
     rewrite_holder_pid(directory.path(), id, 0);
     write_parked_snapshot(
         directory.path(),
@@ -1556,19 +1610,17 @@ fn run_stop_names_a_parked_holder_when_the_owner_is_unverified() {
         directory.path(),
         &id.to_string(),
         Duration::from_millis(50),
+        PipePolicy::RefuseEscaped,
         false,
     )
     .expect_err("still held");
     let crate::runner::error::RunnerError::RunControl { detail, .. } = error else {
-        panic!("expected run-control unknown, got {error:?}");
+        panic!("expected run-control pending, got {error:?}");
     };
-    assert!(
-        detail.contains("no longer verified"),
-        "unknown owner must take the early return, not the interrupted wait: {detail}"
-    );
+    assert!(detail.contains("no signal was sent"), "{detail}");
     assert!(detail.contains("sentinel pid"), "{detail}");
     assert!(
-        detail.contains(&format!("effigy run release {id}")),
+        detail.contains(&format!("effigy run stop {id}")),
         "{detail}"
     );
     assert!(detail.contains("parked-unknown"), "{detail}");
@@ -1576,7 +1628,7 @@ fn run_stop_names_a_parked_holder_when_the_owner_is_unverified() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-/// `run status` names the parked holder and `run release` as next.
+/// `run status` names the parked holder and `run stop` as next.
 #[test]
 fn run_status_names_a_parked_holder() {
     let directory = tempfile::tempdir().expect("checkout");
@@ -1605,16 +1657,16 @@ fn run_status_names_a_parked_holder() {
     assert!(text.contains("holder   run"), "{text}");
     assert!(text.contains("sentinel pid"), "{text}");
     assert!(
-        text.contains(&format!("next     effigy run release {id}")),
+        text.contains(&format!("next     effigy run stop {id}")),
         "{text}"
     );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-/// A lock wait against a parked sentinel names the holder and `run release`.
+/// A lock wait against a parked sentinel names the holder and `run stop`.
 #[test]
-fn a_parked_foreground_holder_names_the_release_command() {
+fn a_parked_foreground_holder_names_the_stop_command() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "parked-lock");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
@@ -1650,35 +1702,38 @@ fn a_parked_foreground_holder_names_the_release_command() {
     let remediation = &details.remediation;
     assert!(remediation.contains("sentinel pid"), "{remediation}");
     assert!(
-        remediation.contains(&format!("effigy run release {id}")),
+        remediation.contains(&format!("effigy run stop {id}")),
         "{remediation}"
     );
     assert!(
         details
             .details_json
             .as_deref()
-            .is_some_and(|json| json.contains("release_command")),
+            .is_some_and(|json| json.contains("release_command")
+                && json.contains(&format!("effigy run stop {id}"))),
         "{details:?}"
     );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-fn acknowledge(checkout: &Path, run: &str, json: bool) -> Result<String, RunnerError> {
+fn clear_via_stop(checkout: &Path, run: &str, json: bool) -> Result<String, RunnerError> {
     run_runs(RunsArgs {
         repo_override: Some(checkout.to_path_buf()),
         output_json: json,
-        action: RunsAction::Acknowledge {
+        action: RunsAction::Stop {
             run: run.to_owned(),
+            wait_ms: None,
+            abandon_pipe_holders: false,
         },
     })
 }
 
-/// `effigy run acknowledge <RUN_ID>` refuses while any recorded process PID is
+/// `effigy run stop <RUN_ID>` refuses while any recorded process PID is
 /// alive (without signalling it), surfaces the hint on `run status`, and then
 /// sets `runs.residue_ack` via the kernel store once dead so subsequent runs admit.
 #[test]
-fn run_acknowledge_refuses_live_pid_then_clears_residue_and_reports_json_and_text() {
+fn run_stop_refuses_live_pid_then_clears_residue_and_reports_json_and_text() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "ack-control");
     let request = || TaskRunRequest {
@@ -1730,42 +1785,37 @@ fn run_acknowledge_refuses_live_pid_then_clears_residue_and_reports_json_and_tex
     })
     .expect("run status");
     assert!(
-        status_text.contains(&format!("effigy run acknowledge {id}")),
+        status_text.contains(&format!("effigy run stop {id}")),
         "{status_text}"
     );
 
     let refused =
-        acknowledge(directory.path(), &id.to_string(), false).expect_err("live pid must refuse");
+        clear_via_stop(directory.path(), &id.to_string(), false).expect_err("live pid must refuse");
     let detail = refused.to_string();
     assert!(detail.contains(&live_pid.to_string()), "{detail}");
     assert!(detail.contains("signals nothing"), "{detail}");
+    assert!(
+        live_child.try_wait().expect("poll live child").is_none(),
+        "run stop must not signal a live recorded residue process"
+    );
 
     let _ = live_child.kill();
     let _ = live_child.wait();
 
-    let json_text =
-        acknowledge(directory.path(), &id.to_string(), true).expect("acknowledge json succeeds");
+    let json_text = clear_via_stop(directory.path(), &id.to_string(), true)
+        .expect("stop residue json succeeds");
     let payload: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
     assert_eq!(payload["schema"], "effigy.run.v1");
     assert_eq!(payload["schema_version"], 1);
-    assert_eq!(payload["acknowledged"], true);
-    assert_eq!(payload["run"], id.to_string());
+    assert_eq!(payload["stop"], "cleared-residue");
+    assert_eq!(payload["run"]["run_id"], id.to_string());
     assert!(payload["acknowledged_at_epoch_ms"].as_i64().is_some());
-    assert_eq!(
-        payload["removed_interpolation_files"],
-        serde_json::json!([])
-    );
-    assert_eq!(
-        payload["skipped_interpolation_files"],
-        serde_json::json!([])
-    );
 
+    // A second `run stop` sees the run as already closed (no unacknowledged residue left).
     let again =
-        acknowledge(directory.path(), &id.to_string(), false).expect_err("second ack must refuse");
-    assert!(
-        again.to_string().contains("already acknowledged"),
-        "{again}"
-    );
+        clear_via_stop(directory.path(), &id.to_string(), true).expect("already-closed succeeds");
+    let again_payload: serde_json::Value = serde_json::from_str(&again).expect("valid json");
+    assert_eq!(again_payload["stop"], "already-closed");
 
     let successor = TaskRun::begin(request()).expect("acknowledged run unblocks successor");
     let warnings = successor.close(effigy_kernel::outcome::WorkloadOutcome::Succeeded);
@@ -1876,30 +1926,22 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
 
     let human_id = stage_pending_run("ack-pending-human");
     let human_text =
-        acknowledge(directory.path(), &human_id.to_string(), false).expect("human acknowledge");
-    assert!(human_text.contains("residue acknowledged"), "{human_text}");
+        clear_via_stop(directory.path(), &human_id.to_string(), false).expect("human clear");
+    assert!(human_text.contains("residue cleared"), "{human_text}");
     assert!(human_text.contains("effigy doctor"), "{human_text}");
     assert!(unbound_file.exists());
 
     let json_id = stage_pending_run("ack-pending-json");
     let json_text =
-        acknowledge(directory.path(), &json_id.to_string(), true).expect("json acknowledge");
+        clear_via_stop(directory.path(), &json_id.to_string(), true).expect("json clear");
     let payload: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    let skipped = payload["skipped_interpolation_files"]
-        .as_array()
-        .expect("skipped array");
-    assert_eq!(skipped.len(), 1, "{payload:?}");
-    assert_eq!(
-        payload["removed_interpolation_files"],
-        serde_json::json!([])
-    );
-    assert!(skipped[0]["path"].is_null(), "{payload:?}");
-    assert!(skipped[0]["reason"]
+    assert_eq!(payload["stop"], "cleared-residue");
+    assert!(payload["legacy_interpolation_notice"]
         .as_str()
         .is_some_and(|reason| reason.contains("effigy doctor")));
     assert!(unbound_file.exists());
 
-    // Finding 3: foreground vs terminal-marker refusal wording.
+    // Foreground terminal marker without a parked snapshot refuses `run stop`.
     let fg_target = target(directory.path(), "ack-fg-vs-terminal");
     let fg = TaskRun::begin_foreground(TaskRunRequest {
         target: &fg_target,
@@ -1914,8 +1956,6 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
     })
     .expect("foreground admitted");
     let fg_id = fg.id();
-    let fg_err = acknowledge(directory.path(), &fg_id.to_string(), false).unwrap_err();
-    assert!(fg_err.to_string().contains("foreground run"), "{fg_err}");
 
     let checkout_id = std::fs::read_dir(directory.path().join(".effigy/state/gates"))
         .expect("gate scopes")
@@ -1964,13 +2004,11 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
         },
     )
     .expect("record terminal");
-    let terminal_err = acknowledge(directory.path(), &fg_id.to_string(), false).unwrap_err();
+    let terminal_err = clear_via_stop(directory.path(), &fg_id.to_string(), false).unwrap_err();
     assert!(
-        terminal_err.to_string().contains("terminal marker"),
-        "{terminal_err}"
-    );
-    assert!(
-        !terminal_err.to_string().contains("is a foreground run"),
+        terminal_err
+            .to_string()
+            .contains("foreground terminal record"),
         "{terminal_err}"
     );
 }
@@ -2122,7 +2160,7 @@ fn signalled_foreground_pending_custody_names_a_parked_holder() {
     );
     assert!(detail.contains("sentinel pid"), "{detail}");
     assert!(
-        detail.contains(&format!("effigy run release {id}")),
+        detail.contains(&format!("effigy run stop {id}")),
         "{detail}"
     );
     assert!(!detail.contains("unaffected"), "{detail}");
@@ -2145,7 +2183,7 @@ fn signalled_foreground_pending_custody_names_a_parked_holder() {
     assert!(
         envelope["release_command"]
             .as_str()
-            .is_some_and(|command| command.contains(&id.to_string())),
+            .is_some_and(|command| command == format!("effigy run stop {id}")),
         "{envelope}"
     );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
@@ -2237,6 +2275,7 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
         directory.path(),
         &id.to_string(),
         Duration::from_millis(50),
+        PipePolicy::RefuseEscaped,
         false,
     )
     .expect_err("custody has not released; stop cannot settle the run");
@@ -2260,7 +2299,7 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
     );
     assert!(detail.contains("no parked snapshot was found"), "{detail}");
     assert!(
-        detail.contains(&format!("effigy run release {id}")),
+        detail.contains(&format!("effigy run stop {id}")),
         "{detail}"
     );
     assert!(
@@ -2635,8 +2674,14 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
         "the TERM-ignoring workload survived the owner"
     );
 
-    let error = stop(&root, &id.to_string(), Duration::from_millis(1), false)
-        .expect_err("custody has not released; stop cannot settle the run");
+    let error = stop(
+        &root,
+        &id.to_string(),
+        Duration::from_millis(1),
+        PipePolicy::RefuseEscaped,
+        false,
+    )
+    .expect_err("custody has not released; stop cannot settle the run");
     let RunnerError::RunControl {
         detail,
         details_json,
@@ -2843,8 +2888,15 @@ fn owner_exiting_during_stop_reports_gone_owner_while_custody_is_held() {
 
     let stop_root = root.clone();
     let selector = id.to_string();
-    let stopping =
-        std::thread::spawn(move || stop(&stop_root, &selector, Duration::from_millis(1500), false));
+    let stopping = std::thread::spawn(move || {
+        stop(
+            &stop_root,
+            &selector,
+            Duration::from_millis(1500),
+            PipePolicy::RefuseEscaped,
+            false,
+        )
+    });
     let error = stopping
         .join()
         .expect("stop thread")
@@ -2904,4 +2956,343 @@ fn owner_exiting_during_stop_reports_gone_owner_while_custody_is_held() {
         }
     }
     wait_for_pid_cleared(workload_pid, "the recorded workload pid to clear");
+}
+
+/// A parked run whose recorded process groups are empty but whose watch pipe
+/// is still held by an escaped process must be refused by plain `run stop`,
+/// and released only with `--abandon-pipe-holders` without signalling the
+/// escaped process.
+#[test]
+fn run_stop_escaped_pipe_holder_requires_abandon_flag_and_never_signals() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let run = "escapedpipe0000000000001";
+    let mut escaped = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn escaped holder");
+    write_parked_snapshot_with(
+        directory.path(),
+        run,
+        "validate:escaped",
+        Vec::new(),
+        std::process::id(),
+        effigy_kernel::ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        Some(true),
+    );
+
+    let refused = stop(
+        directory.path(),
+        run,
+        Duration::from_millis(200),
+        PipePolicy::RefuseEscaped,
+        false,
+    )
+    .expect_err("plain run stop must refuse an escaped pipe holder");
+    let detail = refused.to_string();
+    assert!(detail.contains("--abandon-pipe-holders"), "{detail}");
+    assert!(detail.contains("signals nothing"), "{detail}");
+    assert!(
+        escaped.try_wait().expect("poll escaped").is_none(),
+        "plain run stop must never signal the escaped process"
+    );
+
+    // A timed-out `--abandon-pipe-holders` request reports `abandoned_pipe_holders: true`
+    // and keeps the `release_command` JSON key pointing at `effigy run stop <run>`.
+    let pending = stop(
+        directory.path(),
+        run,
+        Duration::from_millis(50),
+        PipePolicy::AbandonEscaped,
+        true,
+    )
+    .expect_err("sentinel has not dropped yet");
+    let RunnerError::RunControl { details_json, .. } = pending else {
+        panic!("expected pending RunControl error, got {pending:?}");
+    };
+    let pending_payload: serde_json::Value =
+        serde_json::from_str(&details_json).expect("valid pending json");
+    assert_eq!(pending_payload["stop"], "pending");
+    assert_eq!(pending_payload["abandoned_pipe_holders"], true);
+    assert_eq!(
+        pending_payload["release_command"],
+        format!("effigy run stop {run}")
+    );
+
+    // Clear the release request from the timed-out call before testing the
+    // completing release so the stand-in sentinel waits for the second call.
+    let state = checkout_effects_root(directory.path()).expect("root");
+    effigy_kernel::supervise::park::remove_snapshot(state, run).expect("reset snapshot");
+    write_parked_snapshot_with(
+        directory.path(),
+        run,
+        "validate:escaped",
+        Vec::new(),
+        std::process::id(),
+        effigy_kernel::ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        Some(true),
+    );
+
+    let root = directory.path().to_path_buf();
+    let dropping = std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            let state = checkout_effects_root(&root).expect("root");
+            if effigy_kernel::supervise::park::release_requested(state, run)
+                == effigy_kernel::supervise::park::ReleaseRequest::AbandonPipeHolders
+            {
+                let _ = effigy_kernel::supervise::park::remove_snapshot(state, run);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("abandon release file never appeared");
+    });
+
+    let json = stop(
+        directory.path(),
+        run,
+        Duration::from_secs(5),
+        PipePolicy::AbandonEscaped,
+        true,
+    )
+    .expect("abandon-pipe-holders releases parked sentinel");
+    dropping.join().expect("stand-in sentinel");
+    let payload: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(payload["stop"], "released-parked");
+    assert_eq!(payload["abandoned_pipe_holders"], true);
+    assert!(
+        escaped
+            .try_wait()
+            .expect("poll escaped after abandon")
+            .is_none(),
+        "--abandon-pipe-holders must never signal the escaped process"
+    );
+    let _ = escaped.kill();
+    let _ = escaped.wait();
+}
+
+/// A parked run whose sentinel process has already exited (and whose recorded
+/// groups are empty) is cleared immediately by plain `run stop`.
+#[test]
+fn run_stop_clears_dead_parked_sentinel_snapshot_without_waiting() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let run = "deadsentinel000000000001";
+    let mut dead = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn dead sentinel stand-in");
+    let dead_pid = dead.id();
+    let dead_identity = effigy_kernel::ident::process_identity(dead_pid)
+        .verified()
+        .cloned()
+        .expect("dead sentinel identity");
+    let _ = dead.kill();
+    let _ = dead.wait();
+
+    write_parked_snapshot_with(
+        directory.path(),
+        run,
+        "validate:dead-sentinel",
+        Vec::new(),
+        dead_pid,
+        Some(dead_identity),
+        Some(true),
+    );
+
+    let json = stop(
+        directory.path(),
+        run,
+        Duration::from_millis(200),
+        PipePolicy::RefuseEscaped,
+        true,
+    )
+    .expect("plain run stop clears dead sentinel");
+    let payload: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(payload["stop"], "cleared-dead-sentinel");
+    assert!(
+        parked_holder(directory.path(), run).is_none(),
+        "stale parked snapshot must be removed"
+    );
+}
+
+/// A recycled PID (a live process now occupying the old PID with a different
+/// start identity) is proven dead for both parked sentinels and closed
+/// incomplete residue, and is never signalled.
+#[test]
+fn run_stop_handles_recycled_pid_in_parked_sentinel_and_residue_without_signalling() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let mut live_reuser = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn live reuser");
+    let reuser_pid = live_reuser.id();
+    let actual = effigy_kernel::ident::process_identity(reuser_pid)
+        .verified()
+        .cloned()
+        .expect("reuser identity");
+    let mut recycled_identity = actual.clone();
+    recycled_identity.start = match actual.start {
+        effigy_kernel::ident::ProcessStartIdentity::MacOs {
+            seconds,
+            microseconds,
+        } => effigy_kernel::ident::ProcessStartIdentity::MacOs {
+            seconds: seconds.saturating_sub(1),
+            microseconds,
+        },
+        effigy_kernel::ident::ProcessStartIdentity::LinuxTicks(ticks) => {
+            effigy_kernel::ident::ProcessStartIdentity::LinuxTicks(ticks.saturating_sub(1))
+        }
+    };
+    assert_ne!(recycled_identity, actual);
+
+    // 1. Parked sentinel whose PID was recycled to `live_reuser`.
+    let parked_run = "recycledparked0000000001";
+    write_parked_snapshot_with(
+        directory.path(),
+        parked_run,
+        "validate:recycled-parked",
+        Vec::new(),
+        reuser_pid,
+        Some(recycled_identity.clone()),
+        Some(true),
+    );
+    let parked_json = stop(
+        directory.path(),
+        parked_run,
+        Duration::from_millis(200),
+        PipePolicy::RefuseEscaped,
+        true,
+    )
+    .expect("recycled sentinel PID is proven dead");
+    let parked_payload: serde_json::Value = serde_json::from_str(&parked_json).expect("json");
+    assert_eq!(parked_payload["stop"], "cleared-dead-sentinel");
+    assert!(
+        live_reuser.try_wait().expect("poll reuser").is_none(),
+        "recycled PID must never be signalled"
+    );
+
+    // 2. Closed + incomplete residue whose recorded sentinel PID was recycled.
+    let tgt = target(directory.path(), "recycled-residue");
+    let run = TaskRun::begin(TaskRunRequest {
+        target: &tgt,
+        lock_wait_ms: 0,
+        custody: true,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("run admitted");
+    let id = run.id();
+    let warnings = run.close(effigy_kernel::outcome::WorkloadOutcome::Succeeded);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let state_root = checkout_effects_root(directory.path()).expect("effects root");
+    {
+        let conn =
+            rusqlite::Connection::open(state_root.path().join(effigy_kernel::store::DB_NAME))
+                .expect("open db");
+        conn.execute(
+            "UPDATE runs SET phase='closed', cleanup_outcome='incomplete', residue_ack=NULL, \
+             owner_identity=NULL, supervisor_identity=NULL, sentinel_identity=?2 WHERE run_id=?1",
+            rusqlite::params![
+                id.to_string(),
+                serde_json::to_string(&recycled_identity).unwrap()
+            ],
+        )
+        .expect("stage recycled residue");
+    }
+    let residue_json =
+        clear_via_stop(directory.path(), &id.to_string(), true).expect("recycled residue clears");
+    let residue_payload: serde_json::Value = serde_json::from_str(&residue_json).expect("json");
+    assert_eq!(residue_payload["stop"], "cleared-residue");
+    assert!(
+        live_reuser
+            .try_wait()
+            .expect("poll reuser after residue")
+            .is_none(),
+        "recycled PID must never be signalled when clearing residue"
+    );
+    let _ = live_reuser.kill();
+    let _ = live_reuser.wait();
+}
+
+/// A parked snapshot written by an older Effigy version (no `sentinel_identity`
+/// or `pipe_held` fields) cannot prove its watch pipe is closed while its
+/// sentinel PID is still live, so plain `run stop` refuses and
+/// `--abandon-pipe-holders` writes the legacy `<run>.release` file the older
+/// sentinel polls.
+#[test]
+fn run_stop_clears_parked_run_from_older_version_only_with_abandon_flag_when_live() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("checkout");
+    let run = "olderversion000000000001";
+    let state_root = checkout_effects_root(directory.path()).expect("effects root");
+    let parked_dir = state_root.path().join("parked");
+    std::fs::create_dir_all(&parked_dir).expect("parked dir");
+    std::fs::set_permissions(&parked_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("private parked dir");
+    // Exact pre-change JSON schema with no `sentinel_identity` or `pipe_held`.
+    let legacy_json = serde_json::json!({
+        "schema": effigy_kernel::supervise::park::PARKED_SCHEMA,
+        "run": run,
+        "task": "validate:legacy",
+        "sentinel_pid": std::process::id(),
+        "owner_pid": 1,
+        "checkout": directory.path().display().to_string(),
+        "pgids": [],
+        "state": "parked",
+    });
+    let snapshot_file = parked_dir.join(format!("{run}.json"));
+    std::fs::write(&snapshot_file, serde_json::to_vec(&legacy_json).unwrap())
+        .expect("write legacy snapshot");
+    std::fs::set_permissions(&snapshot_file, std::fs::Permissions::from_mode(0o600))
+        .expect("private legacy snapshot");
+
+    let refused = stop(
+        directory.path(),
+        run,
+        Duration::from_millis(200),
+        PipePolicy::RefuseEscaped,
+        false,
+    )
+    .expect_err("plain run stop must not silently abandon an older parked sentinel");
+    let detail = refused.to_string();
+    assert!(detail.contains("older Effigy version"), "{detail}");
+    assert!(detail.contains("--abandon-pipe-holders"), "{detail}");
+
+    // Older sentinel polls only for the existence of `<run>.release`.
+    let release_path = parked_dir.join(format!("{run}.release"));
+    let snapshot_path = parked_dir.join(format!("{run}.json"));
+    let dropping = std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if release_path.exists() {
+                let _ = std::fs::remove_file(&snapshot_path);
+                let _ = std::fs::remove_file(&release_path);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("legacy release file never appeared");
+    });
+
+    let json = stop(
+        directory.path(),
+        run,
+        Duration::from_secs(5),
+        PipePolicy::AbandonEscaped,
+        true,
+    )
+    .expect("older parked run clears with --abandon-pipe-holders");
+    dropping.join().expect("stand-in older sentinel");
+    let payload: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(payload["stop"], "released-parked");
+    assert_eq!(payload["abandoned_pipe_holders"], true);
 }

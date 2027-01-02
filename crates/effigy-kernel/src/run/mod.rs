@@ -2,7 +2,7 @@
 //!
 //! Engines supply effect observations and idempotent undo. A `Run` is the only
 //! writer of its journal; dropping it releases liveness, never claims cleanup.
-mod acknowledge;
+pub(crate) mod acknowledge;
 mod aliases;
 pub use acknowledge::{acknowledge_residue, AcknowledgeOutcome};
 mod attachments;
@@ -261,7 +261,7 @@ impl std::fmt::Display for RunError {
         if let Self::PredecessorUnsettled { run, effects } = self {
             return write!(
                 f,
-                "the run was refused: run {run} has {} effect(s) still unsettled; inspect it with `effigy run status {run}`, and once its processes are gone, clear the residue with `effigy run acknowledge {run}`",
+                "the run was refused: run {run} has {} effect(s) still unsettled; inspect it with `effigy run status {run}`, and once its processes are gone, clear the residue with `effigy run stop {run}`",
                 effects.len()
             );
         }

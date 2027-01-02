@@ -756,14 +756,14 @@ pub enum RunsAction {
         stdout_offset: u64,
         stderr_offset: u64,
     },
-    /// `effigy run stop <run> [--wait-ms N]`: the kernel stop path.
-    Stop { run: String, wait_ms: Option<u64> },
-    /// `effigy run release <run> [--wait-ms N]`: drop a parked sentinel after
-    /// proving its process group is empty. Never signals task processes.
-    Release { run: String, wait_ms: Option<u64> },
-    /// `effigy run acknowledge <run>`: acknowledge verified-dead `closed` +
-    /// `incomplete` residue so subsequent runs on that owner can proceed.
-    Acknowledge { run: String },
+    /// `effigy run stop <run> [--wait-ms N] [--abandon-pipe-holders]`: stop a
+    /// live run, release a parked sentinel, or clear verified-dead `closed` +
+    /// `incomplete` residue.
+    Stop {
+        run: String,
+        wait_ms: Option<u64>,
+        abandon_pipe_holders: bool,
+    },
 }
 
 /// Bounded QA-group surfaces under `effigy tasks` (contract 051).

@@ -217,7 +217,7 @@ Payload examples guide: `026-json-payload-examples.md`
 - `effigy.container.retire-dead.v1` (`container retire --dead --json`)
 - `effigy.container-partial-activation.v2` (detached `container up` failure details)
 - `effigy.runs.v1` (`runs --json`)
-- `effigy.run.v1` (`run status|stop|release|acknowledge --json`)
+- `effigy.run.v1` (`run status|stop --json`)
 - `effigy.run.logs.v1` (`run logs --json`)
 - `effigy.admission.v1` (error details when a heavy run is not admitted)
 - `effigy.admission-request.v1` (the `EFFIGY_ADMISSION_REQUEST` hook input)

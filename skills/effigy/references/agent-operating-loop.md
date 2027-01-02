@@ -108,5 +108,7 @@ effigy --version
 
 Heavy selectors wait only for an `EFFIGY_ADMISSION_HOOK` the launcher sets;
 `effigy run status|logs|stop <key>` controls a run started with
-`--run-id <key>`. Existing agent contexts may still
+`--run-id <key>`, and `effigy run stop <key>` also clears parked sentinels and
+verified-dead residue (use `--abandon-pipe-holders` only to abandon an escaped
+pipe holder without signalling it). Existing agent contexts may still
 hold older skill instructions after the files are refreshed.

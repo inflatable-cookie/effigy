@@ -521,7 +521,7 @@ impl std::fmt::Display for EnvError {
             ),
             Self::Unsettled { run, effects } => write!(
                 f,
-                "the environment's previous transition (run {run}) left {effects} unresolved effect(s) from incomplete cleanup; inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run acknowledge {run}`"
+                "the environment's previous transition (run {run}) left {effects} unresolved effect(s) from incomplete cleanup; inspect with `effigy run status {run}`, verify its processes are gone, then run `effigy run stop {run}`"
             ),
             Self::Backend(error) => write!(f, "{error}"),
             Self::Invalid(message) => f.write_str(message),
