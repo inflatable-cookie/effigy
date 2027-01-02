@@ -175,21 +175,6 @@ fn managed_volume_names(policy: &crate::EffectiveContainerPolicy) -> Vec<String>
         .collect()
 }
 
-fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let dest = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_all(&path, &dest)?;
-        } else {
-            std::fs::copy(&path, &dest)?;
-        }
-    }
-    Ok(())
-}
-
 fn load_prepared_policy(
     root: &Path,
     name: Option<&str>,

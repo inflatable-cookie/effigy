@@ -487,15 +487,14 @@ fn read_json<T: for<'de> Deserialize<'de>>(
 #[cfg(all(test, feature = "fault-injection"))]
 mod tests {
     use super::*;
-    use crate::ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext, Placement};
+    use crate::ctx::{EffectClass, Limits};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    use std::time::Instant;
 
     fn context() -> crate::ctx::EffectContext {
-        OperationContext::new(
-            Deadline::At(Instant::now() + Duration::from_secs(30)),
-            CancelToken::default(),
+        crate::fixture::effects(
+            EffectClass::Mutate,
+            Duration::from_secs(30),
             Limits {
                 capture_tail: 4096,
                 log_rotate: 4096,
@@ -504,11 +503,7 @@ mod tests {
                 queue_bytes: 4096,
                 probe_concurrency: 1,
             },
-            EffectClass::Mutate,
-            Placement::Host,
         )
-        .effects()
-        .unwrap()
     }
 
     fn setsid_sleep() -> std::process::Child {

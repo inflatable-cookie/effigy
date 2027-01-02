@@ -62,6 +62,61 @@ fn workspace_target_dir() -> Option<PathBuf> {
     Some(root.join("target"))
 }
 
+/// A Host-placed operation context. Each suite names its own deadline and
+/// limits: they differ on purpose, so no default is chosen here.
+pub(crate) fn operation(
+    class: crate::ctx::EffectClass,
+    deadline: std::time::Duration,
+    limits: crate::ctx::Limits,
+) -> crate::ctx::OperationContext {
+    crate::ctx::OperationContext::new(
+        crate::ctx::Deadline::At(std::time::Instant::now() + deadline),
+        crate::ctx::CancelToken::default(),
+        limits,
+        class,
+        crate::ctx::Placement::Host,
+    )
+}
+
+pub(crate) fn effects(
+    class: crate::ctx::EffectClass,
+    deadline: std::time::Duration,
+    limits: crate::ctx::Limits,
+) -> crate::ctx::EffectContext {
+    operation(class, deadline, limits)
+        .effects()
+        .expect("effect context")
+}
+
+#[cfg(feature = "fault-injection")]
+pub(crate) fn observe(
+    deadline: std::time::Duration,
+    limits: crate::ctx::Limits,
+) -> crate::ctx::ObserveContext {
+    operation(crate::ctx::EffectClass::Observe, deadline, limits)
+        .observe()
+        .expect("observe context")
+}
+
+/// The limits most unit suites use; a suite that needs other bounds passes its
+/// own `Limits` instead.
+pub(crate) fn limits() -> crate::ctx::Limits {
+    crate::ctx::Limits {
+        capture_tail: 1024,
+        log_rotate: 4096,
+        log_keep: 2,
+        line_max: 512,
+        queue_bytes: 2048,
+        probe_concurrency: 2,
+    }
+}
+
+/// The `recover` follow-up every recovery unit test hands a run.
+pub(crate) fn next() -> crate::outcome::Invocation {
+    crate::outcome::Invocation::validated(vec!["recover".into()], |args| args == ["recover"])
+        .expect("recover invocation")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

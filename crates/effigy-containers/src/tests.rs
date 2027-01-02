@@ -16,6 +16,21 @@ mod data_from;
 mod policies;
 mod volumes_reports;
 
+pub(super) fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let dest = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &dest)?;
+        } else {
+            std::fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn temp_repo(name: &str) -> PathBuf {
     effigy_test_support::Fixture::process_lifetime(&format!("effigy-containers-{name}-"))
         .expect("fixture directory")

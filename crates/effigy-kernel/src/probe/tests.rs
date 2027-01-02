@@ -4,9 +4,8 @@ use crate::observe::Observed;
 use std::time::{Duration, Instant};
 
 fn cx(budget: Duration) -> ObserveContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + budget),
-        CancelToken::default(),
+    crate::fixture::observe(
+        budget,
         Limits {
             capture_tail: 4096,
             line_max: 4096,
@@ -15,11 +14,7 @@ fn cx(budget: Duration) -> ObserveContext {
             queue_bytes: 4096,
             probe_concurrency: 2,
         },
-        EffectClass::Observe,
-        Placement::Host,
     )
-    .observe()
-    .unwrap()
 }
 #[test]
 fn probe_unknown_injection_and_fault_points_make_no_transport_or_process_call() {

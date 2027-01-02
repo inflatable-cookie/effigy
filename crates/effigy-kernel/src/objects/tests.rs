@@ -8,22 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) fn context(class: EffectClass) -> EffectContext {
-    OperationContext::new(
-        Deadline::At(Instant::now() + Duration::from_secs(60)),
-        CancelToken::default(),
-        Limits {
-            capture_tail: 1024,
-            log_rotate: 4096,
-            log_keep: 2,
-            line_max: 512,
-            queue_bytes: 2048,
-            probe_concurrency: 2,
-        },
-        class,
-        Placement::Host,
-    )
-    .effects()
-    .unwrap()
+    crate::fixture::effects(class, Duration::from_secs(60), crate::fixture::limits())
 }
 pub(crate) fn observe() -> ObserveContext {
     context(EffectClass::Mutate).operation().observe().unwrap()

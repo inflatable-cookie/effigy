@@ -13,6 +13,8 @@ mod input;
 mod key_command;
 mod key_insert;
 mod options;
+#[cfg(test)]
+mod output_fixture;
 mod process;
 use key_command::{handle_command_key, handle_pre_dispatch_key, handle_shell_shortcuts};
 use key_insert::handle_insert_key;
