@@ -3517,6 +3517,7 @@ fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running
     )
     .unwrap();
     let pid = child.identity().identity.pid;
+    let child_identity = child.identity().identity.clone();
     let _reset = Reset;
     fault::arm_point(Point::CaptureWrite, Fault::Enospc);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -3527,6 +3528,22 @@ fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running
     }
     assert!(fault::fired());
     fault::arm(None);
+    // The child is still running when ENOSPC poisons output; the supervisor's
+    // `stop_reason` / `wait_and_stop_plain_child` (tested in `supervision.rs`)
+    // stops it on `output.is_failed()`.
+    assert!(matches!(
+        crate::ident::process_identity(pid),
+        Observed::Verified(found, _) if found == child_identity
+    ));
+    let capture_state = output.capture_state();
+    assert!(
+        matches!(
+            &capture_state,
+            CaptureState::Truncated(reason)
+                if reason.contains("No space left on device") || reason.contains("ENOSPC")
+        ),
+        "{capture_state:?}"
+    );
     let report = child.stop(&cleanup());
     assert!(
         matches!(report.group, Observed::Verified(..) | Observed::Absent(_)),
@@ -3540,7 +3557,7 @@ fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running
     assert!(
         !matches!(
             crate::ident::process_identity(pid),
-            Observed::Verified(found, _) if found == child.identity().identity
+            Observed::Verified(found, _) if found == child_identity
         ),
         "child process {pid} must not remain running after ENOSPC"
     );
@@ -3708,11 +3725,10 @@ fn managed_standard_capture_keeps_merged_order_styles_and_complete_utf8_reads() 
 }
 
 /// One drain commits at most one bounded window per stream, not one append
-/// per read (effigy#558): a full pipe used to pay the append-and-provenance
-/// dance up to sixteen times per drain, which made a capture burst slower
-/// than its observer's committed-extent bound under shared I/O load. The
-/// fault hook counts durable appends (one `CaptureSync` per commit); fake
-/// pipes keep read counts, arrival order and the final bytes deterministic.
+/// per read (effigy#558): a full pipe keeps its per-turn read bound and exact
+/// released-byte order without exceeding the styled window a pane matches. The
+/// fault hook counts `CaptureWrite` crossings; fake pipes keep read counts,
+/// arrival order and the final bytes deterministic.
 #[cfg(feature = "fault-injection")]
 #[test]
 fn a_full_drain_commits_one_window_per_stream() {
