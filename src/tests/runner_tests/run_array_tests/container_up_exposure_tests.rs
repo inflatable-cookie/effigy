@@ -18,6 +18,7 @@
 //! no route, and a retry after the listener recovers publishes its own route
 //! without duplicating the container route.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
@@ -262,6 +263,10 @@ struct ExposureFixture {
     _temp: effigy_test_support::Fixture,
     root: PathBuf,
     container_host_port: u16,
+    /// Held loopback reservations for the container port and each declared
+    /// listener, outside the OS ephemeral range, released only at handoff to
+    /// `up()`.
+    port_reservations: RefCell<BTreeMap<String, TcpListener>>,
     state: PathBuf,
     /// The declared declaration in order: name, route domain, bind port, and
     /// the observation budget. A rewrite re-renders the manifest from it, so a
@@ -386,7 +391,12 @@ impl ExposureFixture {
         effigy_core::worktree_scope::prepare_checkout_token(&repo)
             .expect("checkout runtime identity");
 
-        let container_host_port = free_loopback_port();
+        let container_port_guard =
+            fixture_listener_socket(&format!("exposure:{label}:container:{}", root.display()));
+        let container_host_port = container_port_guard
+            .local_addr()
+            .expect("reserved container host port")
+            .port();
         std::fs::write(
             repo.join("docker-compose.yml"),
             format!(
@@ -397,16 +407,28 @@ impl ExposureFixture {
 
         std::fs::create_dir_all(repo.join("scripts")).expect("mkdir scripts");
         let mut declared = Vec::new();
+        let mut port_reservations = BTreeMap::new();
+        port_reservations.insert("__container__".to_owned(), container_port_guard);
         for listener in listeners {
             std::fs::write(
                 repo.join(format!("scripts/{}.py", listener.name)),
                 fixture_child_source(listener.child),
             )
             .expect("write listener child");
+            let reservation = fixture_listener_socket(&format!(
+                "exposure:{label}:{}:{}",
+                listener.name,
+                root.display()
+            ));
+            let port = reservation
+                .local_addr()
+                .expect("reserved listener port")
+                .port();
+            port_reservations.insert(listener.name.to_owned(), reservation);
             declared.push((
                 listener.name.to_owned(),
                 listener.domain.to_owned(),
-                free_loopback_port(),
+                port,
                 "/health".to_owned(),
             ));
         }
@@ -471,6 +493,7 @@ impl ExposureFixture {
             _temp: temp,
             root,
             container_host_port,
+            port_reservations: RefCell::new(port_reservations),
             state,
             declared,
             depends_on,
@@ -484,8 +507,20 @@ impl ExposureFixture {
         self.root.join("checkout")
     }
 
+    /// Hand a listener's held port reservation to the caller so it stays bound
+    /// across `up()` (used to prove port-collision refusal without a race).
+    fn take_port_reservation(&self, name: &str) -> TcpListener {
+        self.port_reservations
+            .borrow_mut()
+            .remove(name)
+            .unwrap_or_else(|| panic!("no held port reservation for `{name}`"))
+    }
+
     /// Run `container up --detach` exactly as the command plane does.
     fn up(&self, output_json: bool) -> Result<String, crate::runner::error::RunnerError> {
+        // Release the fixture's own port reservations right at handoff so no
+        // parallel test could steal them during setup.
+        self.port_reservations.borrow_mut().clear();
         run_container_command(ContainerArgs {
             subcommand: ContainerSubcommand::Up {
                 name: Some("e2e".to_owned()),
@@ -665,12 +700,21 @@ fn fixture_process_exited(pid: u32) -> bool {
     )
 }
 
-fn free_loopback_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("reserve a loopback port")
-        .local_addr()
-        .expect("reserved address")
-        .port()
+/// Reserve a loopback port outside the OS client ephemeral range and outside
+/// the `gateway_private` range (20000..24000), returning the bound socket so
+/// the caller holds the port until handoff (effigy#1500, effigy#1508).
+fn fixture_listener_socket(seed: &str) -> TcpListener {
+    let start = seed.bytes().fold(0u32, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+    });
+    for offset in 0..4_000 {
+        let port = 24_000 + (start.wrapping_add(offset) % 4_000);
+        let port = u16::try_from(port).expect("fixture listener port");
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            return listener;
+        }
+    }
+    panic!("no free fixture listener port outside the ephemeral range");
 }
 
 fn one_listener(child: &'static str) -> [FixtureListener; 1] {
@@ -863,10 +907,7 @@ fn detached_up_settles_retrying_failures_before_detaching_healthy_listeners() {
             manifest.replace("restart = \"never\"", "restart = \"on-failure\""),
         )
         .expect("declare retrying listeners");
-        let foreign = collision.then(|| {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, fixture.declared[0].2))
-                .expect("foreign listener on the declared port")
-        });
+        let foreign = collision.then(|| fixture.take_port_reservation("front"));
         let started = Instant::now();
         let error = fixture.up(true).expect_err("front is withheld");
         assert!(
@@ -1305,9 +1346,13 @@ fn detached_up_redacts_fully_captured_boundary_values_on_all_surfaces() {
     let json = error.json_error_details().expect("JSON details");
     let progress = take_listener_progress();
     let document: serde_json::Value = serde_json::from_str(json).expect("JSON failure envelope");
+    assert_eq!(
+        document["withheld_routes"][0]["observed_status"], 500,
+        "expected readiness 500 refusal, not a pre-child failure: {document}"
+    );
     let captured_tail = document["withheld_routes"][0]["output_tail"]
         .as_str()
-        .expect("JSON carries the final captured listener tail");
+        .unwrap_or_else(|| panic!("JSON carries the final captured listener tail: {document}"));
     assert!(json.contains("EFFIGY_TOKEN=<redacted>"), "{json}");
     assert!(
         captured_tail.contains("EFFIGY_TOKEN=<redacted>"),
@@ -1327,6 +1372,53 @@ fn detached_up_redacts_fully_captured_boundary_values_on_all_surfaces() {
             "raw secret on {surface}: {value}"
         );
     }
+    fixture.down();
+}
+
+/// A listener that writes its diagnostic output only when answering the 500
+/// readiness probe still has that output drained into both `detail` and
+/// `output_tail` before Effigy reports the refusal.
+#[test]
+fn detached_up_drains_listener_output_written_during_the_refusing_probe() {
+    const HANDLER_OUTPUT_REFUSING: &str = r#"
+import http.server, os
+host, port = os.environ["EFFIGY_MANAGED_HOST_LISTENER_BIND"].rsplit(":", 1)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        print("handler: refusal detail", flush=True)
+        print("DB_PASSWORD=hunter2", flush=True)
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *args): pass
+http.server.HTTPServer((host, int(port)), Handler).serve_forever()
+"#;
+    let fixture =
+        ExposureFixture::new("handler-output", &one_listener(HANDLER_OUTPUT_REFUSING), 30);
+    let error = fixture
+        .up(true)
+        .expect_err("listener refuses readiness with 500");
+    let json = error.json_error_details().expect("JSON details");
+    let document: serde_json::Value = serde_json::from_str(json).expect("JSON failure envelope");
+    assert_eq!(
+        document["withheld_routes"][0]["observed_status"], 500,
+        "{document}"
+    );
+    let detail = document["withheld_routes"][0]["detail"]
+        .as_str()
+        .expect("detail");
+    let tail = document["withheld_routes"][0]["output_tail"]
+        .as_str()
+        .unwrap_or_else(|| panic!("output_tail missing: {document}"));
+    assert!(
+        detail.contains("handler: refusal detail") && detail.contains("DB_PASSWORD=<redacted>"),
+        "listener failure detail missed output written during the 500 probe: {document}"
+    );
+    assert!(
+        tail.contains("handler: refusal detail") && tail.contains("DB_PASSWORD=<redacted>"),
+        "output_tail missed output written during the 500 probe: {document}"
+    );
+    assert!(!json.contains("hunter2"), "secret leaked: {json}");
     fixture.down();
 }
 
