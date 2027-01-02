@@ -4,8 +4,6 @@ mod bootstrap_option_tests;
 mod deps_option_tests;
 #[path = "lib_tests_parse_tests/doctor_and_tasks_option_tests.rs"]
 mod doctor_and_tasks_option_tests;
-#[path = "lib_tests_parse_tests/gateway_option_tests.rs"]
-mod gateway_option_tests;
 #[path = "lib_tests_parse_tests/qa_group_option_tests.rs"]
 mod qa_group_option_tests;
 #[path = "lib_tests_parse_tests/refusal_command_tests.rs"]

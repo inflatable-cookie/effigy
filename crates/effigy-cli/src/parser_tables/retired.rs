@@ -154,6 +154,14 @@ fn retired_spellings_refuse_with_actionable_messages() {
         (&["release", "verify-install"], &["retired in v0.15", "release:verify:install"]),
         (&["release", "evidence"], &["retired in v0.15", "release receipt"]),
         (&["release", "simulate"], &["retired", "effigy release --plan"]),
+        // gateway repair & listener-handoff
+        (&["gateway", "repair"], &["retired in v0.15", "reclaimed automatically"]),
+        (&["gateway", "repair", "--yes"], &["retired in v0.15", "reclaimed automatically"]),
+        (&["gateway", "repair", "--owner-checkout", "/worktrees/deleted"], &["retired in v0.15", "reclaimed automatically"]),
+        (&["gateway", "repair", "--yes", "--expect-plan", "abc123"], &["retired in v0.15", "reclaimed automatically"]),
+        (&["gateway", "setup-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
+        (&["gateway", "listener-handoff-status"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
+        (&["gateway", "remove-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
     ];
     super::assert_err_contains(cases);
 }
