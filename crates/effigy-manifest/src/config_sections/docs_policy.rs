@@ -6,8 +6,10 @@ use crate::ManifestError;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyConfig {
+    /// Repository-owned docs indexes an agent reads first.
     #[serde(default)]
     pub indexes: BTreeMap<String, ManifestDocsPolicyIndexConfig>,
+    /// Next-action policy tables.
     #[serde(default)]
     pub next_actions: BTreeMap<String, ManifestDocsPolicyNextActionConfig>,
     /// Retired in v0.16 (delivery D1): the repository-defined documentation
@@ -33,10 +35,14 @@ impl ManifestDocsPolicyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyIndexConfig {
+    /// Repository-owned docs index an agent reads first.
     pub file: String,
+    /// Directory the index routes over.
     pub dir: String,
+    /// Optional heading in the index file that lists the routed entries.
     #[serde(default)]
     pub section: Option<String>,
+    /// Optional repository-relative paths excluded from the index.
     #[serde(default)]
     pub exclude: Vec<String>,
 }
@@ -44,8 +50,11 @@ pub struct ManifestDocsPolicyIndexConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyNextActionConfig {
+    /// Docs index validated by this next-action policy.
     pub index: String,
+    /// Heading under which next actions are listed.
     pub heading: String,
+    /// File listing allowed next-action targets.
     pub allowlist_file: String,
 }
 

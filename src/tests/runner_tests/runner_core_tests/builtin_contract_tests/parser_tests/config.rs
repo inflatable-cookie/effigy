@@ -8,30 +8,15 @@ use crate::runner::tests::prelude::{
 fn builtin_config_parser_contracts_are_stable() {
     let task = parser_task();
 
-    let parsed = parse_config_contract_request(
-        &task,
-        &string_args(&[
-            "--schema",
-            "--minimal",
-            "--target",
-            "test",
-            "--runner",
-            "nextest",
-            "--json",
-        ]),
-    )
-    .expect("config parse");
+    let parsed = parse_config_contract_request(&task, &string_args(&["--schema", "--json"]))
+        .expect("config parse");
     assert_eq!(
         parsed,
         ConfigParseContract {
             inspect: false,
             inspect_path: None,
             schema: true,
-            minimal: true,
             output_json: true,
-            target: Some("test"),
-            bundle: None,
-            runner: Some("cargo-nextest"),
             user_inspect: false,
             user_path: false,
             user_get: None,
@@ -51,11 +36,7 @@ fn builtin_config_parser_contracts_are_stable() {
             inspect: false,
             inspect_path: None,
             schema: false,
-            minimal: false,
             output_json: false,
-            target: None,
-            bundle: None,
-            runner: None,
             user_inspect: false,
             user_path: false,
             user_get: None,
@@ -79,11 +60,7 @@ fn builtin_config_parser_contracts_are_stable() {
             inspect: true,
             inspect_path: Some("docs_policy.indexes.topic".to_owned()),
             schema: false,
-            minimal: false,
             output_json: true,
-            target: None,
-            bundle: None,
-            runner: None,
             user_inspect: false,
             user_path: false,
             user_get: None,
@@ -104,11 +81,7 @@ fn builtin_config_parser_contracts_are_stable() {
             inspect: false,
             inspect_path: None,
             schema: false,
-            minimal: false,
             output_json: true,
-            target: None,
-            bundle: None,
-            runner: None,
             user_inspect: true,
             user_path: false,
             user_get: None,
@@ -132,11 +105,7 @@ fn builtin_config_parser_contracts_are_stable() {
             inspect: false,
             inspect_path: None,
             schema: false,
-            minimal: false,
             output_json: true,
-            target: None,
-            bundle: None,
-            runner: None,
             user_inspect: false,
             user_path: false,
             user_get: Some("containers.backend"),
@@ -151,12 +120,7 @@ fn builtin_config_parser_contracts_are_stable() {
 
     let parsed = parse_config_contract_request(
         &task,
-        &string_args(&[
-            "--set-container-backend",
-            "containerd",
-            "--set-container-profile",
-            "effigy",
-        ]),
+        &string_args(&["set", "containers.backend", "containerd"]),
     )
     .expect("config parse");
     assert_eq!(
@@ -165,16 +129,12 @@ fn builtin_config_parser_contracts_are_stable() {
             inspect: false,
             inspect_path: None,
             schema: false,
-            minimal: false,
             output_json: false,
-            target: None,
-            bundle: None,
-            runner: None,
             user_inspect: false,
             user_path: false,
             user_get: None,
             set_container_backend: Some("containerd"),
-            set_container_profile: Some("effigy".to_owned()),
+            set_container_profile: None,
             set_container_profile_disk_gib: None,
             unset_container_backend: false,
             unset_container_profile: false,
@@ -183,8 +143,8 @@ fn builtin_config_parser_contracts_are_stable() {
     );
 
     assert_parser_task_invocation_error(
-        parse_config_contract_request(&task, &string_args(&["--schema", "--runner", "jest"])),
-        "invalid `--runner` value `jest`",
+        parse_config_contract_request(&task, &string_args(&["--runner", "jest"])),
+        "`--runner` was removed",
     );
     assert_parser_task_invocation_error(
         parse_config_contract_request(&task, &string_args(&["get", "containers.unknown"])),

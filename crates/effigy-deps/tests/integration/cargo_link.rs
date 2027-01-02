@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use effigy_deps::{
-    execute_cargo_link, execute_cargo_unlink, CargoLinkOutcome, CargoLockBaselineStore,
-    CargoLockfileState, CargoUnlinkOutcome, CargoVersionTransition, RepoLinkStateStore,
-    StdReadOnlyProcess, VerificationStatus,
+    execute_cargo_link, execute_cargo_unlink, CargoLinkOutcome, CargoLockBaseline,
+    CargoLockBaselineStore, CargoLockBaselines, CargoLockfileState, CargoUnlinkOutcome,
+    CargoVersionTransition, RepoLinkStateStore, StdReadOnlyProcess, VerificationStatus,
 };
 use tempfile::TempDir;
 
@@ -811,4 +811,166 @@ fn unlink_tolerates_a_committed_pin_advance_outside_the_linked_packages() {
         "a baseline that no longer matches HEAD stays recorded for a later unlink"
     );
     assert!(!repo.join(".cargo/config.toml").exists());
+}
+
+fn read_optional(path: &Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read {}: {error}", path.display()),
+    }
+}
+
+fn apply_planned_change(change: &effigy_deps::PlannedChange) {
+    match &change.after {
+        Some(after) => write(&change.target, after),
+        None => match fs::remove_file(&change.target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove {}: {error}", change.target.display()),
+        },
+    }
+}
+
+/// Kill the link after each write of its transaction and prove `unlink`
+/// restores the exact original Cargo config and lockfile bytes.
+#[test]
+fn unlink_restores_every_write_prefix_of_an_interrupted_link() {
+    let config_cases = [
+        None,
+        Some("# keep this foreign config\n[net]\ngit-fetch-with-cli = true\n"),
+        Some("# keep this foreign config\n[net]\ngit-fetch-with-cli = true"),
+    ];
+    for preexisting_config in config_cases {
+        let library = create_library();
+        let library_root = fs::canonicalize(library.path()).unwrap();
+        let git_url = format!("file://{}", library_root.display());
+        let repo_temp = TempDir::new().unwrap();
+        let repo = fs::canonicalize(repo_temp.path()).unwrap();
+        prepare_consumer(
+            &repo,
+            std::slice::from_ref(&repo),
+            &git_dependency(&git_url, "0.1.0"),
+        );
+        if let Some(config) = preexisting_config {
+            write(&repo.join(".cargo/config.toml"), config);
+        }
+        let original_config = read_optional(&repo.join(".cargo/config.toml"));
+        let original_gitignore = read_optional(&repo.join(".gitignore"));
+        let original_lock = fs::read(repo.join("Cargo.lock")).unwrap();
+        let baseline_blob = run(&repo, "git", &["rev-parse", "HEAD:Cargo.lock"]);
+        let plan = execute_cargo_link(&repo, &library_root, true, &StdReadOnlyProcess)
+            .unwrap()
+            .plan;
+        let ledger_path = RepoLinkStateStore::for_checkout(&repo).path().to_path_buf();
+        let baseline_path = CargoLockBaselineStore::for_checkout(&repo)
+            .path()
+            .to_path_buf();
+        let ledger_change = plan
+            .operation
+            .changes
+            .iter()
+            .find(|change| change.target == ledger_path)
+            .expect("link plan records the ledger")
+            .clone();
+        let config_change = plan
+            .operation
+            .changes
+            .iter()
+            .find(|change| change.target == repo.join(".cargo/config.toml"))
+            .cloned();
+        let gitignore_change = plan
+            .operation
+            .changes
+            .iter()
+            .find(|change| change.target == repo.join(".gitignore"))
+            .cloned();
+
+        for stage in 0..=5 {
+            let _ = fs::remove_dir_all(repo.join(".cargo"));
+            let _ = fs::remove_dir_all(repo.join(".effigy"));
+            if let Some(raw) = &original_config {
+                write(
+                    &repo.join(".cargo/config.toml"),
+                    &String::from_utf8_lossy(raw),
+                );
+            }
+            match &original_gitignore {
+                Some(raw) => write(&repo.join(".gitignore"), &String::from_utf8_lossy(raw)),
+                None => {
+                    let _ = fs::remove_file(repo.join(".gitignore"));
+                }
+            }
+            fs::write(repo.join("Cargo.lock"), &original_lock).unwrap();
+
+            if stage >= 1 {
+                apply_planned_change(&ledger_change);
+            }
+            if stage >= 2 {
+                let mut record = CargoLockBaselines::empty();
+                record.entries.push(CargoLockBaseline {
+                    lockfile: repo.join("Cargo.lock"),
+                    blob: baseline_blob.clone(),
+                });
+                CargoLockBaselineStore::for_checkout(&repo)
+                    .write(&record)
+                    .unwrap();
+            }
+            if stage >= 3 {
+                if let Some(change) = &config_change {
+                    apply_planned_change(change);
+                }
+            }
+            if stage >= 4 {
+                if let Some(change) = &gitignore_change {
+                    apply_planned_change(change);
+                }
+            }
+            if stage >= 5 {
+                let store = RepoLinkStateStore::for_checkout(&repo);
+                let mut state = store.read().unwrap();
+                state.links[0].cargo_pending_verification = false;
+                store.write(&state).unwrap();
+            }
+
+            let unlink =
+                execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+            if stage == 0 {
+                assert_eq!(
+                    unlink.outcome,
+                    CargoUnlinkOutcome::NoOp,
+                    "config={preexisting_config:?} stage={stage}: {unlink:#?}"
+                );
+            } else {
+                assert_eq!(
+                    unlink.outcome,
+                    CargoUnlinkOutcome::Unlinked,
+                    "config={preexisting_config:?} stage={stage}: {unlink:#?}"
+                );
+                assert_eq!(
+                    unlink.verification.status,
+                    VerificationStatus::Passed,
+                    "config={preexisting_config:?} stage={stage}: {unlink:#?}"
+                );
+            }
+            assert_eq!(
+                read_optional(&repo.join(".cargo/config.toml")),
+                original_config,
+                "config={preexisting_config:?} stage={stage}"
+            );
+            assert_eq!(
+                read_optional(&repo.join("Cargo.lock")),
+                Some(original_lock.clone()),
+                "config={preexisting_config:?} stage={stage}"
+            );
+            assert!(
+                !ledger_path.exists(),
+                "config={preexisting_config:?} stage={stage} left the ledger behind"
+            );
+            assert!(
+                !baseline_path.exists(),
+                "config={preexisting_config:?} stage={stage} left the lockfile baseline behind"
+            );
+        }
+    }
 }

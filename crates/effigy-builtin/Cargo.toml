@@ -11,6 +11,7 @@ effigy-cli = { path = "../effigy-cli" }
 effigy-core = { path = "../effigy-core" }
 effigy-kernel = { path = "../effigy-kernel" }
 effigy-env = { path = "../effigy-env" }
+effigy-json-schema = { path = "../effigy-json-schema" }
 effigy-managed = { path = "../effigy-managed" }
 effigy-manifest = { path = "../effigy-manifest" }
 effigy-process = { path = "../effigy-process" }

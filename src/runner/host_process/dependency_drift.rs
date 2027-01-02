@@ -778,6 +778,7 @@ run = "bun run dev"
             }],
             cargo_resolutions: Vec::new(),
             cargo_ownership: None,
+            cargo_pending_verification: false,
         });
         effigy_deps::RepoLinkStateStore::for_checkout(&root)
             .write(&state)

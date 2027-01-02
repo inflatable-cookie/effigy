@@ -1,11 +1,7 @@
-use effigy_ui::{color_enabled_for_text_output, encode_json, encode_pretty_json_optional};
+use effigy_ui::{encode_json, encode_pretty_json_optional};
 
 use super::{has_builtin_help_flag, has_builtin_json_flag};
 use crate::BuiltinError;
-
-pub(super) fn builtin_output_color_enabled(output_json: bool) -> bool {
-    color_enabled_for_text_output(output_json)
-}
 
 pub(super) fn render_optional_text_or_json(
     output_json: bool,

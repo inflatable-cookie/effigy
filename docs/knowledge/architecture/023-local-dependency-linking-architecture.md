@@ -78,7 +78,8 @@ Every manager follows the same observable pipeline:
 4. match the full direct-and-transitive library closure
 5. detect preconditions and conflicts
 6. produce a deterministic plan
-7. apply manager-specific changes unless `--dry-run`
+7. apply manager-specific changes unless `--dry-run` (Cargo writes its ledger
+   record before the patch, marked pending until verification)
 8. verify actual resolution
 9. persist desired state
 10. report per-package before/after state
@@ -141,9 +142,11 @@ The adapter:
 - patches the full matching closure inside Effigy-managed marker blocks
 - adopts or directly removes a compatible pre-Effigy patch only when its table
   contains no unrelated crates and every path matches the requested checkout
-- checks every exact planned before-state before the first write, then applies
-  config and ignore files atomically
-- preserves unrelated and hand-managed Cargo config
+- checks every exact planned before-state before the first write, writes the
+  pending ledger record first, then applies the lockfile baseline, config and
+  ignore files atomically, and clears the pending marker after verification
+- preserves unrelated and hand-managed Cargo config and restores its exact
+  bytes when the managed block is removed
 - refuses tracked config files, mixed legacy tables, and mismatched collisions
 - refuses first-link mutation when an affected tracked `Cargo.lock` is dirty;
   later links allow only drift owned by already-active package closures
@@ -156,8 +159,12 @@ The adapter:
 - records the committed Git blob of every affected tracked lockfile in
   `.effigy/local/cargo-lock-baselines.json` as part of the link transaction, so
   a failed link rolls the record back with its other changes
-- removes only the selected managed block on unlink, re-runs Cargo resolution,
-  and proves exact Git sources plus clean or remaining-link-only lock state
+- removes only the selected managed block on unlink (including a record whose
+  patch was never written), re-runs Cargo resolution, and proves exact Git
+  sources plus clean or remaining-link-only lock state; records written by
+  older versions still unlink
+- reports a Cargo record with no patch or an unverified or unchecked patch as
+  an unfinished link whose next action is `unlink`
 - on unlink, restores a tracked lockfile from that record only while the record
   still matches `HEAD` and the current content differs from it solely in
   packages the unlinked link owned; another active link, an unrelated edit, or

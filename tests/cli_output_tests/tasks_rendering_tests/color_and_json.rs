@@ -13,7 +13,7 @@ fn cli_config_global_json_mode_emits_machine_readable_payload() {
     assert_eq!(parsed["result"]["mode"], "reference");
     assert!(parsed["result"]["text"]
         .as_str()
-        .is_some_and(|text| text.contains("effigy.toml Reference")));
+        .is_some_and(|text| text.contains("# 086 - Manifest Key Reference")));
 }
 
 /// Plain and forced-color rows share one listing presentation contract; the

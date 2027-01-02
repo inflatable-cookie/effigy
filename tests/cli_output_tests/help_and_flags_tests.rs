@@ -561,7 +561,7 @@ fn cli_help_for_builtin_owned_help_matches_the_direct_command_exactly() {
     let root = temp_workspace("help-builtin-owned-parity");
 
     let cases: [(&str, &[&str]); 2] = [
-        ("config", &["effigy.toml Reference", "[tasks]"]),
+        ("config", &["# 086 - Manifest Key Reference", "## Task"]),
         ("scan", &["god-files", "duplicate-blocks"]),
     ];
 
@@ -749,20 +749,34 @@ fn cli_config_help_and_schema_omit_retired_vault_keys() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).expect("UTF-8 config output");
-        let (_, vault_and_keys) = stdout.split_once("[secrets.vault]").expect("vault section");
-        let (vault_source, _) = vault_and_keys
-            .split_once("[secrets.keys.")
-            .expect("secret keys section");
-        let vault: toml::Value = toml::from_str(vault_source).expect("vault example must be TOML");
-        assert_eq!(
-            vault.get("path").and_then(toml::Value::as_str),
-            Some(".effigy/secrets/local.vault")
-        );
-        for key in ["identity", "unlock", "external"] {
-            assert!(
-                vault.get(key).is_none(),
-                "{args:?} advertises retired vault key {key}"
-            );
+        if args == ["config", "--schema"] {
+            let schema: Value = serde_json::from_str(&stdout).expect("schema JSON");
+            let vault = schema["$defs"]["ManifestSecretsVaultConfig"]["properties"]
+                .as_object()
+                .expect("vault schema properties");
+            assert!(vault.contains_key("path"), "{stdout}");
+            assert!(vault.contains_key("generate"), "{stdout}");
+            for key in ["identity", "unlock", "external"] {
+                assert!(
+                    !vault.contains_key(key),
+                    "{args:?} advertises retired vault key {key}"
+                );
+            }
+        } else {
+            let (_, vault_section) = stdout
+                .split_once("## SecretsVaultConfig")
+                .expect("vault reference section");
+            let (vault_section, _) = vault_section
+                .split_once("\n## ")
+                .expect("next reference section");
+            assert!(vault_section.contains("| `path` |"), "{vault_section}");
+            assert!(vault_section.contains("| `generate` |"), "{vault_section}");
+            for key in ["identity", "unlock", "external"] {
+                assert!(
+                    !vault_section.contains(&format!("| `{key}` |")),
+                    "{args:?} advertises retired vault key {key}: {vault_section}"
+                );
+            }
         }
         assert!(
             !stdout.contains("key-and-passphrase"),

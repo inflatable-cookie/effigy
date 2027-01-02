@@ -1,19 +1,13 @@
 //! The config command's rendering: which request renders which payload, and
-//! the schema/reference dispatch. Each payload's own rendering lives with its
-//! owner: [`payload`] holds the envelope, [`inspect`] the manifest composition
-//! view, [`user`] the user-global config view.
+//! the generated reference/schema dispatch. Each payload's own rendering lives
+//! with its owner: [`payload`] holds the envelope, [`inspect`] the manifest
+//! composition view, [`user`] the user-global config view.
 
 use std::path::Path;
 
-use crate::config::reference::{render_config_reference, style_schema_comments};
-use crate::config::request::{ConfigRequest, ConfigSchemaTarget};
-use crate::config::schema::{
-    render_builtin_config_schema, render_builtin_config_schema_bundle_target,
-    render_builtin_config_schema_minimal, render_builtin_config_schema_target,
-    render_builtin_config_schema_test_target,
-};
+use crate::config::generated::{CONFIG_REFERENCE, CONFIG_SCHEMA};
+use crate::config::request::ConfigRequest;
 use crate::render_builtin_help_text;
-use crate::response::builtin_output_color_enabled;
 use crate::BuiltinError;
 
 mod inspect;
@@ -59,37 +53,19 @@ pub(super) fn render_config_request(
 }
 
 pub(super) fn render_config_help_payload(output_json: bool) -> Result<String, BuiltinError> {
-    let color_enabled = builtin_output_color_enabled(output_json);
-    let rendered = render_config_reference(color_enabled)?;
-    render_builtin_help_text("config", rendered, output_json)
+    render_builtin_help_text("config", CONFIG_REFERENCE.to_owned(), output_json)
 }
 
 fn render_schema_payload(request: ConfigRequest) -> Result<Option<String>, BuiltinError> {
-    let color_enabled = builtin_output_color_enabled(request.output_json);
-    let target = request.target;
-    let runner = request.runner;
-
-    let rendered = match target {
-        Some(ConfigSchemaTarget::Bundle) => {
-            render_builtin_config_schema_bundle_target(request.minimal, None, &[])
-        }
-        Some(ConfigSchemaTarget::Test) => {
-            render_builtin_config_schema_test_target(request.minimal, runner)
-        }
-        Some(target) => render_builtin_config_schema_target(target, request.minimal),
-        None if request.minimal => render_builtin_config_schema_minimal(),
-        None => render_builtin_config_schema(),
-    };
-
-    let text = style_schema_comments(rendered, color_enabled);
     render_config_payload(
         request.output_json,
-        ConfigPayload::schema(request.minimal, target, None, runner, text),
+        ConfigPayload::schema(CONFIG_SCHEMA.to_owned()),
     )
 }
 
 fn render_reference_payload(output_json: bool) -> Result<Option<String>, BuiltinError> {
-    let color_enabled = builtin_output_color_enabled(output_json);
-    let rendered = render_config_reference(color_enabled)?;
-    render_config_payload(output_json, ConfigPayload::reference(rendered))
+    render_config_payload(
+        output_json,
+        ConfigPayload::reference(CONFIG_REFERENCE.to_owned()),
+    )
 }

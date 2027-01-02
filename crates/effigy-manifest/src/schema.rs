@@ -31,6 +31,7 @@ pub use artifacts::{
     drifted_artifacts, write_artifacts, ManifestArtifact, REFERENCE_ARTIFACT_PATH,
     SCHEMA_ARTIFACT_PATH,
 };
+pub use reference::render_reference;
 
 /// Implement `JsonSchema` for a type with a hand-written deserializer by naming
 /// the shape that deserializer reads.

@@ -180,7 +180,7 @@ pub struct TaskManifest {
     /// Where selectors this catalog does not define are sent.
     #[serde(default)]
     pub defer: Option<ManifestDefer>,
-    /// Environment values and named environment profiles.
+    /// Reusable env entries for run-array directives (`{ env = "<name>" }` or `{ env = "<catalog-path>/<name>" }`). Missing named entries fall back to process env, then `<catalog-root>/.env`.
     #[serde(default)]
     pub env: BTreeMap<String, ManifestEnvEntry>,
     /// Named database targets for data commands.
@@ -213,7 +213,7 @@ pub struct TaskManifest {
     /// Documentation indexes and cross-repository sharing.
     #[serde(default)]
     pub docs_policy: Option<ManifestDocsPolicyConfig>,
-    /// Defaults applied to every task.
+    /// Optional defaults applied to tasks defined in this manifest only.
     #[serde(default)]
     pub task_defaults: Option<ManifestTaskDefaultsConfig>,
     /// What `effigy bootstrap` prepares and starts.
@@ -247,7 +247,7 @@ pub struct TaskManifest {
     /// The project's own JSON contract paths.
     #[serde(default)]
     pub contracts: Option<ManifestContractsConfig>,
-    /// Tasks by selector name.
+    /// Compact task command mappings: tasks by selector name.
     #[serde(default, deserialize_with = "deserialize_tasks")]
     #[schemars(with = "BTreeMap<String, task_defs::TaskDefinitionSchema>")]
     pub tasks: BTreeMap<String, ManifestTask>,
@@ -261,9 +261,12 @@ pub struct TaskManifest {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestCatalog {
+    /// Catalog alias used as the selector prefix for this catalog.
     pub alias: Option<String>,
+    /// Child catalogs included as workspace members.
     #[serde(default)]
     pub members: BTreeMap<String, String>,
+    /// External catalog sources acquired beside this checkout.
     #[serde(default)]
     pub sources: BTreeMap<String, ManifestCatalogSourceConfig>,
 }
@@ -312,9 +315,12 @@ where
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDefer {
+    /// Fallback command for unresolved task requests.
     pub run: String,
+    /// Optional task execution routing: host, container, or either (default).
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
+    /// Optional built-in command families that should bypass Effigy's built-in implementation.
     #[serde(default)]
     pub builtins: Vec<String>,
 }

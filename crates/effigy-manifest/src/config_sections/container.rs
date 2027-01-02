@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use super::ManifestIsolationAdoption;
 
+/// Optional named container environments for Colima-backed web/dev stacks.
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 pub struct ManifestContainersConfig {
+    /// Default container environment name.
     #[serde(default)]
     pub default: Option<String>,
     #[serde(flatten)]
@@ -12,29 +14,39 @@ pub struct ManifestContainersConfig {
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 pub struct ManifestSystemsConfig {
+    /// Default system name.
     #[serde(default)]
     pub default: Option<String>,
     #[serde(flatten)]
     pub systems: BTreeMap<String, ManifestSystemConfig>,
 }
 
+/// One named system and its workspaces.
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSystemConfig {
+    /// Default workspace name under this system.
     #[serde(default)]
     pub default_workspace: Option<String>,
+    /// Named workspaces under this system.
     #[serde(default)]
     pub workspaces: BTreeMap<String, ManifestWorkspaceConfig>,
+    /// Default container environment or inline container definition for this system.
     #[serde(default)]
     pub container: Option<ManifestWorkspaceContainerRef>,
+    /// Working directory inside the system container.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Additional mounts for system workspaces.
     #[serde(default)]
     pub mounts: Vec<ManifestSystemMount>,
+    /// Optional container user override.
     #[serde(default)]
     pub user: Option<String>,
+    /// Optional container home directory override.
     #[serde(default)]
     pub home: Option<String>,
+    /// Isolated workspace adoption declarations.
     #[serde(default)]
     pub isolation: Vec<ManifestIsolationAdoption>,
 }
@@ -42,14 +54,19 @@ pub struct ManifestSystemConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestWorkspaceConfig {
+    /// Container environment name or inline container definition for this workspace.
     #[serde(default)]
     pub container: Option<ManifestWorkspaceContainerRef>,
+    /// Working directory inside the workspace container.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Additional mounts for this workspace.
     #[serde(default)]
     pub mounts: Vec<ManifestSystemMount>,
+    /// Optional container user override.
     #[serde(default)]
     pub user: Option<String>,
+    /// Optional container home directory override.
     #[serde(default)]
     pub home: Option<String>,
     #[serde(skip)]
@@ -175,18 +192,25 @@ enum SystemMountShape {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawManifestSystemMountTable {
+    /// Catalog member name to mount; exactly one of member, source, shared_volume, or shared_cache is set.
     #[serde(default)]
     member: Option<String>,
+    /// Host path to mount; exactly one of member, source, shared_volume, or shared_cache is set.
     #[serde(default)]
     source: Option<String>,
+    /// Host-shared named volume to mount; requires `target`.
     #[serde(default)]
     shared_volume: Option<String>,
+    /// Effigy-managed cache under `<effigy_home>/shared/<name>` to mount; requires `target`.
     #[serde(default)]
     shared_cache: Option<String>,
+    /// Container-side absolute target path; required for shared_volume and shared_cache mounts.
     #[serde(default)]
     target: Option<String>,
+    /// Extra mount options passed to Compose, such as `ro`.
     #[serde(default)]
     options: Vec<String>,
+    /// Whether a legacy source mount is treated as a catalog member; ignored for member mounts.
     #[serde(default)]
     catalog: Option<bool>,
 }
@@ -393,8 +417,10 @@ pub enum ManifestWorkspaceContainerRef {
 
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 pub struct ManifestInlineWorkspaceContainerConfig {
+    /// Container image used by an inline workspace container.
     #[serde(default)]
     pub image: Option<String>,
+    /// Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.
     #[serde(default)]
     pub mount: Option<String>,
     #[serde(flatten)]
@@ -402,17 +428,23 @@ pub struct ManifestInlineWorkspaceContainerConfig {
     pub extra: BTreeMap<String, toml::Value>,
 }
 
+/// One named container environment.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerConfig {
+    /// Container runtime driver; Colima is the supported driver.
     #[serde(default)]
     pub driver: Option<ManifestContainerDriver>,
+    /// Start the container attached in the foreground or detached in the background.
     #[serde(default)]
     pub startup: Option<ManifestContainerStartup>,
+    /// Colima profile name used for this environment.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Compose file for a direct Compose environment, relative to the repository root.
     #[serde(default)]
     pub compose_file: Option<String>,
+    /// Compose project name; defaults to a derived name.
     #[serde(default)]
     pub project_name: Option<String>,
     /// Deliberately reuse one Compose identity across linked worktrees.
@@ -440,24 +472,34 @@ pub struct ManifestContainerConfig {
     /// load; see `TaskManifest::validate`.
     #[serde(default)]
     pub data_from: Option<String>,
+    /// Primary Compose service used as the workspace container target.
     #[serde(default)]
     pub primary_service: Option<String>,
+    /// Catalog-backed services for this environment.
     #[serde(default)]
     pub services: BTreeMap<String, ManifestContainerServiceConfig>,
+    /// Working directory inside the workspace container.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Named exec aliases for this container environment.
     #[serde(default)]
     pub aliases: BTreeMap<String, ManifestContainerExecAliasConfig>,
+    /// DNS routes published for this environment.
     #[serde(default)]
     pub dns: Option<ManifestContainerDnsConfig>,
+    /// Container lifecycle policy tied to task execution.
     #[serde(default)]
     pub lifecycle: Option<ManifestContainerLifecycleConfig>,
+    /// Container health check configuration.
     #[serde(default)]
     pub health: Option<ManifestContainerHealthConfig>,
+    /// Secret delivery into this container environment.
     #[serde(default)]
     pub secrets: Option<ManifestContainerSecretsConfig>,
+    /// Host port publishing and bind mount configuration.
     #[serde(default)]
     pub host: Option<ManifestContainerHostConfig>,
+    /// Data service media and production pull configuration.
     #[serde(default)]
     pub data: Option<ManifestContainerDataConfig>,
     /// Host-side processes that follow this container's lifecycle.
@@ -474,10 +516,13 @@ pub struct ManifestContainerConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerSecretsConfig {
+    /// How secrets reach the container: compose environment or runtime files.
     #[serde(default)]
     pub delivery: Option<ManifestContainerSecretDelivery>,
+    /// Directory for runtime-file secret delivery.
     #[serde(default)]
     pub runtime_dir: Option<String>,
+    /// Allow declared secret values as a source for deferred requests.
     #[serde(default)]
     pub source_for_deferrals: Option<bool>,
 }
@@ -496,6 +541,7 @@ pub struct ManifestContainerDnsConfig {
     /// domain. Defaults to the first resolved route's domain.
     #[serde(default)]
     pub base_domain: Option<String>,
+    /// Literal DNS routes published by the gateway.
     #[serde(default)]
     pub routes: Vec<ManifestContainerDnsRouteConfig>,
     /// Sugar: a flat list of domain names that expand into routes
@@ -547,10 +593,13 @@ impl ManifestContainerDnsConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDnsDomainDefaults {
+    /// Serve routes over TLS.
     #[serde(default)]
     pub tls: Option<bool>,
+    /// Target container port for expanded routes.
     #[serde(default)]
     pub port: Option<u16>,
+    /// Compose service that receives expanded routes.
     #[serde(default)]
     pub service: Option<String>,
     /// External target in `host:port` form. When set, the gateway
@@ -564,11 +613,15 @@ pub struct ManifestContainerDnsDomainDefaults {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDnsRouteConfig {
+    /// Domain name published by the gateway.
     pub domain: String,
+    /// Serve this route over TLS.
     #[serde(default)]
     pub tls: Option<bool>,
+    /// Target container port.
     #[serde(default)]
     pub port: Option<u16>,
+    /// Compose service that receives this route.
     #[serde(default)]
     pub service: Option<String>,
     /// External target in `host:port` form. See `domain_defaults`.
@@ -579,11 +632,15 @@ pub struct ManifestContainerDnsRouteConfig {
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 pub struct ManifestContainerServiceConfig {
+    /// Catalog entry this service instantiates.
     pub catalog: String,
+    /// Optional catalog variant name.
     #[serde(default)]
     pub variant: Option<String>,
+    /// Optional named service configuration.
     #[serde(default)]
     pub config: Option<String>,
+    /// Share this service across environments instead of creating a per-environment instance.
     #[serde(default)]
     pub shared: Option<bool>,
     /// Size of the service's `/dev/shm`, as a Compose byte value such as
@@ -638,7 +695,9 @@ pub enum ManifestContainerExecAliasConfig {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerExecAliasTableConfig {
+    /// Target Compose service for the alias.
     pub service: String,
+    /// Command run inside the service; defaults to the alias name.
     #[serde(default)]
     pub command: Option<String>,
 }
@@ -689,10 +748,13 @@ pub enum ManifestContainerShutdownMode {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerLifecycleConfig {
+    /// What happens to the container when its owning task exits.
     #[serde(default)]
     pub on_task_exit: Option<ManifestContainerOnTaskExit>,
+    /// How the container shuts down: graceful or immediate.
     #[serde(default)]
     pub shutdown: Option<ManifestContainerShutdownMode>,
+    /// Seconds to wait during shutdown before detaching or forcing.
     #[serde(default)]
     pub detach_timeout_secs: Option<u64>,
 }
@@ -756,16 +818,21 @@ pub struct ManifestManagedHostListener {
     /// Loopback preference passed to the adapter. Port 0 asks the adapter and
     /// OS for a dynamic port; fixed ports must be bound strictly.
     pub bind: String,
+    /// HTTP readiness probe that must succeed before the listener route is published.
     pub readiness: ManifestManagedHostListenerReadiness,
+    /// Gateway route published for this listener.
     pub route: ManifestManagedHostListenerRoute,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerReadiness {
+    /// Absolute HTTP path polled for readiness.
     pub path: String,
+    /// HTTP status that marks the listener ready (default 200).
     #[serde(default = "default_listener_status")]
     pub status: u16,
+    /// Readiness timeout in seconds (default 60).
     #[serde(default = "default_listener_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -773,7 +840,9 @@ pub struct ManifestManagedHostListenerReadiness {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerRoute {
+    /// Canonical gateway domain published for the listener.
     pub domain: String,
+    /// Serve the listener route over TLS (default false).
     #[serde(default)]
     pub tls: bool,
 }
@@ -808,8 +877,10 @@ impl ManifestContainerHostProcessRestart {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHealthConfig {
+    /// Health check address: an `http://` URL or a `tcp://host:port` address; commands are not executed.
     #[serde(default)]
     pub check: Option<String>,
+    /// Health check timeout in seconds.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -817,8 +888,10 @@ pub struct ManifestContainerHealthConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHostConfig {
+    /// Host port mappings.
     #[serde(default)]
     pub ports: Vec<String>,
+    /// Host bind mounts into the workspace.
     #[serde(default)]
     pub mounts: Vec<ManifestContainerHostMount>,
     /// Host address used when publishing generated compose ports.
@@ -932,8 +1005,10 @@ pub struct ManifestContainerHostMountTable {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDataConfig {
+    /// Data media kinds this environment can seed or dump.
     #[serde(default)]
     pub media: Vec<String>,
+    /// Production source used to pull data into this environment.
     #[serde(default)]
     pub pull_production: Option<String>,
 }
@@ -941,6 +1016,7 @@ pub struct ManifestContainerDataConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDataConfig {
+    /// Named database targets, keyed by target name.
     #[serde(default)]
     pub targets: BTreeMap<String, ManifestDataTargetConfig>,
 }
@@ -948,7 +1024,9 @@ pub struct ManifestDataConfig {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDataTargetConfig {
+    /// Compose service that hosts this database.
     pub service: String,
+    /// Database name inside the service.
     pub database: String,
 }
 

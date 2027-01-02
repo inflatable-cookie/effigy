@@ -231,6 +231,7 @@ pub fn plan_bun_link(
             .collect(),
         cargo_resolutions: Vec::new(),
         cargo_ownership: None,
+        cargo_pending_verification: false,
     };
 
     let mut planned_state = state.clone();

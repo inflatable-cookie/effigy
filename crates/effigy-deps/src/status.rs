@@ -260,7 +260,39 @@ fn inspect_cargo_link(
 
     let local = observed_packages.len();
     let total = desired.packages.len();
-    let mut state = if marker_state.0 != marker_state.1 {
+    let unfinished_message = if marker_state == (false, false) {
+        Some(format!(
+            "Cargo link to `{}` is unfinished: the desired-state record exists but its Effigy-managed patch is missing",
+            desired.key.library_path.display()
+        ))
+    } else if marker_state == (true, true) && desired.cargo_pending_verification {
+        Some(format!(
+            "Cargo link to `{}` is unfinished: its managed patch was written but not verified",
+            desired.key.library_path.display()
+        ))
+    } else if marker_state == (true, true) && desired.cargo_resolutions.is_empty() {
+        Some(format!(
+            "Cargo link to `{}` is unfinished: its managed patch has no recorded resolutions to check",
+            desired.key.library_path.display()
+        ))
+    } else {
+        None
+    };
+    let mut state = if let Some(message) = unfinished_message {
+        drift.push(error_reason(
+            "cargo-link-unfinished",
+            message,
+            None,
+            vec![
+                config_path.display().to_string(),
+                desired.key.library_path.display().to_string(),
+            ],
+            Some(
+                "run `effigy deps unlink cargo <library-path>` to remove the unfinished link and return to the committed source",
+            ),
+        ));
+        ObservedState::Conflict
+    } else if marker_state.0 != marker_state.1 {
         ObservedState::Conflict
     } else if local == total && marker_state == (true, true) {
         ObservedState::Healthy
@@ -1333,6 +1365,9 @@ fn status_remediation(code: &str) -> Option<&'static str> {
         "cargo-managed-block-without-ledger" => Some(
             "remove the orphaned Effigy-managed block after verifying no desired link should own it",
         ),
+        "cargo-link-unfinished" => Some(
+            "run `effigy deps unlink cargo <library-path>` to remove the unfinished link and return to the committed source",
+        ),
         "bun-registration-without-ledger" => Some(
             "re-run `effigy deps unlink bun <library-path>` for this checkout to retire the claim left by an interrupted link",
         ),
@@ -1494,6 +1529,7 @@ mod tests {
                 config_created_by_effigy: true,
                 cargo_dir_created_by_effigy: true,
             }),
+            cargo_pending_verification: false,
         }
     }
 
@@ -1550,12 +1586,21 @@ mod tests {
             &package_manifest,
             "[package]\nname='core'\nversion='1.0.0'\n",
         );
-        let link = desired(
+        let mut link = desired(
             PackageManager::Cargo,
             consumer.path(),
             library.path(),
             &["core"],
         );
+        link.cargo_resolutions = vec![CargoExpectedResolution {
+            consumer_root: consumer.path().to_path_buf(),
+            package: "core".to_owned(),
+            committed_source: CommittedSource {
+                kind: CommittedSourceKind::Git,
+                identity: "https://example.test/core".to_owned(),
+            },
+            local_path: package_path.clone(),
+        }];
         let (start, end) = cargo_managed_block_markers(library.path());
         write(
             &consumer.path().join(".cargo/config.toml"),
@@ -1603,6 +1648,110 @@ mod tests {
             before, after,
             "status inspection must not write Cargo config"
         );
+    }
+
+    #[test]
+    fn cargo_status_describes_missing_and_unchecked_patches_as_unfinished_links() {
+        for case in ["missing-patch", "unchecked-patch", "unverified-patch"] {
+            let consumer = TempDir::new().unwrap();
+            let library = TempDir::new().unwrap();
+            let manifest = consumer.path().join("Cargo.toml");
+            write(
+                &manifest,
+                "[package]\nname='consumer'\nversion='0.1.0'\n[dependencies]\ncore='1'\n",
+            );
+            let package_path = library.path().join("core");
+            let package_manifest = package_path.join("Cargo.toml");
+            write(
+                &package_manifest,
+                "[package]\nname='core'\nversion='1.0.0'\n",
+            );
+            let mut link = desired(
+                PackageManager::Cargo,
+                consumer.path(),
+                library.path(),
+                &["core"],
+            );
+            let resolution = CargoExpectedResolution {
+                consumer_root: consumer.path().to_path_buf(),
+                package: "core".to_owned(),
+                committed_source: CommittedSource {
+                    kind: CommittedSourceKind::Git,
+                    identity: "https://example.test/core".to_owned(),
+                },
+                local_path: package_path.clone(),
+            };
+            let (start, end) = cargo_managed_block_markers(library.path());
+            if case != "missing-patch" {
+                write(
+                    &consumer.path().join(".cargo/config.toml"),
+                    &format!(
+                        "{start}\n[patch.\"https://example.test/core\"]\ncore={{path='{}'}}\n{end}\n",
+                        package_path.display()
+                    ),
+                );
+            }
+            if case == "unchecked-patch" {
+                link.cargo_resolutions.clear();
+            } else {
+                link.cargo_resolutions = vec![resolution];
+            }
+            if case == "unverified-patch" {
+                link.cargo_pending_verification = true;
+            }
+            let output = json!({
+                "packages": [
+                    {"id":"consumer","name":"consumer","version":"0.1.0","manifest_path":manifest,"source":null},
+                    {"id":"core","name":"core","version":"1.0.0","manifest_path":package_manifest,"source":null}
+                ],
+                "workspace_members": ["consumer"],
+                "workspace_root": consumer.path(),
+                "resolve": {"nodes":[{"id":"consumer","deps":[{"pkg":"core"}]}]}
+            })
+            .to_string();
+            let process = FixtureProcess {
+                outputs: BTreeMap::from([(manifest, output)]),
+                requests: RefCell::new(Vec::new()),
+            };
+            let state = RepoLinkState {
+                schema: crate::REPO_LINK_STATE_SCHEMA.to_owned(),
+                schema_version: crate::REPO_LINK_STATE_SCHEMA_VERSION,
+                links: vec![link],
+            };
+
+            let report = inspect_dependency_status(
+                consumer.path(),
+                consumer.path(),
+                &state,
+                &BunRegistrationIndex::empty(),
+                &process,
+            )
+            .unwrap();
+
+            assert_eq!(
+                report.links[0].observed.state,
+                ObservedState::Conflict,
+                "{case}: {:#?}",
+                report.links[0].observed
+            );
+            let finding = report.links[0]
+                .observed
+                .drift
+                .iter()
+                .find(|finding| finding.code == "cargo-link-unfinished")
+                .unwrap_or_else(|| panic!("{case}: {:#?}", report.links[0].observed));
+            assert!(
+                finding.message.contains("unfinished"),
+                "{case}: {finding:#?}"
+            );
+            assert!(
+                finding
+                    .remediation
+                    .as_deref()
+                    .is_some_and(|remediation| remediation.contains("unlink")),
+                "{case}: {finding:#?}"
+            );
+        }
     }
 
     #[test]
