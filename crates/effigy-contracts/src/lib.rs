@@ -1181,7 +1181,31 @@ fn expand_contract_fixture_tokens(
             &fixture.to_string_lossy(),
         );
     }
+    refuse_unknown_contract_fixture_placeholders(&args)?;
     Ok(args)
+}
+
+fn refuse_unknown_contract_fixture_placeholders(args: &[String]) -> Result<(), String> {
+    for arg in args {
+        let mut rest = arg.as_str();
+        while let Some(start) = rest.find('<') {
+            let candidate = &rest[start..];
+            if !candidate.starts_with("<fixture_") {
+                rest = &candidate[1..];
+                continue;
+            }
+            let Some(end) = candidate.find('>') else {
+                return Err(format!(
+                    "unknown contract fixture placeholder `{candidate}`"
+                ));
+            };
+            return Err(format!(
+                "unknown contract fixture placeholder `{}`",
+                &candidate[..=end]
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn replace_contract_token(args: &mut [String], token: &str, value: &str) {
