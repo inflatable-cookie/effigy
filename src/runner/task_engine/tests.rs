@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use effigy_kernel::ident::ProcessState;
+use effigy_kernel::observe::Observed;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_manifest::LoadedCatalog;
 
@@ -909,16 +911,15 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
             // suite's whole process group.
             custody.settle(&outcome);
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while unsafe { libc::kill(descendant_pid, 0) } == 0
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert_ne!(
-                unsafe { libc::kill(descendant_pid, 0) },
-                0,
-                "custody settlement must stop the suite's descendant"
+            // Settlement returns only once the group has no running member. The
+            // descendant may still be a zombie that launchd has yet to reap.
+            let state = effigy_kernel::ident::process_state(descendant_pid as u32);
+            assert!(
+                matches!(
+                    state,
+                    Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _)
+                ),
+                "custody settlement must stop the suite's descendant: {state:?}"
             );
         }
         assert!(parent.close(WorkloadOutcome::Succeeded).is_empty());
@@ -926,8 +927,8 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
 
     let suite_temp = std::fs::read_to_string(&seen).expect("the suite saw its temp dir");
     assert!(Path::new(&suite_temp).starts_with(&config.root));
-    // The descendant's long sleep gave custody time to settle its process
-    // group; it never reaches the late marker write.
+    // The stop signals the descendant before the `sleep` it waits on, so its
+    // script never reaches the late marker write.
     assert!(
         !late.exists(),
         "a suite's descendant must not outlive the run that owns it"

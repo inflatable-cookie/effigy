@@ -478,7 +478,12 @@ mod checked_control {
 
     // A bounded frame stays with its custody owner even on a partial read.
     // Socket reads block for at most one existing 10ms observation cadence.
-    fn frame(stream: &mut impl Read, pending: &mut Vec<u8>, until: Instant) -> io::Result<Value> {
+    // Without `until` the wait ends on the writer's own frame or its EOF.
+    fn frame(
+        stream: &mut impl Read,
+        pending: &mut Vec<u8>,
+        until: Option<Instant>,
+    ) -> io::Result<Value> {
         loop {
             if let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
                 let value = serde_json::from_slice(&pending[..end])
@@ -486,7 +491,7 @@ mod checked_control {
                 pending.drain(..=end);
                 return Ok(value);
             }
-            if pending.len() >= 4096 || Instant::now() >= until {
+            if pending.len() >= 4096 || until.is_some_and(|until| Instant::now() >= until) {
                 return Err(error("incomplete fixture frame"));
             }
             let mut byte = [0];
@@ -700,13 +705,9 @@ mod checked_control {
             })
         }
 
-        fn ready(&mut self) -> io::Result<()> {
+        fn ready(&mut self, until: Option<Instant>) -> io::Result<()> {
             if self.readiness.is_none() {
-                self.readiness = Some(frame(
-                    &mut self.output,
-                    &mut self.output_pending,
-                    Instant::now() + BOUND,
-                )?);
+                self.readiness = Some(frame(&mut self.output, &mut self.output_pending, until)?);
             }
             let value = self
                 .readiness
@@ -741,7 +742,7 @@ mod checked_control {
                 stream.set_read_timeout(Some(POLL))?;
                 if self.announcement_value.is_none() {
                     self.announcement_value =
-                        Some(frame(stream, &mut self.announcement_pending, until)?);
+                        Some(frame(stream, &mut self.announcement_pending, Some(until))?);
                 }
                 let value = self
                     .announcement_value
@@ -772,7 +773,7 @@ mod checked_control {
             stream.set_write_timeout(Some(
                 until.saturating_duration_since(Instant::now()).min(BOUND),
             ))?;
-            let value = frame(stream, &mut self.pause_pending, until)?;
+            let value = frame(stream, &mut self.pause_pending, Some(until))?;
             if value != serde_json::json!({"stage": "checked"}) {
                 return Err(error("wrong boundary marker"));
             }
@@ -803,7 +804,7 @@ mod checked_control {
             // Keep partial startup bytes and the decoded frame in this owner;
             // on an early failure, drain readiness before closing the child input.
             if self.guard.is_none() || self.observer.is_none() {
-                let recovered = self.ready().is_ok();
+                let recovered = self.ready(Some(Instant::now() + BOUND)).is_ok();
                 eprintln!("control cleanup: readiness_recovered={recovered}");
             }
             // Preserve/drain announcements on all post-go failures, before
@@ -874,7 +875,10 @@ mod checked_control {
         let home = tempfile::tempdir()?;
         let before = snapshot(home.path());
         let mut owner = Control::start(home.path(), mode)?;
-        owner.ready()?;
+        // Startup is off the proof's clock: the observer bounds its own guard
+        // start and warmup probe, then either reports readiness or exits, which
+        // closes this socket (effigy#1505).
+        owner.ready(None)?;
         eprintln!(
             "control {mode}/checked-pause: ready observer={:?} guard={:?}",
             owner.observer, owner.guard
@@ -950,7 +954,7 @@ mod checked_control {
         let result = frame(
             &mut owner.output,
             &mut owner.output_pending,
-            Instant::now() + BOUND,
+            Some(Instant::now() + BOUND),
         )?;
         owner.reap()?;
         eprintln!(
