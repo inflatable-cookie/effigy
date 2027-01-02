@@ -101,6 +101,8 @@ pub use workspace::{
 
 #[cfg(test)]
 pub(crate) use compose::with_test_compose_backend;
+#[cfg(any(test, feature = "test-support"))]
+pub use policy::model::test_policy;
 pub use policy::validation::{validate_compose_backend_runtime, validate_container_policy};
 #[cfg(any(test, feature = "test-support"))]
 pub use policy_support::with_test_effigy_home;

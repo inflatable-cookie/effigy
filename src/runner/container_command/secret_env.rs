@@ -720,7 +720,7 @@ mod tests {
         runtime_secret_refresh_warnings, writes_runtime_secret_files,
         ResolvedContainerSecretRuntime,
     };
-    use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
+    use effigy_containers::EffectiveContainerPolicy;
     use effigy_env::secret::SecretString;
     use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};
     use std::fs;
@@ -1628,43 +1628,17 @@ catalog = "php-fpm"
 
     fn test_runtime_files_policy() -> EffectiveContainerPolicy {
         EffectiveContainerPolicy {
-            render: None,
-            repo_root: std::path::PathBuf::from("/tmp"),
             name: "web".to_owned(),
-            driver: effigy_manifest::ManifestContainerDriver::Colima,
-            startup: effigy_manifest::ManifestContainerStartup::Detached,
-            profile: "effigy".to_owned(),
-            compose_source: EffectiveComposeSource::Generated,
-            compose_files: Vec::new(),
-            managed_volumes: Vec::new(),
-            borrowed_volumes: Vec::new(),
-            data_peers: Vec::new(),
-            data_from: None,
-            shared_services: Vec::new(),
             project_name: "demo".to_owned(),
-            primary_service: "app".to_owned(),
             dns_domain: None,
-            dns_base_domain: None,
-            runtime_host_key: None,
             dns_tls: false,
             dns_port: None,
             dns_routes: Vec::new(),
-            service_aliases: Vec::new(),
-            declared_ports: Vec::new(),
-            ports_declared_explicitly: false,
-            declared_mounts: Vec::new(),
-            declared_media_mounts: Vec::new(),
-            health_check: None,
-            health_timeout_secs: 60,
             secret_runtime_dir: Some("/run/effigy/secrets".to_owned()),
             source_secret_runtime_for_deferrals: true,
             workspace_user: Some("dev".to_owned()),
             workspace_home: Some("/home/dev".to_owned()),
-            on_task_exit: effigy_manifest::ManifestContainerOnTaskExit::Stop,
-            shutdown: effigy_manifest::ManifestContainerShutdownMode::Graceful,
-            detach_timeout_secs: 10,
-            host_processes: Vec::new(),
-            fs_events: Default::default(),
+            ..effigy_containers::test_policy(std::path::Path::new("/tmp"))
         }
     }
 }

@@ -113,48 +113,15 @@ pub(super) fn selection() -> BackendSelection {
 }
 
 pub(super) fn policy(root: &Path) -> crate::EffectiveContainerPolicy {
-    use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
-        ManifestContainerStartup,
-    };
     crate::EffectiveContainerPolicy {
-        render: None,
-        repo_root: root.to_path_buf(),
         name: "stack".to_owned(),
-        driver: ManifestContainerDriver::Colima,
-        startup: ManifestContainerStartup::Detached,
-        profile: "effigy".to_owned(),
-        compose_source: crate::EffectiveComposeSource::Generated,
         compose_files: vec![root.join("compose.yml")],
-        managed_volumes: vec![],
-        borrowed_volumes: vec![],
-        data_peers: Vec::new(),
-        data_from: None,
-        shared_services: vec![],
         project_name: PROJECT.to_owned(),
-        primary_service: "app".to_owned(),
         dns_domain: None,
-        dns_base_domain: None,
-        runtime_host_key: None,
         dns_tls: false,
         dns_port: None,
         dns_routes: vec![],
-        service_aliases: vec![],
-        declared_ports: vec![],
-        ports_declared_explicitly: false,
-        declared_mounts: vec![],
-        declared_media_mounts: vec![],
-        health_check: None,
-        health_timeout_secs: 60,
-        secret_runtime_dir: None,
-        source_secret_runtime_for_deferrals: false,
-        workspace_user: None,
-        workspace_home: None,
-        on_task_exit: ManifestContainerOnTaskExit::Stop,
-        shutdown: ManifestContainerShutdownMode::Graceful,
-        detach_timeout_secs: 10,
-        host_processes: vec![],
-        fs_events: Default::default(),
+        ..crate::test_policy(root)
     }
 }
 

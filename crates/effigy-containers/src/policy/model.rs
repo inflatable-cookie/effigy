@@ -355,8 +355,8 @@ impl std::fmt::Display for ContainerPolicyError {
 
 impl std::error::Error for ContainerPolicyError {}
 
-#[cfg(test)]
-pub(crate) fn test_policy(repo_root: &std::path::Path) -> EffectiveContainerPolicy {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_policy(repo_root: &std::path::Path) -> EffectiveContainerPolicy {
     use effigy_manifest::{
         ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
         ManifestContainerStartup,

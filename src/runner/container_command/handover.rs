@@ -535,9 +535,6 @@ mod tests {
     };
     use crate::runner::gateway_client::paths::set_test_gateway_home;
     use effigy_containers::EffectiveDnsRoute;
-    use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerShutdownMode, ManifestContainerStartup,
-    };
     use std::fs;
     use std::net::TcpListener;
     use std::path::PathBuf;
@@ -1098,18 +1095,7 @@ esac
         domain: Option<&str>,
     ) -> EffectiveContainerPolicy {
         EffectiveContainerPolicy {
-            render: None,
-            repo_root: repo_root.to_path_buf(),
             name: "web".to_owned(),
-            driver: ManifestContainerDriver::Colima,
-            startup: ManifestContainerStartup::Detached,
-            profile: "effigy".to_owned(),
-            compose_source: effigy_containers::EffectiveComposeSource::Generated,
-            compose_files: vec![],
-            managed_volumes: vec![],
-            borrowed_volumes: vec![],
-            data_peers: vec![],
-            data_from: None,
             shared_services: shared
                 .map(|(service, project)| {
                     vec![effigy_containers::SharedServiceBinding {
@@ -1128,12 +1114,8 @@ esac
                 })
                 .unwrap_or_default(),
             project_name: "acme-web".to_owned(),
-            primary_service: "app".to_owned(),
             dns_domain: Some("switch.test".to_owned()),
-            dns_base_domain: None,
-            runtime_host_key: None,
             dns_tls: false,
-            dns_port: Some(80),
             dns_routes: domain
                 .map(|domain| {
                     vec![EffectiveDnsRoute {
@@ -1146,22 +1128,7 @@ esac
                     }]
                 })
                 .unwrap_or_default(),
-            service_aliases: vec![],
-            declared_ports: vec![],
-            ports_declared_explicitly: false,
-            declared_mounts: vec![],
-            declared_media_mounts: vec![],
-            health_check: None,
-            health_timeout_secs: 60,
-            secret_runtime_dir: None,
-            source_secret_runtime_for_deferrals: false,
-            workspace_user: None,
-            workspace_home: None,
-            on_task_exit: effigy_manifest::ManifestContainerOnTaskExit::Stop,
-            shutdown: ManifestContainerShutdownMode::Graceful,
-            detach_timeout_secs: 10,
-            host_processes: Vec::new(),
-            fs_events: Default::default(),
+            ..effigy_containers::test_policy(repo_root)
         }
     }
 

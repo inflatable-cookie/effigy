@@ -506,10 +506,6 @@ mod tests {
     use super::*;
     use crate::policy::model::{EffectiveComposeSource, EffectiveContainerPolicy};
     use effigy_catalog::volumes::ManagedVolume;
-    use effigy_manifest::{
-        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
-        ManifestContainerStartup,
-    };
     use std::fs;
     use std::path::PathBuf;
 
@@ -530,43 +526,18 @@ mod tests {
         .expect("manifest");
         fs::write(&compose_file, compose).expect("compose");
         EffectiveContainerPolicy {
-            render: None,
-            repo_root: root.to_path_buf(),
             name: "stack".to_owned(),
-            driver: ManifestContainerDriver::Colima,
-            startup: ManifestContainerStartup::Detached,
-            profile: "effigy".to_owned(),
             compose_source: EffectiveComposeSource::Direct,
             compose_files: vec![compose_file],
-            managed_volumes: Vec::new(),
-            borrowed_volumes: vec![],
-            data_peers: Vec::new(),
-            data_from: None,
-            shared_services: Vec::new(),
             project_name: "demo-stack".to_owned(),
             primary_service: "workspace".to_owned(),
             dns_domain: None,
-            dns_base_domain: None,
-            runtime_host_key: None,
             dns_tls: false,
             dns_port: None,
             dns_routes: Vec::new(),
-            service_aliases: Vec::new(),
-            declared_ports: Vec::new(),
-            ports_declared_explicitly: false,
-            declared_mounts: Vec::new(),
-            declared_media_mounts: Vec::new(),
-            health_check: None,
-            health_timeout_secs: 60,
-            secret_runtime_dir: None,
-            source_secret_runtime_for_deferrals: false,
             workspace_user: Some("dev".to_owned()),
             workspace_home: Some("/home/dev".to_owned()),
-            on_task_exit: ManifestContainerOnTaskExit::Stop,
-            shutdown: ManifestContainerShutdownMode::Graceful,
-            detach_timeout_secs: 10,
-            host_processes: Vec::new(),
-            fs_events: Default::default(),
+            ..crate::test_policy(root)
         }
     }
 
