@@ -614,39 +614,27 @@ fn temporary_groups_require_explicit_files_and_stay_inside_the_repository() {
         .to_string_lossy()
         .to_string();
 
-    // Selector must equal the file's declared name.
-    let output = run_effigy(
-        &root,
-        &[
-            "tasks",
-            "qa-group",
-            "run",
+    // Name mismatch and parent traversal are refused before any group runs.
+    for (name, path, expected) in [
+        (
             "other-name",
-            "--file",
             relative.as_str(),
-        ],
-    );
-    assert!(!output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout).to_string()
-        + String::from_utf8_lossy(&output.stderr).as_ref();
-    assert!(
-        text.contains("must equal the file's declared `name`"),
-        "{text}"
-    );
-
-    // `..` escape is rejected before any read.
-    let output = run_effigy(
-        &root,
-        &[
-            "tasks",
-            "qa-group",
-            "run",
+            Some("must equal the file's declared `name`"),
+        ),
+        (
             "binding-check",
-            "--file",
             "config/qa-groups/../qa-groups/2026-10-02-binding-check.toml",
-        ],
-    );
-    assert!(!output.status.success());
+            None,
+        ),
+    ] {
+        let output = run_effigy(&root, &["tasks", "qa-group", "run", name, "--file", path]);
+        assert!(!output.status.success(), "{name}: {path}");
+        if let Some(expected) = expected {
+            let text = String::from_utf8_lossy(&output.stdout).to_string()
+                + String::from_utf8_lossy(&output.stderr).as_ref();
+            assert!(text.contains(expected), "{text}");
+        }
+    }
 
     // Symlink escape is rejected.
     #[cfg(unix)]

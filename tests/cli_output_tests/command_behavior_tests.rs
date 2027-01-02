@@ -463,114 +463,78 @@ fn cli_docs_check_next_action_json_rejects_non_actionable_verb() {
 }
 
 #[test]
-fn cli_docs_check_headings_json_reports_missing_heading() {
-    let root = temp_workspace("docs-check-headings");
-    fs::create_dir_all(root.join("docs/guides")).expect("mkdir guides");
-    fs::write(
-        root.join("docs/guides/example.md"),
-        "# Example\n\n## Something Else\n",
-    )
-    .expect("write guide");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
+fn cli_docs_checks_report_findings_in_json() {
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+    );
+    let cases: &[Case] = &[
+        (
             "headings",
             "docs/guides/example.md",
-            "--require-heading",
-            "## Vision Alignment",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.heading-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-heading");
-}
-
-#[test]
-fn cli_docs_check_contains_json_reports_missing_text() {
-    let root = temp_workspace("docs-check-contains");
-    fs::create_dir_all(root.join("docs")).expect("mkdir docs");
-    fs::write(root.join("docs/example.md"), "# Example\n").expect("write doc");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
+            "# Example\n\n## Something Else\n",
+            &[
+                "headings",
+                "docs/guides/example.md",
+                "--require-heading",
+                "## Vision Alignment",
+            ],
+            "effigy.docs.heading-check.v1",
+            "missing-heading",
+        ),
+        (
             "contains",
             "docs/example.md",
-            "--require",
-            "Vision Target Delta",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.contains-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-text");
-}
-
-#[test]
-fn cli_docs_check_paths_json_reports_missing_path() {
-    let root = temp_workspace("docs-check-paths");
-    fs::write(root.join("README.md"), "# Fixture\n").expect("write readme");
-
-    let output = run_json_cli_command(
-        &root,
-        &["docs", "check", "paths", "README.md", "docs/README.md"],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.path-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "missing-path");
-}
-
-#[test]
-fn cli_docs_check_forbidden_json_reports_forbidden_text() {
-    let root = temp_workspace("docs-check-forbidden");
-    fs::write(root.join("AGENTS.md"), "Run `effigy tasks --repo .`\n").expect("write agents");
-
-    let output = run_json_cli_command(
-        &root,
-        &[
-            "docs",
-            "check",
+            "# Example\n",
+            &[
+                "contains",
+                "docs/example.md",
+                "--require",
+                "Vision Target Delta",
+            ],
+            "effigy.docs.contains-check.v1",
+            "missing-text",
+        ),
+        (
+            "paths",
+            "README.md",
+            "# Fixture\n",
+            &["paths", "README.md", "docs/README.md"],
+            "effigy.docs.path-check.v1",
+            "missing-path",
+        ),
+        (
             "forbidden",
             "AGENTS.md",
-            "--forbid",
-            "--repo .",
-        ],
-    );
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    let details: Value = serde_json::from_str(
-        parsed["error"]["message"]
-            .as_str()
-            .expect("json error payload"),
-    )
-    .expect("parse details");
-    assert_eq!(details["schema"], "effigy.docs.forbidden-check.v1");
-    assert_eq!(details["findings"][0]["kind"], "forbidden-text");
+            "Run `effigy tasks --repo .`\n",
+            &["forbidden", "AGENTS.md", "--forbid", "--repo ."],
+            "effigy.docs.forbidden-check.v1",
+            "forbidden-text",
+        ),
+    ];
+    for &(name, path, contents, args, schema, kind) in cases {
+        let root = temp_workspace(&format!("docs-check-{name}"));
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).expect("create parent");
+        fs::write(file, contents).expect("write fixture");
+        let mut command = vec!["docs", "check"];
+        command.extend_from_slice(args);
+        let output = run_json_cli_command(&root, &command);
+        assert!(!output.status.success(), "{name}");
+        let parsed = parse_stdout_json(&output);
+        let details: Value = serde_json::from_str(
+            parsed["error"]["message"]
+                .as_str()
+                .expect("json error payload"),
+        )
+        .expect("parse details");
+        assert_eq!(details["schema"], schema, "{name}");
+        assert_eq!(details["findings"][0]["kind"], kind, "{name}");
+    }
 }
 
 const CONTRACT_REPO_MANIFEST: &str = "[contracts]\nschema_index = \"docs/knowledge/contracts/json-schema-index.json\"\nselection_contract = \"docs/knowledge/contracts/json-selection-contract.json\"\n";

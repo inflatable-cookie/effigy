@@ -72,31 +72,20 @@ fn workspace_with_task(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn the_internal_header_marker_never_strips_a_local_json_envelope() {
-    let root = workspace_with_task("cli-json-marker-tasks-local");
-
-    let output = run(&root, &["tasks", "--json"]);
-
-    assert!(output.status.success(), "{output:?}");
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "tasks", "tasks --json");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1");
-    assert_suppressed_header(&output, "tasks --json");
-}
-
-#[test]
-fn the_internal_header_marker_never_strips_a_global_json_envelope() {
-    let root = workspace_with_task("cli-json-marker-tasks-global");
-
-    let output = run(&root, &["--json", "tasks"]);
-
-    assert!(output.status.success(), "{output:?}");
-    let parsed = parse_stdout(&output);
-    assert_envelope(&parsed, "tasks", "--json tasks");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1");
-    assert_suppressed_header(&output, "--json tasks");
+fn the_internal_header_marker_never_strips_a_tasks_json_envelope() {
+    for (name, args) in [
+        ("local", &["tasks", "--json"][..]),
+        ("global", &["--json", "tasks"][..]),
+    ] {
+        let root = workspace_with_task(&format!("cli-json-marker-tasks-{name}"));
+        let output = run(&root, args);
+        assert!(output.status.success(), "{name}: {output:?}");
+        let parsed = parse_stdout(&output);
+        assert_envelope(&parsed, "tasks", name);
+        assert_eq!(parsed["ok"], true, "{name}");
+        assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1", "{name}");
+        assert_suppressed_header(&output, name);
+    }
 }
 
 #[test]
