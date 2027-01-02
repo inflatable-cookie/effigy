@@ -41,42 +41,41 @@ use crate::runner::host_process::take_listener_progress;
 // deliberately builds longer than this container-only observation window.
 const LISTENER_OBSERVATION_BUDGET_SECS: u64 = 15;
 
+macro_rules! http_child {
+    ($preamble:expr, $status:expr, $body:expr) => {
+        concat!(
+            "import http.server, os\n",
+            $preamble,
+            "host, port = os.environ[\"EFFIGY_MANAGED_HOST_LISTENER_BIND\"].rsplit(\":\", 1)\n",
+            "class Handler(http.server.BaseHTTPRequestHandler):\n",
+            "    def do_GET(self):\n",
+            "        body = ",
+            $body,
+            "\n",
+            "        self.send_response(",
+            $status,
+            ")\n",
+            "        self.send_header(\"Content-Length\", str(len(body)))\n",
+            "        self.end_headers()\n",
+            "        if body:\n",
+            "            self.wfile.write(body)\n",
+            "    def log_message(self, *args): pass\n",
+            "http.server.HTTPServer((host, int(port)), Handler).serve_forever()\n",
+        )
+    };
+}
+
 /// A listener child that answers every request with 500. Its output also
 /// carries a secret-shaped value and far more text than a report may keep, so
 /// the failure has to bound and redact the child's own words.
-const REFUSING_CHILD: &str = r#"
-import http.server, os
-print("noise " * 300, flush=True)
-print("vite: internal server error", flush=True)
-print("DB_PASSWORD=hunter2", flush=True)
-bind = os.environ["EFFIGY_MANAGED_HOST_LISTENER_BIND"]
-host, port = bind.rsplit(":", 1)
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(500)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer((host, int(port)), Handler).serve_forever()
-"#;
+const REFUSING_CHILD: &str = http_child!(
+    "print(\"noise \" * 300, flush=True)\nprint(\"vite: internal server error\", flush=True)\nprint(\"DB_PASSWORD=hunter2\", flush=True)\n",
+    "500",
+    "b\"\""
+);
 
 /// A listener child that answers the declared status.
-const READY_CHILD: &str = r#"
-import http.server, os
-bind = os.environ["EFFIGY_MANAGED_HOST_LISTENER_BIND"]
-host, port = bind.rsplit(":", 1)
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b"ok"
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer((host, int(port)), Handler).serve_forever()
-"#;
+const READY_CHILD: &str = http_child!("", "200", "b\"ok\"");
 
 /// Accepts the readiness connection but closes it without an HTTP status.
 const NO_STATUS_CHILD: &str = r#"
@@ -107,20 +106,8 @@ raise SystemExit(17)
 
 /// A listener child that answers the declared `/health` with 200 and any other
 /// readiness path with 503, so a changed declaration's live probe refuses it.
-const PATH_SENSITIVE_CHILD: &str = r#"
-import http.server, os
-bind = os.environ["EFFIGY_MANAGED_HOST_LISTENER_BIND"]
-host, port = bind.rsplit(":", 1)
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        status = 200 if self.path == "/health" else 503
-        self.send_response(status)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-    def log_message(self, *args):
-        pass
-http.server.HTTPServer((host, int(port)), Handler).serve_forever()
-"#;
+const PATH_SENSITIVE_CHILD: &str =
+    http_child!("", "200 if self.path == \"/health\" else 503", "b\"\"");
 
 /// A listener child that exits if its bind barrier is not released. Releasing
 /// the barrier after failure must not let a settled generation publish late.
@@ -357,11 +344,33 @@ domain_defaults = {{ tls = false }}
 }
 
 impl ExposureFixture {
+    fn two_listeners(
+        label: &str,
+        front: &'static str,
+        api: &'static str,
+        health_timeout_secs: u64,
+    ) -> Self {
+        Self::new(
+            label,
+            &[
+                FixtureListener {
+                    name: "front",
+                    domain: FRONT_DOMAIN,
+                    child: front,
+                },
+                FixtureListener {
+                    name: "api",
+                    domain: API_DOMAIN,
+                    child: api,
+                },
+            ],
+            health_timeout_secs,
+        )
+    }
+
     /// `listeners` are declared in order; `health_timeout_secs` is the
     /// bring-up's observation budget.
     fn new(label: &str, listeners: &[FixtureListener], health_timeout_secs: u64) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let ambient_env = clean_fixture_environment();
         let temp = effigy_test_support::Fixture::workspace(&format!("effigy-exposure-{label}-"))
             .expect("fresh private root");
@@ -419,22 +428,14 @@ impl ExposureFixture {
 
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("mkdir bin");
-        let docker = bin.join("docker");
-        std::fs::write(
-            &docker,
-            FAKE_DOCKER.replace("@STATE@", &state.display().to_string()),
-        )
-        .expect("write fake docker");
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake docker");
-        let colima = bin.join("colima");
-        std::fs::write(
-            &colima,
+        super::rhai_script_tests::write_executable(
+            &bin.join("docker"),
+            &FAKE_DOCKER.replace("@STATE@", &state.display().to_string()),
+        );
+        super::rhai_script_tests::write_executable(
+            &bin.join("colima"),
             "#!/bin/sh\ncase \"${1:-}\" in\n  status) printf 'Running\\n' ;;\nesac\nexit 0\n",
-        )
-        .expect("write fake colima");
-        std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake colima");
+        );
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("mkdir private HOME");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
@@ -586,10 +587,8 @@ impl ExposureFixture {
         self.rewrite_manifest();
     }
 
-    /// Stop everything this fixture started: host processes first, so no
-    /// supervisor or child outlives the test.
-    fn down(&self) {
-        let stopped = run_container_command(ContainerArgs {
+    fn run_down(&self) -> Result<String, crate::runner::error::RunnerError> {
+        run_container_command(ContainerArgs {
             subcommand: ContainerSubcommand::Down {
                 name: Some("e2e".to_owned()),
                 system: None,
@@ -603,7 +602,13 @@ impl ExposureFixture {
             },
             repo_override: Some(self.repo()),
             output_json: false,
-        });
+        })
+    }
+
+    /// Stop everything this fixture started: host processes first, so no
+    /// supervisor or child outlives the test.
+    fn down(&self) {
+        let stopped = self.run_down();
         assert!(
             stopped.is_ok(),
             "the fixture's own down must settle: {stopped:?}"
@@ -634,21 +639,22 @@ impl Drop for ExposureFixture {
                 }
             }
         }
-        let _ = run_container_command(ContainerArgs {
-            subcommand: ContainerSubcommand::Down {
-                name: Some("e2e".to_owned()),
-                system: None,
-                global: false,
-                project: None,
-                profile: None,
-                volumes: false,
-                no_vm_cache_drop: false,
-                expect_lease_id: None,
-                expect_lease_revision: None,
-            },
-            repo_override: Some(self.repo()),
-            output_json: false,
-        });
+        let _ = self.run_down();
+    }
+}
+
+fn assert_routes(table: &BTreeMap<String, DesiredRoute>, present: &[&str], absent: &[&str]) {
+    for domain in present {
+        assert!(
+            table.contains_key(*domain),
+            "expected route `{domain}` to be published: {table:?}"
+        );
+    }
+    for domain in absent {
+        assert!(
+            !table.contains_key(*domain),
+            "expected route `{domain}` to be absent: {table:?}"
+        );
     }
 }
 
@@ -848,22 +854,8 @@ fn detached_up_json_names_partial_exposure_and_the_withheld_listener() {
 #[test]
 fn detached_up_settles_retrying_failures_before_detaching_healthy_listeners() {
     for collision in [true, false] {
-        let fixture = ExposureFixture::new(
-            "retrying-failure",
-            &[
-                FixtureListener {
-                    name: "front",
-                    domain: FRONT_DOMAIN,
-                    child: REFUSING_CHILD,
-                },
-                FixtureListener {
-                    name: "api",
-                    domain: API_DOMAIN,
-                    child: READY_CHILD,
-                },
-            ],
-            30,
-        );
+        let fixture =
+            ExposureFixture::two_listeners("retrying-failure", REFUSING_CHILD, READY_CHILD, 30);
         let manifest_path = fixture.repo().join("effigy.toml");
         let manifest = std::fs::read_to_string(&manifest_path).expect("fixture manifest");
         std::fs::write(
@@ -930,20 +922,10 @@ fn detached_up_waits_for_a_cold_listener_and_starts_its_dependent() {
     let slow = format!(
         "import time\nprint('Compiling fixture-api', flush=True)\ntime.sleep(18)\n{READY_CHILD}"
     );
-    let mut fixture = ExposureFixture::new(
+    let mut fixture = ExposureFixture::two_listeners(
         "cold-listener",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
+        READY_CHILD,
+        READY_CHILD,
         LISTENER_OBSERVATION_BUDGET_SECS,
     );
     fixture.set_listener_dependency("api", &["front"]);
@@ -1086,80 +1068,103 @@ fn detached_up_honors_the_listeners_own_readiness_timeout() {
     fixture.down();
 }
 
-/// An actual sibling failure does not prevent a later independent listener
-/// from restarting and publishing its new generation.
+/// A second activation after an independent sibling fails still restarts a
+/// healthy listener, reconciles only the current declaration's domain, and
+/// withholds and settles a listener whose current readiness fails.
 #[test]
-fn detached_up_second_activation_restarts_a_healthy_listener_after_sibling_failure() {
-    let mut fixture = ExposureFixture::new(
-        "reconcile",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
-        30,
-    );
-    let first = fixture
-        .up(false)
-        .expect("the first activation exposes both listeners");
-    assert!(first.contains("front"), "{first}");
-    let published = fixture
-        .routes()
-        .get(API_DOMAIN)
-        .expect("the first activation publishes the api route")
-        .managed_listener
-        .clone();
-    assert!(published.is_some(), "the api route names its generation");
+fn detached_up_second_activation_reconciles_independent_listeners() {
+    #[derive(Clone, Copy)]
+    enum SecondActivationCase {
+        RestartHealthy,
+        ChangedDomain,
+        ChangedReadiness,
+    }
 
-    // The next activation: the first child exits, and the independent api
-    // still restarts rather than being skipped by a spent container budget.
-    fixture.set_listener_child("front", CLOSED_PORT_CHILD);
-    fixture.set_health_budget(LISTENER_OBSERVATION_BUDGET_SECS);
-    let error = fixture
-        .up(false)
-        .expect_err("the listener that never binds withholds only its own route");
-    let text = error.to_string();
-    assert!(
-        text.contains("partial exposure"),
-        "the second activation reports partial exposure: {text}"
-    );
-    assert!(
-        text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
-        "the listener that never opened is withheld: {text}"
-    );
-    assert!(
-        !text.contains("`api` kept route"),
-        "a listener the previous activation published is never called withheld: {text}"
-    );
-    assert!(
-        text.contains(&format!("{API_DOMAIN} ->")),
-        "the healthy listener stays in the exposed routes: {text}"
-    );
+    for case in [
+        SecondActivationCase::RestartHealthy,
+        SecondActivationCase::ChangedDomain,
+        SecondActivationCase::ChangedReadiness,
+    ] {
+        let (label, api_child) = match case {
+            SecondActivationCase::RestartHealthy => ("reconcile", READY_CHILD),
+            SecondActivationCase::ChangedDomain => ("changed-declaration", READY_CHILD),
+            SecondActivationCase::ChangedReadiness => ("changed-readiness", PATH_SENSITIVE_CHILD),
+        };
+        let mut fixture = ExposureFixture::two_listeners(label, READY_CHILD, api_child, 30);
+        let first = fixture
+            .up(false)
+            .expect("the first activation exposes both listeners");
+        assert!(first.contains("front"), "{first}");
+        let published = fixture
+            .routes()
+            .get(API_DOMAIN)
+            .expect("the first activation publishes the api route")
+            .managed_listener
+            .clone();
+        assert!(published.is_some(), "the api route names its generation");
 
-    let table = fixture.routes();
-    assert!(
-        table.contains_key(CONTAINER_DOMAIN),
-        "the container's verified route stays published: {table:?}"
-    );
-    let api = table
-        .get(API_DOMAIN)
-        .unwrap_or_else(|| panic!("the healthy listener keeps its route: {table:?}"));
-    assert_ne!(
-        api.managed_listener, published,
-        "the independent listener publishes its replacement generation"
-    );
-    assert!(
-        !table.contains_key(FRONT_DOMAIN),
-        "the listener that never opened has no route: {table:?}"
-    );
-    fixture.down();
+        match case {
+            SecondActivationCase::RestartHealthy => {}
+            SecondActivationCase::ChangedDomain => {
+                fixture.set_listener_domain("api", CHANGED_API_DOMAIN);
+            }
+            SecondActivationCase::ChangedReadiness => {
+                fixture.set_listener_readiness_path("api", "/health-broken");
+            }
+        }
+        fixture.set_listener_child("front", CLOSED_PORT_CHILD);
+        fixture.set_health_budget(LISTENER_OBSERVATION_BUDGET_SECS);
+        let error = fixture
+            .up(false)
+            .expect_err("the second activation reports partial exposure");
+        let text = error.to_string();
+        let table = fixture.routes();
+
+        match case {
+            SecondActivationCase::RestartHealthy => {
+                assert!(text.contains("partial exposure"), "{text}");
+                assert!(
+                    text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
+                    "{text}"
+                );
+                assert!(!text.contains("`api` kept route"), "{text}");
+                assert!(text.contains(&format!("{API_DOMAIN} ->")), "{text}");
+                assert_routes(&table, &[CONTAINER_DOMAIN, API_DOMAIN], &[FRONT_DOMAIN]);
+                assert_ne!(
+                    table[API_DOMAIN].managed_listener, published,
+                    "the independent listener publishes its replacement generation"
+                );
+            }
+            SecondActivationCase::ChangedDomain => {
+                assert!(
+                    text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains(&format!("`api` kept route {CHANGED_API_DOMAIN} withheld")),
+                    "{text}"
+                );
+                assert_routes(&table, &[CHANGED_API_DOMAIN], &[API_DOMAIN]);
+            }
+            SecondActivationCase::ChangedReadiness => {
+                assert!(
+                    text.contains(&format!("`api` kept route {API_DOMAIN} withheld")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("/health-broken") && text.contains("status_mismatch"),
+                    "{text}"
+                );
+                assert!(text.contains("HTTP 503"), "{text}");
+                assert!(
+                    text.contains("settled before this activation returned"),
+                    "{text}"
+                );
+                assert_routes(&table, &[CONTAINER_DOMAIN], &[API_DOMAIN]);
+            }
+        }
+        fixture.down();
+    }
 }
 
 /// A listener that actually exits is settled before the command returns.
@@ -1230,120 +1235,6 @@ fn detached_up_never_publishes_a_failed_listener_after_return() {
     assert!(
         record.closed(),
         "the failed run is settled before reporting"
-    );
-    fixture.down();
-}
-
-/// A replacement publishes the current domain and withdraws the old one even
-/// when an independent sibling failed during the same activation.
-#[test]
-fn detached_up_reconciles_only_the_current_declaration() {
-    let mut fixture = ExposureFixture::new(
-        "changed-declaration",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
-        30,
-    );
-    fixture
-        .up(false)
-        .expect("the first activation exposes both listeners");
-    assert!(fixture.routes().contains_key(API_DOMAIN));
-
-    // The second listener's declared domain changes; the first child exits.
-    // The second listener still replaces its old generation.
-    fixture.set_listener_domain("api", CHANGED_API_DOMAIN);
-    fixture.set_listener_child("front", CLOSED_PORT_CHILD);
-    fixture.set_health_budget(LISTENER_OBSERVATION_BUDGET_SECS);
-    let error = fixture
-        .up(false)
-        .expect_err("the sibling failure is reported with partial exposure");
-    let text = error.to_string();
-    assert!(
-        text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
-        "the listener that never bound is withheld: {text}"
-    );
-    assert!(
-        !text.contains(&format!("`api` kept route {CHANGED_API_DOMAIN} withheld")),
-        "the replacement is exposed: {text}"
-    );
-    let table = fixture.routes();
-    assert!(table.contains_key(CHANGED_API_DOMAIN), "{table:?}");
-    assert!(
-        !table.contains_key(API_DOMAIN),
-        "the settled generation no longer serves the route it published: {table:?}"
-    );
-    fixture.down();
-}
-
-/// A replacement that fails its current readiness is withheld and settled,
-/// withdrawing its previous route and naming the observed status.
-#[test]
-fn detached_up_withholds_a_listener_that_fails_its_current_readiness() {
-    let mut fixture = ExposureFixture::new(
-        "changed-readiness",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: PATH_SENSITIVE_CHILD,
-            },
-        ],
-        30,
-    );
-    fixture
-        .up(false)
-        .expect("the first activation exposes both listeners");
-    assert!(fixture.routes().contains_key(API_DOMAIN));
-
-    // The second listener's new readiness path answers 503; the first child
-    // exits. The second listener must still verify its current declaration.
-    fixture.set_listener_readiness_path("api", "/health-broken");
-    fixture.set_listener_child("front", CLOSED_PORT_CHILD);
-    fixture.set_health_budget(LISTENER_OBSERVATION_BUDGET_SECS);
-    let error = fixture
-        .up(false)
-        .expect_err("a listener that fails its current readiness has no route");
-    let text = error.to_string();
-    assert!(
-        text.contains(&format!("`api` kept route {API_DOMAIN} withheld")),
-        "the current declaration's route is withheld: {text}"
-    );
-    assert!(
-        text.contains("/health-broken") && text.contains("status_mismatch"),
-        "the refusal names the current readiness request: {text}"
-    );
-    assert!(
-        text.contains("HTTP 503"),
-        "the refusal carries the status it observed: {text}"
-    );
-    assert!(
-        text.contains("settled before this activation returned"),
-        "the generation that failed the current readiness is settled: {text}"
-    );
-
-    let table = fixture.routes();
-    assert!(
-        !table.contains_key(API_DOMAIN),
-        "the withheld listener's route is withdrawn from the store: {table:?}"
-    );
-    assert!(
-        table.contains_key(CONTAINER_DOMAIN),
-        "the container's verified route stays published: {table:?}"
     );
     fixture.down();
 }
@@ -1439,91 +1330,77 @@ fn detached_up_redacts_fully_captured_boundary_values_on_all_surfaces() {
     fixture.down();
 }
 
-/// A dependent whose dependency is withheld withholds its own route, and the
-/// generation it used to run is settled: a dependency declaration that changed
-/// since that generation started must not leave its old route served behind a
-/// report that withholds it (effigy#455).
+/// A newly declared dependent whose dependency is withheld settles its prior
+/// generation for both cleanup paths: a dependency that refuses readiness and
+/// a dependency whose build exits before binding (effigy#455).
 #[test]
-fn detached_up_withholds_a_dependent_whose_dependency_is_withheld() {
-    let mut fixture = ExposureFixture::new(
-        "dependent",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
-        30,
-    );
-    fixture
-        .up(false)
-        .expect("the first activation exposes both listeners independently");
-    assert!(fixture.routes().contains_key(API_DOMAIN));
+fn detached_up_withholds_dependent_and_settles_old_generation() {
+    for (label, front_child, budget, expected_reason, forbid_exposed) in [
+        (
+            "dependent",
+            REFUSING_CHILD,
+            None,
+            "no longer serves a route this activation does not expose",
+            false,
+        ),
+        (
+            "dependent-budget",
+            CLOSED_PORT_CHILD,
+            Some(LISTENER_OBSERVATION_BUDGET_SECS),
+            "its dependency `front` did not become ready",
+            true,
+        ),
+    ] {
+        let mut fixture = ExposureFixture::two_listeners(label, READY_CHILD, READY_CHILD, 30);
+        fixture
+            .up(false)
+            .expect("the first activation exposes both listeners independently");
+        assert!(fixture.routes().contains_key(API_DOMAIN));
 
-    // The next declaration chains api on front, and front refuses readiness.
-    fixture.set_listener_dependency("api", &["front"]);
-    fixture.set_listener_child("front", REFUSING_CHILD);
-    let error = fixture
-        .up(false)
-        .expect_err("a withheld dependency withholds its dependent");
-    let text = error.to_string();
-    assert!(
-        text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
-        "the failing dependency is withheld: {text}"
-    );
-    assert!(
-        text.contains(&format!("`api` kept route {API_DOMAIN} withheld")),
-        "the dependent is withheld: {text}"
-    );
-    assert!(
-        text.contains("its dependency `front`"),
-        "the dependent names the dependency that withheld it: {text}"
-    );
-    assert!(
-        text.contains("no longer serves a route this activation does not expose"),
-        "the dependent's previous generation is settled: {text}"
-    );
-
-    let table = fixture.routes();
-    assert!(
-        !table.contains_key(FRONT_DOMAIN),
-        "the withheld dependency has no route: {table:?}"
-    );
-    assert!(
-        !table.contains_key(API_DOMAIN),
-        "the dependent's previous generation no longer serves its route: {table:?}"
-    );
-    assert!(
-        table.contains_key(CONTAINER_DOMAIN),
-        "the container's verified route stays published: {table:?}"
-    );
-    fixture.down();
+        fixture.set_listener_dependency("api", &["front"]);
+        fixture.set_listener_child("front", front_child);
+        if let Some(secs) = budget {
+            fixture.set_health_budget(secs);
+        }
+        let error = fixture
+            .up(false)
+            .expect_err("a withheld dependency withholds its dependent");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
+            "{label}: the failing dependency is withheld: {text}"
+        );
+        assert!(
+            text.contains(&format!("`api` kept route {API_DOMAIN} withheld")),
+            "{label}: the dependent is withheld: {text}"
+        );
+        assert!(
+            text.contains("its dependency `front`"),
+            "{label}: the dependent names the dependency that withheld it: {text}"
+        );
+        assert!(
+            text.contains(expected_reason),
+            "{label}: expected `{expected_reason}`: {text}"
+        );
+        if forbid_exposed {
+            assert!(
+                !text.contains(&format!("{API_DOMAIN} ->")),
+                "{label}: the dependent is never reported exposed: {text}"
+            );
+        }
+        assert_routes(
+            &fixture.routes(),
+            &[CONTAINER_DOMAIN],
+            &[FRONT_DOMAIN, API_DOMAIN],
+        );
+        fixture.down();
+    }
 }
 
 #[test]
 fn detached_up_stops_a_previous_process_when_its_new_dependency_is_withheld() {
-    let mut fixture = ExposureFixture::new(
-        "plain-dependent",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
-        30,
-    );
+    let mut fixture =
+        ExposureFixture::two_listeners("plain-dependent", READY_CHILD, READY_CHILD, 30);
     // Start api as a plain process, independently of front.
     let declare_plain_api = |fixture: &ExposureFixture| {
         let path = fixture.repo().join("effigy.toml");
@@ -1566,73 +1443,6 @@ fn detached_up_stops_a_previous_process_when_its_new_dependency_is_withheld() {
         "the plain dependent's previous generation must stop too"
     );
     assert!(fixture.routes().contains_key(CONTAINER_DOMAIN));
-    fixture.down();
-}
-
-/// An actual prerequisite exit withholds a newly declared dependent and
-/// settles the independent generation it ran before.
-#[test]
-fn detached_up_build_exit_settles_a_withheld_dependents_old_generation() {
-    let mut fixture = ExposureFixture::new(
-        "dependent-budget",
-        &[
-            FixtureListener {
-                name: "front",
-                domain: FRONT_DOMAIN,
-                child: READY_CHILD,
-            },
-            FixtureListener {
-                name: "api",
-                domain: API_DOMAIN,
-                child: READY_CHILD,
-            },
-        ],
-        30,
-    );
-    fixture
-        .up(false)
-        .expect("the first activation exposes both listeners independently");
-    assert!(fixture.routes().contains_key(API_DOMAIN));
-
-    // The next declaration chains api on front, whose build now exits before
-    // binding. The dependent's previous generation must be settled too.
-    fixture.set_listener_dependency("api", &["front"]);
-    fixture.set_listener_child("front", CLOSED_PORT_CHILD);
-    fixture.set_health_budget(LISTENER_OBSERVATION_BUDGET_SECS);
-    let error = fixture
-        .up(false)
-        .expect_err("the declared chain withholds both routes");
-    let text = error.to_string();
-    assert!(
-        text.contains(&format!("`front` kept route {FRONT_DOMAIN} withheld")),
-        "the listener that never bound is withheld: {text}"
-    );
-    assert!(
-        text.contains(&format!("`api` kept route {API_DOMAIN} withheld")),
-        "the dependent is withheld, not reconciled: {text}"
-    );
-    assert!(
-        !text.contains(&format!("{API_DOMAIN} ->")),
-        "the dependent is never reported exposed: {text}"
-    );
-    assert!(
-        text.contains("its dependency `front` did not become ready"),
-        "the dependent names the withheld dependency: {text}"
-    );
-
-    let table = fixture.routes();
-    assert!(
-        !table.contains_key(FRONT_DOMAIN),
-        "the settled listener has no route: {table:?}"
-    );
-    assert!(
-        !table.contains_key(API_DOMAIN),
-        "the dependent's old generation no longer serves its route: {table:?}"
-    );
-    assert!(
-        table.contains_key(CONTAINER_DOMAIN),
-        "the container's verified route stays published: {table:?}"
-    );
     fixture.down();
 }
 

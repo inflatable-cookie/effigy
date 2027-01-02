@@ -485,63 +485,41 @@ fn direct_builder_without_ports_activates_and_execs_with_current_checkout_labels
 }
 
 #[test]
-fn direct_builder_refuses_exec_when_checkout_label_names_another_checkout() {
+fn direct_builder_refuses_exec_for_invalid_ownership_labels() {
     let _lock = lock_test();
-    let outcome = run_direct_builder_activation("wrong-checkout", "wrong_checkout");
-
-    let error = outcome
-        .result
-        .expect_err("wrong checkout label must refuse before exec");
-    assert!(is_owned_binding_refusal(&error), "{error}");
-    assert!(
-        !outcome
-            .docker_args
-            .lines()
-            .any(|line| line.starts_with("exec "))
-            && !outcome.docker_args.contains(" restart"),
-        "no exec may run for a foreign checkout: {}",
-        outcome.docker_args
-    );
-}
-
-#[test]
-fn direct_builder_refuses_exec_for_unlabelled_preexisting_container() {
-    let _lock = lock_test();
-    let outcome = run_direct_builder_activation("unlabelled", "unlabelled");
-
-    let error = outcome
-        .result
-        .expect_err("an unlabelled preexisting builder must not be adopted");
-    assert!(is_owned_binding_refusal(&error), "{error}");
-    assert!(
-        !outcome
-            .docker_args
-            .lines()
-            .any(|line| line.starts_with("exec "))
-            && !outcome.docker_args.contains(" restart"),
-        "no exec may run for an unlabelled container: {}",
-        outcome.docker_args
-    );
-}
-
-#[test]
-fn direct_builder_refuses_exec_for_foreign_scope_label() {
-    let _lock = lock_test();
-    let outcome = run_direct_builder_activation("foreign-scope", "foreign_scope");
-
-    let error = outcome
-        .result
-        .expect_err("a foreign scope label must refuse before exec");
-    assert!(is_owned_binding_refusal(&error), "{error}");
-    assert!(
-        !outcome
-            .docker_args
-            .lines()
-            .any(|line| line.starts_with("exec "))
-            && !outcome.docker_args.contains(" restart"),
-        "no exec may run for a foreign scope: {}",
-        outcome.docker_args
-    );
+    for (label, mode, expect_msg, no_exec_msg) in [
+        (
+            "wrong-checkout",
+            "wrong_checkout",
+            "wrong checkout label must refuse before exec",
+            "no exec may run for a foreign checkout",
+        ),
+        (
+            "unlabelled",
+            "unlabelled",
+            "an unlabelled preexisting builder must not be adopted",
+            "no exec may run for an unlabelled container",
+        ),
+        (
+            "foreign-scope",
+            "foreign_scope",
+            "a foreign scope label must refuse before exec",
+            "no exec may run for a foreign scope",
+        ),
+    ] {
+        let outcome = run_direct_builder_activation(label, mode);
+        let error = outcome.result.expect_err(expect_msg);
+        assert!(is_owned_binding_refusal(&error), "{mode}: {error}");
+        assert!(
+            !outcome
+                .docker_args
+                .lines()
+                .any(|line| line.starts_with("exec "))
+                && !outcome.docker_args.contains(" restart"),
+            "{no_exec_msg}: {}",
+            outcome.docker_args
+        );
+    }
 }
 
 /// Readiness retries the owned-binding check until its deadline, so a refused
