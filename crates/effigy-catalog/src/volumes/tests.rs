@@ -93,20 +93,6 @@ fn list_all_volumes_command_format() {
 }
 
 #[test]
-fn inspect_volume_command_format() {
-    let cmd = inspect_volume_command("my-project-db-data");
-    assert_eq!(cmd.program, "docker");
-    assert_eq!(cmd.args, vec!["volume", "inspect", "my-project-db-data"]);
-}
-
-#[test]
-fn volume_usage_command_format() {
-    let cmd = volume_usage_command("/var/lib/docker/volumes/my-project/_data");
-    assert_eq!(cmd.program, "__effigy_volume_usage");
-    assert_eq!(cmd.args, vec!["/var/lib/docker/volumes/my-project/_data"]);
-}
-
-#[test]
 fn volume_usage_batch_command_format() {
     let cmd = volume_usage_batch_command(&[
         "/var/lib/docker/volumes/one/_data".to_string(),
@@ -190,8 +176,8 @@ fn parse_listed_resource_names_rejects_json_listings() {
 }
 
 #[test]
-fn parse_inspect_volume_metadata_reads_mount_and_size() {
-    let metadata = parse_inspect_volume_metadata(
+fn parse_inspect_volume_metadata_list_reads_multiple_entries() {
+    let entries = parse_inspect_volume_metadata_list(
         r#"[{
             "Name": "proj-db-data",
             "Mountpoint": "/var/lib/docker/volumes/proj-db-data/_data",
@@ -199,34 +185,6 @@ fn parse_inspect_volume_metadata_reads_mount_and_size() {
                 "com.effigy.managed": "true",
                 "com.effigy.repo-root": "/tmp/demo"
             },
-            "UsageData": {
-                "Size": 4096
-            }
-        }]"#,
-    )
-    .expect("metadata");
-
-    assert_eq!(metadata.name, "proj-db-data");
-    assert_eq!(
-        metadata.mount_point.as_deref(),
-        Some("/var/lib/docker/volumes/proj-db-data/_data")
-    );
-    assert_eq!(metadata.size_bytes, Some(4096));
-    assert_eq!(
-        metadata
-            .labels
-            .get("com.effigy.repo-root")
-            .map(String::as_str),
-        Some("/tmp/demo")
-    );
-}
-
-#[test]
-fn parse_inspect_volume_metadata_list_reads_multiple_entries() {
-    let entries = parse_inspect_volume_metadata_list(
-        r#"[{
-            "Name": "proj-db-data",
-            "Mountpoint": "/var/lib/docker/volumes/proj-db-data/_data",
             "UsageData": { "Size": 4096 }
         }, {
             "Name": "proj-cache-data",
@@ -236,6 +194,18 @@ fn parse_inspect_volume_metadata_list_reads_multiple_entries() {
 
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].name, "proj-db-data");
+    assert_eq!(
+        entries[0].mount_point.as_deref(),
+        Some("/var/lib/docker/volumes/proj-db-data/_data")
+    );
+    assert_eq!(entries[0].size_bytes, Some(4096));
+    assert_eq!(
+        entries[0]
+            .labels
+            .get("com.effigy.repo-root")
+            .map(String::as_str),
+        Some("/tmp/demo")
+    );
     assert_eq!(entries[1].name, "proj-cache-data");
 }
 
@@ -271,12 +241,6 @@ fn parse_inspect_volume_metadata_list_strict_requires_array_and_listed_names() {
     )
     .unwrap_err();
     assert!(nameless.contains("Name"));
-}
-
-#[test]
-fn parse_volume_usage_bytes_reads_kibibytes_output() {
-    let parsed = parse_volume_usage_bytes("2048\t/var/lib/docker/volumes/demo/_data\n");
-    assert_eq!(parsed, Some(2_097_152));
 }
 
 #[test]

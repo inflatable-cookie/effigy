@@ -33,26 +33,8 @@ pub enum ComposeBackend {
     ColimaNerdctl,
 }
 
-/// Resolve which compose backend to use.
-///
-/// Precedence:
-/// - explicit env override
-/// - user-global backend preference
-/// - ambient runtime detection
-pub fn resolve_compose_backend() -> ComposeBackend {
-    #[cfg(test)]
-    if let Some(backend) = tests::test_compose_backend_override() {
-        return backend;
-    }
-    let detection = crate::backend::ambient_detection(compose_backend_detection());
-    let backend_id = crate::backend::detected_backend(&detection);
-    ComposeBackend::from_backend_id(&backend_id)
-}
-
-pub fn resolve_compose_backend_for_policy(policy: &EffectiveContainerPolicy) -> ComposeBackend {
-    resolve_compose_backend_for_repo(Path::new("."), policy)
-}
-
+/// Resolve which compose backend `policy` runs on, with the precedence of
+/// [`crate::backend::exact_backend`].
 pub fn resolve_compose_backend_for_repo(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,

@@ -266,23 +266,6 @@ pub fn render_tracked_exec_command(
     )
 }
 
-/// One `container <name> shell --command` invocation against the same exec
-/// surface managed exec workloads attach through.
-pub fn managed_container_shell_command(
-    executable: &str,
-    container_name: Option<&str>,
-    inner_command: &str,
-    repo_root: &Path,
-) -> String {
-    let repo = shell_quote(&repo_root.display().to_string());
-    effigy_container_command(
-        executable,
-        container_name,
-        &format!("shell --command {}", shell_quote(inner_command)),
-        &repo,
-    )
-}
-
 fn rewrite_command_for_container(
     command: &str,
     repo_root: &Path,
@@ -334,10 +317,6 @@ pub fn container_exec_command(
         shell_quote(&container_local_bin.display().to_string()),
         rewritten_command
     )
-}
-
-pub fn managed_gateway_command(executable: &str) -> String {
-    format!("env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 {executable} gateway up")
 }
 
 pub fn resolve_effigy_invocation_prefix() -> Result<String, std::io::Error> {
@@ -436,7 +415,7 @@ fn yes_no(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        managed_container_shell_command, managed_exec_command, managed_shell_command,
+        managed_exec_command, managed_shell_command,
         resolve_effigy_invocation_prefix, ManagedExecRequest,
     };
     use std::path::Path;
@@ -535,21 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn managed_container_shell_command_targets_the_same_exec_surface() {
-        let rendered = managed_container_shell_command(
-            "effigy",
-            Some("web"),
-            "kill -TERM -- -4242",
-            Path::new("/tmp/repo"),
-        );
-
-        assert_eq!(
-            rendered,
-            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 effigy container web shell --command 'kill -TERM -- -4242' --repo /tmp/repo"
-        );
-    }
-
-    #[test]
     fn managed_exec_command_rewrites_host_repo_paths_for_container_commands() {
         let rendered = managed_exec_command(request(
             Path::new("/Users/tom/repo"),
@@ -633,16 +597,6 @@ mod tests {
         assert_eq!(
             rendered,
             "exec env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 effigy container web shell --service workspace --repo /tmp/repo"
-        );
-    }
-
-    #[test]
-    fn managed_gateway_command_suppresses_header_output() {
-        let rendered = super::managed_gateway_command("effigy");
-
-        assert_eq!(
-            rendered,
-            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 effigy gateway up"
         );
     }
 }

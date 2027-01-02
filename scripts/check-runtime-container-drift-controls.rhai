@@ -133,11 +133,11 @@ fs::write_file(
 );
 fs::write_file(
     path::join(runner, "exec_command/transport.rs"),
-    "fn adapter() { let _ = resolve_compose_backend(); let _ = compose_args(policy, [\"exec\"]); }\n",
+    "fn adapter() { let _ = resolve_compose_backend_for_repo(root, policy); let _ = compose_args(policy, [\"exec\"]); }\n",
 );
 fs::write_file(
     path::join(runner, "container_runtime_prep/prep.rs"),
-    "fn adapter() { let _ = resolve_compose_backend(); let _ = compose_args(policy, [\"up\"]); }\n",
+    "fn adapter() { let _ = resolve_compose_backend_for_repo(root, policy); let _ = compose_args(policy, [\"up\"]); }\n",
 );
 fs::write_file(
     path::join(runner, "container_command/lifecycle/prepare.rs"),
@@ -145,11 +145,11 @@ fs::write_file(
 );
 fs::write_file(
     path::join(runner, "exec_command/transport/argv.rs"),
-    "fn adapter() { let _ = resolve_compose_backend(); }\n",
+    "fn adapter() { let _ = resolve_compose_backend_for_repo(root, policy); }\n",
 );
 fs::write_file(
     path::join(runner, "container_command/gateway_registration/mod.rs"),
-    "fn adapter() {\n    let _ = resolve_compose_backend();\n    let _ = std::process::Command::new(\"colima\");\n}\n",
+    "fn adapter() {\n    let _ = resolve_compose_backend_for_repo(root, policy);\n    let _ = std::process::Command::new(\"colima\");\n}\n",
 );
 fs::write_file(
     path::join(runner, "container_command/lifecycle/up.rs"),
