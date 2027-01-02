@@ -9,7 +9,6 @@ not. In polyglot roots, detection can schedule both JavaScript and Rust suites.
 - `effigy test`
 - `effigy test --plan`
 - `effigy test --verbose-results`
-- `effigy test --tui`
 
 ## Detection Order
 
@@ -88,8 +87,7 @@ Effigy from inside a test (a task reference, a Rhai `effigy.*` call) therefore
 reuse that binary instead of rebuilding the workspace binary with `cargo run`.
 A rebuild can replace the running binary under another suite, and it costs a
 Cargo invocation per step. Set `EFFIGY_EXECUTABLE`
-yourself to test against a different build; the TUI and parallel paths carry the
-same value.
+yourself to test against a different build.
 
 `effigy test:focused` runs arbitrary `{args}`, so it cannot know which selected
 tests nest an invocation: it supplies this checkout's uplifted
@@ -257,6 +255,12 @@ If unset, Effigy defaults to `3` workers.
 Result rendering:
 - default is compact per-target status only,
 - `--verbose-results` includes runner/root/cargo-env-match/command details per target.
+
+Terminal output is the same plain output agents and CI read. Suites run in
+parallel, up to `max_parallel` at a time; each prints its own output as it runs,
+and the `Test Results` list follows once every suite has finished. There are no
+live test panes, and `--tui` is refused with a note that it is no longer needed.
+Ctrl-C stops every suite and leaves nothing running.
 
 ## Locked Focused Runs
 

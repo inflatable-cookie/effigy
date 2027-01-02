@@ -26,12 +26,11 @@ pub(crate) fn render_builtin_test_results(
     renderer.key_values(&[KeyValue::new("targets", ordered.len().to_string())])?;
     renderer.text("")?;
     for result in ordered {
-        // A suite that did not run is not a failure the suite reported, and
-        // neither state is ever rendered as a pass.
+        // A suite the stop ended is not a failure the suite reported, and is
+        // never rendered as a pass.
         let status = match result.outcome {
             BuiltinTestOutcome::Passed => "ok".to_owned(),
             BuiltinTestOutcome::Cancelled => "cancelled".to_owned(),
-            BuiltinTestOutcome::NotStarted => "not_started".to_owned(),
             BuiltinTestOutcome::Failed => match result.code {
                 Some(value) => format!("exit={value}"),
                 None => "failed".to_owned(),
@@ -80,8 +79,7 @@ pub(crate) fn append_builtin_test_filter_hint(
 /// Turn the run's per-suite results into the task's own outcome.
 ///
 /// A suite that reported a failure keeps the ordinary failed exit. Otherwise a
-/// run the operator stopped is a cancellation, whether its suites were ended by
-/// the stop or never started because of it, and the task carries the
+/// run whose stop ended a suite is a cancellation, and the task carries the
 /// interrupted convention (130) so a durable run record reads the same outcome
 /// the text and JSON do. Only a run in which every suite passed is a success.
 pub(crate) fn finalize_builtin_test_outcome(
@@ -91,7 +89,6 @@ pub(crate) fn finalize_builtin_test_outcome(
     passthrough: &[String],
     verbose_results: bool,
     output_json: bool,
-    stopped_by_user: bool,
 ) -> Result<Option<String>, BuiltinError> {
     let mut failures = results
         .iter()
@@ -118,16 +115,14 @@ pub(crate) fn finalize_builtin_test_outcome(
         return Ok(Some(rendered));
     }
 
-    // A completed failure is a failed check whatever else happened; a run the
-    // operator stopped (or one whose suite the session ended) is a
-    // cancellation, and a suite the stop never reached is still not started.
+    // A completed failure is a failed check whatever else happened; a run whose
+    // stop ended a suite is a cancellation.
     let cancelled = !results
         .iter()
         .any(|result| result.outcome == BuiltinTestOutcome::Failed)
-        && (stopped_by_user
-            || results
-                .iter()
-                .any(|result| result.outcome == BuiltinTestOutcome::Cancelled));
+        && results
+            .iter()
+            .any(|result| result.outcome == BuiltinTestOutcome::Cancelled);
     let rendered = render_builtin_test_outcome_rendered(
         results,
         targets,

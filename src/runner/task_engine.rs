@@ -68,6 +68,7 @@ pub(in crate::runner) use remote_task::remote_env_for_tests;
 #[cfg(test)]
 pub(in crate::runner) use run::after_key_lookup_for_test;
 pub(in crate::runner) use run::{fresh_request_id, fresh_run_id, request_run_stop};
+#[cfg(test)]
 pub(in crate::runner) use spawn_env::remaining as remaining_lifetime;
 pub(in crate::runner) use spawn_env::{
     apply_platform, explicit_platform, explicit_platform_arg, nested_capture, platform_override,

@@ -15,7 +15,6 @@ pub(super) fn build_builtin_test_plan_payload(
     target_set: &BuiltinTestTargetSet,
     requested_suite: Option<&str>,
     passthrough: &[String],
-    runtime_mode: &str,
 ) -> serde_json::Value {
     let target_values = target_set
         .targets
@@ -54,7 +53,7 @@ pub(super) fn build_builtin_test_plan_payload(
         json!({
             "request": task.name,
             "root": resolved_root.display().to_string(),
-            "runtime": runtime_mode,
+            "runtime": "text",
             "targets": target_values,
             "excluded_targets": target_set.excluded_targets,
             "warnings": target_set.warnings,

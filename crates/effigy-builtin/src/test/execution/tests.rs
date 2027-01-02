@@ -35,10 +35,6 @@ impl BuiltinRuntimePorts for ScratchPorts {
         self.env.clone()
     }
 
-    fn custody_holds_host_suites(&self) -> bool {
-        self.custody_marker.is_some()
-    }
-
     fn host_suite_custody(
         &self,
         label: &str,
@@ -531,10 +527,6 @@ fn nested_host_suite_routes_through_placement_and_refuses_only_on_remote_selecti
             self.env.clone()
         }
 
-        fn custody_holds_host_suites(&self) -> bool {
-            true
-        }
-
         fn host_suite_custody(
             &self,
             _label: &str,
@@ -967,192 +959,32 @@ fn a_host_suite_never_calls_container_routing() {
     );
 }
 
-use effigy_tui::multiprocess::{MultiProcessTuiOutcome, SessionEntry, SessionEntryState};
-
-/// A failed suite's code is the exit the session observed, not something
-/// re-read from the display record: a verified exit whose journal record
-/// failed still names its code, and a failure with no observed status names
-/// none.
-#[test]
-fn a_failed_suite_carries_the_exit_the_session_observed() {
-    let fixture = tempfile::tempdir().expect("fixture");
-
-    let unrecorded = suite_result(
-        named_suite(fixture.path(), "one"),
-        Some(&SessionEntryState::Failed {
-            detail: "unrecorded exit: journal unavailable".to_owned(),
-            exit: Some(7),
-        }),
-    );
-    assert_eq!(unrecorded.outcome, BuiltinTestOutcome::Failed);
-    assert_eq!(unrecorded.code, Some(7));
-
-    let unread = suite_result(
-        named_suite(fixture.path(), "two"),
-        Some(&SessionEntryState::Failed {
-            detail: "timed out".to_owned(),
-            exit: None,
-        }),
-    );
-    assert_eq!(unread.outcome, BuiltinTestOutcome::Failed);
-    assert_eq!(unread.code, None);
-}
-
-fn named_suite(root: &Path, name: &str) -> BuiltinTestRunnable {
-    let mut runnable = suite(root, "printf suite", BuiltinTargetRuntime::Host);
-    runnable.name = name.to_owned();
-    runnable
-}
-
-fn tui_outcome(
-    entries: Vec<(&str, SessionEntryState)>,
-    stopped_by_user: bool,
-) -> MultiProcessTuiOutcome {
-    MultiProcessTuiOutcome {
-        entries: entries
-            .into_iter()
-            .map(|(name, state)| SessionEntry {
-                name: name.to_owned(),
-                state,
-            })
-            .collect(),
-        stopped_by_user,
+fn exec_result(
+    name: &str,
+    outcome: BuiltinTestOutcome,
+    code: Option<i32>,
+) -> BuiltinTestExecResult {
+    BuiltinTestExecResult {
+        name: name.to_owned(),
+        runner: "suite".to_owned(),
+        root: PathBuf::from("/repo"),
+        command: "printf suite".to_owned(),
+        outcome,
+        code,
     }
 }
 
-/// The interactive projection: the session's recorded states decide every
-/// suite's result, and only a suite that ran and passed is a success. A
-/// suite the session ended is a cancellation whether the operator quit the
-/// session, stopped that one tab, or the run itself was stopped.
+/// Text, JSON and the task's own outcome agree on a stopped run: the passed
+/// suite stays a pass, the stopped suite is cancelled, and the run carries the
+/// interrupted exit, never a success exit.
 #[test]
-fn interactive_session_states_project_to_suite_outcomes() {
-    let fixture = tempfile::tempdir().expect("fixture");
-    let stopped = SessionEntryState::Stopped {
-        detail: "signal=15".to_owned(),
-    };
-    let cases = [
-        (
-            "stopped before the first member started",
-            vec![
-                ("one", SessionEntryState::NotStarted),
-                ("two", SessionEntryState::NotStarted),
-            ],
-            true,
-            vec![
-                BuiltinTestOutcome::NotStarted,
-                BuiltinTestOutcome::NotStarted,
-            ],
-        ),
-        (
-            "stopped after one member passed",
-            vec![("one", SessionEntryState::Passed), ("two", stopped.clone())],
-            true,
-            vec![BuiltinTestOutcome::Passed, BuiltinTestOutcome::Cancelled],
-        ),
-        (
-            "no member started",
-            vec![
-                ("one", SessionEntryState::NotStarted),
-                ("two", SessionEntryState::NotStarted),
-            ],
-            false,
-            vec![
-                BuiltinTestOutcome::NotStarted,
-                BuiltinTestOutcome::NotStarted,
-            ],
-        ),
-        (
-            "the session ended a member without the operator quitting",
-            vec![("one", SessionEntryState::Passed), ("two", stopped.clone())],
-            false,
-            vec![BuiltinTestOutcome::Passed, BuiltinTestOutcome::Cancelled],
-        ),
-        (
-            "every member passed",
-            vec![
-                ("one", SessionEntryState::Passed),
-                ("two", SessionEntryState::Passed),
-            ],
-            true,
-            vec![BuiltinTestOutcome::Passed, BuiltinTestOutcome::Passed],
-        ),
-        (
-            "one member failed",
-            vec![
-                ("one", SessionEntryState::Passed),
-                (
-                    "two",
-                    SessionEntryState::Failed {
-                        detail: "exit=7".to_owned(),
-                        exit: Some(7),
-                    },
-                ),
-            ],
-            false,
-            vec![BuiltinTestOutcome::Passed, BuiltinTestOutcome::Failed],
-        ),
+fn a_stopped_run_projects_one_outcome_everywhere() {
+    let results = vec![
+        exec_result("one", BuiltinTestOutcome::Passed, Some(0)),
+        exec_result("two", BuiltinTestOutcome::Cancelled, None),
     ];
 
-    for (case, entries, stopped_by_user, expected) in cases {
-        let runnable = vec![
-            named_suite(fixture.path(), "one"),
-            named_suite(fixture.path(), "two"),
-        ];
-        let outcome = tui_outcome(entries, stopped_by_user);
-        let results = builtin_test_results_from_tui(runnable, &outcome);
-        assert_eq!(
-            results
-                .iter()
-                .map(|result| result.outcome)
-                .collect::<Vec<BuiltinTestOutcome>>(),
-            expected,
-            "{case}"
-        );
-        assert_eq!(
-            results.iter().filter(|result| result.success()).count(),
-            expected.iter().filter(|outcome| outcome.success()).count(),
-            "only a passed suite is a success: {case}"
-        );
-    }
-}
-
-#[test]
-fn a_suite_the_session_never_supervised_never_reports_success() {
-    let fixture = tempfile::tempdir().expect("fixture");
-    let runnable = vec![named_suite(fixture.path(), "one")];
-    let outcome = tui_outcome(Vec::new(), true);
-
-    let results = builtin_test_results_from_tui(runnable, &outcome);
-
-    assert_eq!(results[0].outcome, BuiltinTestOutcome::NotStarted);
-    assert!(!results[0].success());
-}
-
-/// Text, JSON and the task's own outcome agree on a stopped run: the
-/// passed suite stays a pass, the stopped suite is cancelled, and the run
-/// carries the interrupted exit, never a success exit.
-#[test]
-fn a_stopped_interactive_run_projects_one_outcome_everywhere() {
-    let fixture = tempfile::tempdir().expect("fixture");
-    let runnable = vec![
-        named_suite(fixture.path(), "one"),
-        named_suite(fixture.path(), "two"),
-    ];
-    let outcome = tui_outcome(
-        vec![
-            ("one", SessionEntryState::Passed),
-            (
-                "two",
-                SessionEntryState::Stopped {
-                    detail: "signal=15".to_owned(),
-                },
-            ),
-        ],
-        true,
-    );
-    let results = builtin_test_results_from_tui(runnable, &outcome);
-
-    let text = cancelled_run(&results, false, true);
+    let text = cancelled_run(&results, false);
     assert!(
         text.contains("ok") && text.contains("cancelled"),
         "text keeps the pass and names the cancelled suite: {text}"
@@ -1163,7 +995,7 @@ fn a_stopped_interactive_run_projects_one_outcome_everywhere() {
     );
 
     let payload: serde_json::Value =
-        serde_json::from_str(&cancelled_run(&results, true, true)).expect("cancelled run JSON");
+        serde_json::from_str(&cancelled_run(&results, true)).expect("cancelled run JSON");
     assert_eq!(payload["schema"], "effigy.test.results.v1");
     let targets = payload["targets"].as_array().expect("targets");
     assert_eq!(targets[0]["outcome"], "passed");
@@ -1176,11 +1008,7 @@ fn a_stopped_interactive_run_projects_one_outcome_everywhere() {
 /// Finalize the stopped run and return the rendered payload: the same
 /// projection every front end reads, proving the cancellation reaches the
 /// text and the machine contract from one place.
-fn cancelled_run(
-    results: &[BuiltinTestExecResult],
-    output_json: bool,
-    stopped_by_user: bool,
-) -> String {
+fn cancelled_run(results: &[BuiltinTestExecResult], output_json: bool) -> String {
     let error = crate::test::render::finalize_builtin_test_outcome(
         results,
         &[],
@@ -1188,7 +1016,6 @@ fn cancelled_run(
         &[],
         false,
         output_json,
-        stopped_by_user,
     )
     .expect_err("a cancelled run is not a success");
     match error {
@@ -1206,11 +1033,10 @@ fn cancelled_run(
 }
 
 /// Finalize and report the run's own attribution: success, cancelled, or
-/// failed. A completed failure stays a failed check; a stop before a suite
-/// started is still the run's cancellation; a run where every suite passed
-/// is a success even if the operator quit the session afterwards.
+/// failed. A completed failure stays a failed check; a suite the run's stop
+/// ended, or never started, is the run's cancellation.
 #[test]
-fn the_run_outcome_attributes_cancellation_to_the_session_not_to_a_quiet_suite() {
+fn the_run_outcome_attributes_cancellation_to_the_stop_not_to_a_quiet_suite() {
     use crate::test::render::finalize_builtin_test_outcome;
 
     #[derive(Debug)]
@@ -1220,81 +1046,41 @@ fn the_run_outcome_attributes_cancellation_to_the_session_not_to_a_quiet_suite()
         Failed,
     }
 
-    let fixture = tempfile::tempdir().expect("fixture");
-    let stopped = SessionEntryState::Stopped {
-        detail: "signal=15".to_owned(),
-    };
-    let failed = SessionEntryState::Failed {
-        detail: "exit=7".to_owned(),
-        exit: Some(7),
-    };
+    let passed = || exec_result("one", BuiltinTestOutcome::Passed, Some(0));
     let cases = [
         (
-            "all passed, quit after completion",
+            "all passed",
             vec![
-                ("one", SessionEntryState::Passed),
-                ("two", SessionEntryState::Passed),
+                passed(),
+                exec_result("two", BuiltinTestOutcome::Passed, Some(0)),
             ],
-            true,
             Expected::Success,
         ),
         (
-            "stopped before any suite started",
+            "a suite the run's stop ended",
             vec![
-                ("one", SessionEntryState::NotStarted),
-                ("two", SessionEntryState::NotStarted),
+                passed(),
+                exec_result("two", BuiltinTestOutcome::Cancelled, None),
             ],
-            true,
             Expected::Cancelled,
         ),
         (
-            "stopped with a suite never started",
+            "a completed failure beside a stop",
             vec![
-                ("one", SessionEntryState::Passed),
-                ("two", SessionEntryState::NotStarted),
+                exec_result("one", BuiltinTestOutcome::Cancelled, None),
+                exec_result("two", BuiltinTestOutcome::Failed, Some(7)),
             ],
-            true,
-            Expected::Cancelled,
-        ),
-        (
-            "a suite the session ended without a quit",
-            vec![("one", SessionEntryState::Passed), ("two", stopped)],
-            false,
-            Expected::Cancelled,
-        ),
-        (
-            "a completed failure during a stop",
-            vec![("one", SessionEntryState::Passed), ("two", failed)],
-            true,
             Expected::Failed,
         ),
         (
-            "never started without a stop",
-            vec![("one", SessionEntryState::NotStarted)],
-            false,
+            "a suite that reported a failure",
+            vec![exec_result("one", BuiltinTestOutcome::Failed, Some(130))],
             Expected::Failed,
         ),
     ];
 
-    for (case, entries, stopped_by_user, expected) in cases {
-        let runnable = entries
-            .iter()
-            .map(|(name, _)| named_suite(fixture.path(), name))
-            .collect::<Vec<BuiltinTestRunnable>>();
-        let outcome = tui_outcome(entries, stopped_by_user);
-        let session = BuiltinTestSession {
-            results: builtin_test_results_from_tui(runnable, &outcome),
-            stopped_by_user,
-        };
-        let finalized = finalize_builtin_test_outcome(
-            &session.results,
-            &[],
-            None,
-            &[],
-            false,
-            false,
-            session.stopped_by_user,
-        );
+    for (case, results, expected) in cases {
+        let finalized = finalize_builtin_test_outcome(&results, &[], None, &[], false, false);
         match (expected, finalized) {
             (Expected::Success, Ok(Some(_))) => {}
             (Expected::Success, other) => panic!("{case}: expected success, got {other:?}"),
