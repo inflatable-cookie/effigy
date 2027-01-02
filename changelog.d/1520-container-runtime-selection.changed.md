@@ -1,0 +1,1 @@
+Container lifecycle commands now use one runtime selection and share the same gated stop transition for down, reset and handover, preserving Docker and Colima behavior and refusing teardown while another live run holds the environment.

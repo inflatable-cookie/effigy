@@ -27,8 +27,7 @@ use effigy_containers::exec::{
     UpVolumeDisposition, UpVolumeEntry, VolumeReusePolicy,
 };
 use effigy_containers::{
-    ContainerAction, ContainerComposeInvocationPlan, EffectiveAttachMode, EffectiveContainerPolicy,
-    WorkspaceExtraMountDecision,
+    ContainerInvocation, EffectiveAttachMode, EffectiveContainerPolicy, WorkspaceExtraMountDecision,
 };
 use effigy_kernel::id::RunId;
 use effigy_manifest::ManifestContainerOnTaskExit;
@@ -51,7 +50,7 @@ pub(super) struct ContainerUpPlan {
     pub(super) shared_service_notes: Vec<String>,
     pub(super) handover_notes: Vec<String>,
     pub(super) workspace_mount_decisions: Vec<WorkspaceExtraMountDecision>,
-    pub(super) up_plan: ContainerComposeInvocationPlan,
+    pub(super) up_plan: ContainerInvocation,
     pub(super) _colima_bringup_guard: ColimaProfileBringupGuard,
 }
 
@@ -637,13 +636,12 @@ fn reserve_up_lease(
 fn render_up_again(repo_root: &Path, plan: &mut ContainerUpPlan) -> Result<(), RunnerError> {
     let (policy, _) =
         effigy_containers::load_container_policy_for_creation(repo_root, Some(&plan.policy.name))?;
-    plan.up_plan = effigy_runtime::container_manager::compose_up_invocation_plan(
+    plan.up_plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         &policy,
-        ContainerAction::Activate,
+        effigy_containers::compose::compose_up_args(&policy),
         "docker compose up",
-    )
-    .map_err(RunnerError::from)?;
+    );
     plan.policy = policy;
     Ok(())
 }

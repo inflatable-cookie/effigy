@@ -1,8 +1,7 @@
 //! The backend seam: "reconcile this environment from its render" (Q-004).
 //!
 //! One selection names the exact engine and context an environment runs on,
-//! and why it was chosen. The engine and its precedence are
-//! [`crate::backend::exact_backend`]'s; Prepare records them on the
+//! and why it was chosen. Prepare records the engine and context on the
 //! environment's kernel resource row, and every transition targets that
 //! backend instead of re-guessing from a profile name. Colima
 //! and Docker (Desktop on macOS, Engine on Linux) implement the seam today; a
@@ -16,7 +15,7 @@ use effigy_kernel::store::BackendMetadata;
 use effigy_manifest::ManifestContainerDriver;
 use serde::{Deserialize, Serialize};
 
-use crate::{BackendId, EffectiveContainerPolicy};
+use crate::{BackendId, ContainerPolicyError, EffectiveContainerPolicy};
 
 /// The engine family an environment runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +30,14 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    pub(crate) fn docker() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::DockerDesktop
+        } else {
+            Self::DockerEngine
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Colima => "Colima",
@@ -69,8 +76,7 @@ impl BackendReason {
         }
     }
 
-    /// The source label the kernel record carries (`resources.backend`),
-    /// shared with [`crate::backend::BackendSource::label`].
+    /// The source label the kernel record carries (`resources.backend`).
     pub fn source_label(&self) -> String {
         match self {
             Self::EnvironmentVariable(_) => "environment".to_owned(),
@@ -89,9 +95,64 @@ pub struct BackendSelection {
     /// The Colima profile, or the Docker context the CLI resolves.
     pub context: String,
     pub reason: BackendReason,
+    /// Unreadable backend metadata. Lifecycle may fall through to policy;
+    /// destructive volume and data operations must refuse.
+    #[serde(skip)]
+    pub unknown: Option<String>,
 }
 
 impl BackendSelection {
+    /// The preference for commands that have no checkout policy.
+    pub(crate) fn preferred_engine() -> Option<BackendId> {
+        crate::backend::backend_override_from_env().or_else(crate::user_global_backend_preference)
+    }
+
+    /// Invocation override, then recorded engine, then user preference,
+    /// then manifest driver. Keep unreadable evidence for data/volume callers.
+    pub(crate) fn resolve(
+        repo_root: &Path,
+        name: &str,
+        driver: ManifestContainerDriver,
+        profile: &str,
+    ) -> Self {
+        if let Some(engine) = crate::compose::environment_backend_override() {
+            let value = std::env::var("EFFIGY_COMPOSE_BACKEND").unwrap_or_default();
+            return selection_for(engine, profile, BackendReason::EnvironmentVariable(value));
+        }
+        let unknown = match crate::policy::render::recorded_backend(repo_root, name) {
+            Observed::Verified(Some(record), _) => {
+                let engine = BackendId::new(record.engine);
+                if engine == BackendId::docker_compose() || engine == BackendId::colima_nerdctl() {
+                    return selection_for(engine, profile, BackendReason::Recorded(record.source));
+                }
+                Some(format!("recorded backend `{engine}` is not a known engine"))
+            }
+            Observed::Unknown(reason) => Some(reason.to_string()),
+            Observed::Verified(None, _) | Observed::Absent(_) => None,
+        };
+        let (engine, reason) = match crate::user_global_backend_preference() {
+            Some(engine) => (engine, BackendReason::UserPreference),
+            None => match driver {
+                ManifestContainerDriver::Colima => (
+                    BackendId::colima_nerdctl(),
+                    BackendReason::ManifestDriver(crate::driver_label(driver).to_owned()),
+                ),
+            },
+        };
+        let mut selection = selection_for(engine, profile, reason);
+        selection.unknown = unknown;
+        selection
+    }
+
+    pub(crate) fn require(&self, environment: &str) -> Result<&BackendId, ContainerPolicyError> {
+        match &self.unknown {
+            None => Ok(&self.engine),
+            Some(reason) => Err(ContainerPolicyError::TaskInvocation(format!(
+                "container `{environment}` has an unknown recorded backend ({reason}); volume and data actions refuse until it is named, for example `EFFIGY_COMPOSE_BACKEND=docker` or `EFFIGY_COMPOSE_BACKEND=colima`"
+            ))),
+        }
+    }
+
     /// The kernel record of this selection (`resources.backend`), in the
     /// shape Prepare writes.
     pub fn metadata(&self) -> BackendMetadata {
@@ -110,7 +171,7 @@ impl BackendSelection {
         let kind = if engine == BackendId::colima_nerdctl() {
             Some(BackendKind::Colima)
         } else if engine == BackendId::docker_compose() {
-            Some(docker_kind())
+            Some(BackendKind::docker())
         } else {
             None
         };
@@ -121,6 +182,7 @@ impl BackendSelection {
                     engine,
                     context: metadata.context.clone(),
                     reason: BackendReason::Recorded(metadata.source.clone()),
+                    unknown: None,
                 },
                 effigy_kernel::observe::Evidence::new("environment backend record".into(), None)
                     .expect("fixed evidence"),
@@ -146,6 +208,44 @@ impl BackendSelection {
         format!("{}: {}", self.label(), self.reason.describe())
     }
 
+    pub fn is_colima(&self) -> bool {
+        self.kind == BackendKind::Colima
+    }
+
+    /// The policy's CLI invocation inherits the ambient Docker endpoint.
+    /// Calls with an already verified context use `compose_invocation` instead.
+    pub fn cli_invocation(
+        &self,
+        docker_program: impl Into<OsString>,
+        args: &[OsString],
+    ) -> (OsString, Vec<OsString>) {
+        match self.kind {
+            BackendKind::Colima => nerdctl_invocation(&self.context, args),
+            BackendKind::DockerDesktop | BackendKind::DockerEngine => {
+                (docker_program.into(), args.to_vec())
+            }
+        }
+    }
+
+    /// Build a command for inventory and maintenance that already named its
+    /// engine/profile, without re-selecting it from a checkout's policy.
+    pub fn invocation_for_engine(
+        engine: &BackendId,
+        profile: &str,
+        docker_program: impl Into<OsString>,
+        args: &[OsString],
+    ) -> Result<(OsString, Vec<OsString>), BackendError> {
+        if *engine == BackendId::docker_compose() {
+            Ok((docker_program.into(), args.to_vec()))
+        } else if *engine == BackendId::colima_nerdctl() {
+            Ok(nerdctl_invocation(profile, args))
+        } else {
+            Err(BackendError::Refused(format!(
+                "unknown container backend `{engine}`"
+            )))
+        }
+    }
+
     /// The program and arguments for one Compose invocation on this backend.
     pub fn compose_invocation(
         &self,
@@ -160,33 +260,11 @@ impl BackendSelection {
     }
 }
 
-/// The selection for `policy`: [`crate::backend::exact_backend`]'s engine
-/// and precedence, with the context and reason this seam shows. Observe
-/// only: reads the store and configuration, writes nothing.
+/// Read the selection without writing state. Legacy command lines use the
+/// policy profile and ambient Docker context. Exact reconciler work calls
+/// `effective` to retain a recorded context.
 pub fn select(repo_root: &Path, policy: &EffectiveContainerPolicy) -> BackendSelection {
-    use crate::backend::BackendSource;
-    let exact = crate::backend::exact_backend(repo_root, &policy.name, policy.driver);
-    let reason = match exact.source {
-        BackendSource::Environment => BackendReason::EnvironmentVariable(
-            std::env::var("EFFIGY_COMPOSE_BACKEND").unwrap_or_default(),
-        ),
-        BackendSource::Recorded(source) => BackendReason::Recorded(source),
-        BackendSource::UserPreference => BackendReason::UserPreference,
-        BackendSource::DriverDefault => match policy.driver {
-            ManifestContainerDriver::Colima => {
-                BackendReason::ManifestDriver(crate::driver_label(policy.driver).to_owned())
-            }
-        },
-    };
-    selection_for(exact.id, &policy.profile, reason)
-}
-
-pub(super) fn docker_kind() -> BackendKind {
-    if cfg!(target_os = "macos") {
-        BackendKind::DockerDesktop
-    } else {
-        BackendKind::DockerEngine
-    }
+    BackendSelection::resolve(repo_root, &policy.name, policy.driver, &policy.profile)
 }
 
 fn selection_for(engine: BackendId, profile: &str, reason: BackendReason) -> BackendSelection {
@@ -202,10 +280,11 @@ fn selection_for(engine: BackendId, profile: &str, reason: BackendReason) -> Bac
             .or_else(crate::exec::docker_config_current_context)
             .unwrap_or_default();
         BackendSelection {
-            kind: docker_kind(),
+            kind: BackendKind::docker(),
             engine,
             context,
             reason,
+            unknown: None,
         }
     } else {
         BackendSelection {
@@ -213,6 +292,7 @@ fn selection_for(engine: BackendId, profile: &str, reason: BackendReason) -> Bac
             engine: BackendId::colima_nerdctl(),
             context: profile.to_owned(),
             reason,
+            unknown: None,
         }
     }
 }
@@ -632,17 +712,21 @@ fn runtime_invocation(
     selection: &BackendSelection,
     tail: &[OsString],
 ) -> (OsString, Vec<OsString>) {
-    use crate::ContainerBackend;
     match selection.kind {
-        BackendKind::Colima => {
-            crate::ColimaNerdctlBackend.compose_process_invocation(&selection.context, tail)
-        }
-        BackendKind::DockerDesktop | BackendKind::DockerEngine => crate::DockerComposeBackend
-            .compose_process_invocation(
-                &selection.context,
-                &DockerTarget::resolve(&selection.context).arguments(tail),
-            ),
+        BackendKind::Colima => nerdctl_invocation(&selection.context, tail),
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => (
+            OsString::from("docker"),
+            DockerTarget::resolve(&selection.context).arguments(tail),
+        ),
     }
+}
+
+fn nerdctl_invocation(profile: &str, args: &[OsString]) -> (OsString, Vec<OsString>) {
+    let mut resolved = ["nerdctl", "--profile", profile, "--"]
+        .map(OsString::from)
+        .to_vec();
+    resolved.extend_from_slice(args);
+    (OsString::from("colima"), resolved)
 }
 
 /// Parses `docker inspect` / `nerdctl inspect` JSON into workloads. Fields

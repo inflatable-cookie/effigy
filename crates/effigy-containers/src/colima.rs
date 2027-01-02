@@ -5,10 +5,8 @@
 //! profiles, builds the one Barge handle Effigy uses, re-exports the Barge types
 //! Effigy's callers name.
 
+use crate::BackendId;
 use crate::DEFAULT_COLIMA_PROFILE;
-use crate::{
-    user_global_backend_preference, BackendId, ContainerBackendDetection, ContainerManager,
-};
 use barge_containers::colima::{Colima, GibRange, ManagedProfile};
 
 pub use barge_containers::colima::{
@@ -151,14 +149,12 @@ pub fn prepare_managed_colima_profile_name_with_disk(
 }
 
 fn colima_start_runtime_for_policy() -> &'static str {
-    let mut detection = ContainerBackendDetection::new(false);
-    detection.backend_override = ContainerBackendDetection::from_env_and_path()
-        .backend_override
-        .or_else(user_global_backend_preference)
-        .or_else(|| Some(BackendId::colima_nerdctl()));
-    ContainerManager::defaults()
-        .colima_start_runtime(&detection)
-        .unwrap_or("containerd")
+    if crate::environment::BackendSelection::preferred_engine() == Some(BackendId::docker_compose())
+    {
+        "docker"
+    } else {
+        "containerd"
+    }
 }
 
 fn host_memory_override_bytes() -> Option<u64> {

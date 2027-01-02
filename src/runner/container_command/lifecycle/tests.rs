@@ -22,7 +22,7 @@ use crate::runner::container_command::RunnerError;
 use effigy_containers::annotate_workspace_extra_mount_decisions;
 use effigy_containers::policy::restart::RestartPolicyStage;
 use effigy_containers::{
-    down_report, up_detached_report, ContainerAction, CreationPolicyStage, EffectiveComposeSource,
+    down_report, up_detached_report, CreationPolicyStage, EffectiveComposeSource,
     EffectiveContainerPolicy, SharedServiceBinding,
 };
 use effigy_runtime::write::{run_container_reset, select_generated_service_image_refs};
@@ -876,19 +876,12 @@ mounts = ["prepared:/workspace-root/prepared:ro"]
         effigy_containers::load_container_policy_for_creation(root, Some("web"))
             .expect("resolve creation-time mounts");
 
-    let backend = effigy_containers::ContainerManager::defaults();
-    let request = effigy_containers::ContainerManagerRequest::new(root)
-        .backend_override(effigy_containers::BackendId::docker_compose());
-    let plan = backend
-        .compose_invocation_plan(
-            &request,
-            &effigy_containers::ContainerBackendDetection::new(false),
-            &policy.profile,
-            &effigy_containers::compose::compose_up_args(&policy),
-            ContainerAction::Activate,
-            "docker compose up",
-        )
-        .expect("compose backend plan");
+    let plan = effigy_containers::compose::compose_invocation_plan(
+        root,
+        &policy,
+        effigy_containers::compose::compose_up_args(&policy),
+        "docker compose up",
+    );
     let compose_path = plan
         .args
         .windows(2)

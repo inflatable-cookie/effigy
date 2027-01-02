@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use effigy_containers::{
-    load_workspace_ownership_plan, ContainerAction, EffectiveContainerPolicy, WorkspaceMountKind,
+    load_workspace_ownership_plan, EffectiveContainerPolicy, WorkspaceMountKind,
     WorkspaceOwnershipPlan, WorkspaceOwnershipTarget, WorkspaceRepairAuthority,
     WorkspaceRustCacheKind,
 };
@@ -469,14 +469,7 @@ fn run_permission_script(
         WORKSPACE_PERMISSIONS_MARKER,
     ];
     tail.extend(script_args.iter().map(String::as_str));
-    let plan = effigy_runtime::container_manager::compose_invocation_plan(
-        repo_root,
-        policy,
-        tail,
-        ContainerAction::Exec,
-        label,
-    )
-    .map_err(|error| RunnerError::task_invocation(format!("{label}: {error}")))?;
+    let plan = effigy_containers::compose::compose_invocation_plan(repo_root, policy, tail, label);
     let output = run_compose_exec_plan_with_deadline(policy, &plan, true, None, effective_deadline)
         .map_err(|error| RunnerError::task_invocation(format!("{label}: {error}")))?;
     Ok((

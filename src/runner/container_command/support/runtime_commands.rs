@@ -10,10 +10,7 @@ use std::process::Output;
 
 use effigy_catalog::volumes::{DockerCommand, VolumeClassification};
 use effigy_containers::backend::endpoint_backend;
-use effigy_containers::{
-    BackendId, ContainerAction, ContainerBackendDetection, ContainerInterruptPolicy,
-    ContainerManager, ContainerManagerRequest, EffectiveContainerPolicy,
-};
+use effigy_containers::{environment::BackendSelection, BackendId, EffectiveContainerPolicy};
 
 use crate::runner::container_command::RunnerError;
 
@@ -213,36 +210,15 @@ fn capture_volume_command(
     if command.program == "__effigy_volume_usage_batch" {
         return run_runtime_volume_usage_batch_capture(repo_root, profile, command, backend);
     }
-    let plan = runtime_volume_plan(repo_root, profile, command, backend)?;
-    let program =
-        effigy_containers::compose::resolve_host_cli_program(&plan.program.to_string_lossy());
-    capture_runtime(repo_root, &command.description, &program, &plan.args)
-}
-
-fn runtime_volume_plan(
-    repo_root: &Path,
-    profile: &str,
-    command: &DockerCommand,
-    backend: BackendId,
-) -> Result<effigy_containers::ContainerRuntimeInvocationPlan, RunnerError> {
-    let docker_args = runtime_args(&command.args);
-    let request =
-        ContainerManagerRequest::new(repo_root).interrupt_policy(ContainerInterruptPolicy::Forward);
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    ContainerManager::defaults()
-        .runtime_invocation_plan(
-            &request,
-            &detection,
-            effigy_containers::RuntimeInvocation {
-                profile,
-                docker_program: command.program.as_str().into(),
-                docker_args: &docker_args,
-                action: ContainerAction::Shutdown,
-                label: command.description.clone(),
-            },
-        )
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))
+    let (program, args) = BackendSelection::invocation_for_engine(
+        &backend,
+        profile,
+        command.program.as_str(),
+        &runtime_args(&command.args),
+    )
+    .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    let program = effigy_containers::compose::resolve_host_cli_program(&program.to_string_lossy());
+    capture_runtime(repo_root, &command.description, &program, &args)
 }
 
 fn run_runtime_volume_usage_batch_capture(

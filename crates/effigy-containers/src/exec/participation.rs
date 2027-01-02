@@ -82,7 +82,7 @@ pub(super) fn environment_participation_for_test() -> RuntimeParticipation {
 
 pub(super) fn colima_runtime_participation() -> RuntimeParticipation {
     classify_colima_participation(
-        crate::manager::command_exists("colima"),
+        crate::backend::command_exists("colima"),
         colima_state_evidence(crate::runtime::dns::colima_home_dir().as_deref()),
     )
 }

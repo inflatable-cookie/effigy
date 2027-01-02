@@ -7,7 +7,6 @@ pub mod environment;
 pub mod exec;
 pub mod fs_relay;
 pub mod health;
-pub mod manager;
 mod mount_spec;
 pub use mount_spec::{looks_like_bind_mount_source, parse_mount_parts};
 pub mod ops;
@@ -25,8 +24,9 @@ pub mod session;
 mod workspace;
 
 pub use artifact_source::STAGED_SOURCE_CAP_BYTES;
+pub use backend::{backend_override_from_env_value, resolve_host_cli_program, BackendId};
+pub use compose::ContainerInvocation;
 pub use effigy_core::host_alias::HostAlias;
-pub use manager::*;
 pub use ops::ContainerCapturedExecOperation;
 pub use policy::barge_lease::{record_barge_lease, recorded_barge_lease, BARGE_LEASE_LABEL};
 pub use policy::data_from::{

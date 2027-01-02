@@ -190,14 +190,12 @@ mod tests {
         );
         for command in [&["cat", "probe"][..], &["touch", "--", "probe"][..]] {
             let tail = probe_tail(&policy, Path::new("/workspace"), command);
-            let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
+            let plan = effigy_containers::compose::compose_invocation_plan(
                 &root,
                 &policy,
-                tail,
-                effigy_containers::ContainerAction::Exec,
+                &tail,
                 "checkout mount probe",
-            )
-            .expect("probe plan");
+            );
             let rendered = plan
                 .args
                 .iter()

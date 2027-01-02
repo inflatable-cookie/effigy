@@ -6,7 +6,7 @@ use super::{
     ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService, EffectiveAttachMode,
     EffectiveComposeSource, SharedServiceBinding, WorkspaceExtraMountDecisionKind,
 };
-use crate::compose::ComposeBackend;
+use crate::environment::BackendKind;
 use effigy_catalog::volumes::VolumeClassification;
 use std::fs;
 use std::path::{Path, PathBuf};

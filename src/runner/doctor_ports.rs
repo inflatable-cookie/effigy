@@ -15,13 +15,12 @@ use std::time::{Duration, Instant};
 use effigy_cli::TaskInvocation;
 use effigy_containers::{
     colima::ColimaProfileState,
-    compose::{resolve_compose_backend_for_repo, ComposeBackend},
+    environment::select_backend,
     exec::{
         colima_advice_mode, colima_profile_recovery_advice,
         inspect_colima_ssh_agent_socket_for_profile_with_deadline, SshAgentSocketHealth,
     },
     load_all_container_policies, user_global_backend_preference, user_global_colima_profile,
-    ContainerAction,
 };
 use effigy_doctor::{
     check_id, DoctorError, DoctorFinding, DoctorRuntimeDiagnostics, DoctorRuntimePorts,
@@ -232,10 +231,7 @@ fn collect_runtime_diagnostics_with_advice_mode(
     profiles.dedup();
 
     if !profiles.is_empty() {
-        let selected_backend = match resolve_compose_backend_for_repo(resolved_root, &policies[0]) {
-            ComposeBackend::Docker => "docker-compose",
-            ComposeBackend::ColimaNerdctl => "colima-nerdctl",
-        };
+        let selected_backend = select_backend(resolved_root, &policies[0]).engine;
         diagnostics.evidence.push(format!(
             "container-backend-selection: {selected_backend} (manifest driver=colima, profiles={})",
             profiles.join(", ")
@@ -454,7 +450,7 @@ fn bun_install_scan_target(
     policy: &effigy_containers::EffectiveContainerPolicy,
     deadline: Option<Instant>,
 ) -> Result<Vec<String>, String> {
-    let plan = match effigy_runtime::container_manager::compose_invocation_plan(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
         [
@@ -467,12 +463,8 @@ fn bun_install_scan_target(
             "-c",
             r#"if [ -n "$BUN_INSTALL" ]; then printf '%s/install\n' "$BUN_INSTALL"; fi"#,
         ],
-        ContainerAction::Exec,
         "workspace bun cache path probe",
-    ) {
-        Ok(plan) => plan,
-        Err(error) => return Err(error.to_string()),
-    };
+    );
     match run_compose_exec_plan_with_deadline(policy, &plan, true, None, deadline) {
         Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout)
             .lines()

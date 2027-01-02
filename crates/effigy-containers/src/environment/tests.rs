@@ -109,6 +109,7 @@ pub(super) fn selection() -> BackendSelection {
         engine: crate::BackendId::colima_nerdctl(),
         context: "fixture".to_owned(),
         reason: BackendReason::ManifestDriver("colima".to_owned()),
+        unknown: None,
     }
 }
 

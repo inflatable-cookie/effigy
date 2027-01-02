@@ -10,10 +10,7 @@ use std::path::Path;
 use std::process::Output;
 use std::time::{Duration, Instant};
 
-use effigy_containers::{
-    ContainerAction, ContainerBackendDetection, ContainerInterruptPolicy, ContainerManager,
-    ContainerManagerRequest, EffectiveContainerPolicy,
-};
+use effigy_containers::{compose::compose_invocation_plan, EffectiveContainerPolicy};
 
 use crate::runner::container_command::RunnerError;
 
@@ -42,29 +39,6 @@ pub(super) const SHARED_COMPOSE_TIMEOUT: Duration = Duration::from_secs(15 * 60)
 /// artifact. On expiry the adapter terminates the owned process group.
 const SHARED_DATA_EXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-/// One shared-service Compose invocation on the dependent environment's exact
-/// backend, never a hard-coded engine. It runs from the shared render's own
-/// machine-wide directory, so the invocation names no checkout (effigy#377).
-fn shared_compose_invocation_plan(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    args: &[OsString],
-    action: ContainerAction,
-    label: &str,
-) -> Result<effigy_containers::ContainerComposeInvocationPlan, RunnerError> {
-    let backend =
-        effigy_containers::backend::exact_backend(repo_root, &policy.name, policy.driver).id;
-    let profile = policy.profile.as_str();
-    let request = ContainerManagerRequest::new(repo_root)
-        .backend_override(backend.clone())
-        .interrupt_policy(ContainerInterruptPolicy::Forward);
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    ContainerManager::defaults()
-        .compose_invocation_plan(&request, &detection, profile, args, action, label)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))
-}
-
 /// Run one shared-service Compose subcommand through the bounded capture
 /// adapter, so a shared compose call cannot leak a child, an inherited pipe or
 /// an unbounded wait into a data command (effigy#477).
@@ -72,12 +46,11 @@ pub(super) fn run_shared_compose_bounded(
     cwd: &Path,
     policy: &EffectiveContainerPolicy,
     args: &[OsString],
-    action: ContainerAction,
     label: &str,
     stdin_file: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, RunnerError> {
-    let plan = shared_compose_invocation_plan(&policy.repo_root, policy, args, action, label)?;
+    let plan = compose_invocation_plan(&policy.repo_root, policy, args, label);
     // One absolute deadline supervises the spawn; expiry terminates the owned
     // process group, and complete output stays retained for the caller's
     // artifact (no per-stream cap in the adapter's deadline path).
@@ -104,15 +77,8 @@ pub(super) fn run_shared_compose_capture(
     args: &[OsString],
     label: &str,
 ) -> Result<std::process::Output, RunnerError> {
-    let output = run_shared_compose_bounded(
-        cwd,
-        policy,
-        args,
-        ContainerAction::Activate,
-        label,
-        None,
-        SHARED_COMPOSE_TIMEOUT,
-    )?;
+    let output =
+        run_shared_compose_bounded(cwd, policy, args, label, None, SHARED_COMPOSE_TIMEOUT)?;
     if output.status.success() {
         return Ok(output);
     }
@@ -163,19 +129,12 @@ pub(in crate::runner) fn run_shared_service_exec_capture<'a>(
             cwd,
             policy,
             &args,
-            ContainerAction::Exec,
             &label,
             stdin_file,
             SHARED_DATA_EXEC_TIMEOUT,
         );
     }
-    let plan = shared_compose_invocation_plan(
-        &policy.repo_root,
-        policy,
-        &args,
-        ContainerAction::Exec,
-        &label,
-    )?;
+    let plan = compose_invocation_plan(&policy.repo_root, policy, &args, &label);
     crate::runner::container_command::shared_credentials::run_shared_credential_exec(
         cwd,
         policy,

@@ -82,7 +82,7 @@ gateway, or lease behavior.
 
 Destructive operations require explicit consent before runtime effects.
 
-Backend behavior belongs behind `ContainerManager` and runtime adapters. Runner
+Backend behavior belongs behind container and runtime adapters. Runner
 command code should not branch on Docker Compose versus Colima/nerdctl.
 
 ## Artifact/Data Rules

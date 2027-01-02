@@ -6,8 +6,7 @@ use crate::runner::container_command::RunnerError;
 use crate::runner::container_runtime::CONTAINER_HANDOFF_ENV_ASSIGNMENT;
 use crate::runner::exec_command::{append_color_exec_env, run_compose_exec_plan_with_options};
 use effigy_containers::{
-    ContainerAction, ContainerCapturedExecOperation, ContainerComposeInvocationPlan,
-    EffectiveContainerPolicy,
+    ContainerCapturedExecOperation, ContainerInvocation, EffectiveContainerPolicy,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -190,7 +189,7 @@ fn captured_exec_compose_plan(
     cwd: Option<&Path>,
     env: &BTreeMap<String, OsString>,
     credential_names: &[&str],
-) -> Result<ContainerComposeInvocationPlan, RunnerError> {
+) -> Result<ContainerInvocation, RunnerError> {
     let mut args = vec![OsString::from("exec"), OsString::from("-T")];
     if let Some(working_dir) =
         resolve_container_exec_working_dir_for_operation(repo_root, name, policy, service, cwd)?
@@ -208,14 +207,12 @@ fn captured_exec_compose_plan(
     args.push(OsString::from(CONTAINER_HANDOFF_ENV_ASSIGNMENT));
     args.push(OsString::from(service));
     args.extend(command.iter().map(OsString::from));
-    effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
+    Ok(effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
         args,
-        ContainerAction::Exec,
         "docker compose exec",
-    )
-    .map_err(RunnerError::from)
+    ))
 }
 
 /// Proof for effigy#487: the captured data exec plan passes each database

@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use effigy_containers::{ContainerAction, EffectiveContainerPolicy};
+use effigy_containers::EffectiveContainerPolicy;
 use effigy_core::shell::shell_quote;
 use serde_json::json;
 
@@ -131,14 +131,12 @@ pub(in crate::runner::container_command) fn install_primary_service_tcp_alias_ho
         "-lc",
         script.as_str(),
     ];
-    let plan = effigy_runtime::container_manager::compose_invocation_plan(
+    let plan = effigy_containers::compose::compose_invocation_plan(
         repo_root,
         policy,
         tail,
-        ContainerAction::Exec,
         "docker compose exec tcp alias hosts",
-    )
-    .map_err(RunnerError::from)?;
+    );
     let output = crate::runner::exec_command::run_verified_compose_exec_plan(
         policy, &plan, binding, true, None, None,
     )?;

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use effigy_containers::{ContainerComposeInvocationPlan, ContainerRuntimeInvocationPlan};
+use effigy_containers::ContainerInvocation;
 #[cfg(unix)]
 use nix::libc;
 #[cfg(unix)]
@@ -26,9 +26,7 @@ pub enum ComposeRunOutcome {
     Interrupted,
 }
 
-pub fn run_compose_plan_capture(
-    plan: &ContainerComposeInvocationPlan,
-) -> Result<Output, EffigyRuntimeError> {
+pub fn run_compose_plan_capture(plan: &ContainerInvocation) -> Result<Output, EffigyRuntimeError> {
     effigy_containers::exec::run_compose_invocation_capture(
         &plan.repo_root,
         &plan.program,
@@ -38,9 +36,7 @@ pub fn run_compose_plan_capture(
     .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }
 
-pub fn run_runtime_plan_capture(
-    plan: &ContainerRuntimeInvocationPlan,
-) -> Result<Output, EffigyRuntimeError> {
+pub fn run_runtime_plan_capture(plan: &ContainerInvocation) -> Result<Output, EffigyRuntimeError> {
     Command::new(&plan.program)
         .current_dir(&plan.repo_root)
         .args(&plan.args)
@@ -57,7 +53,7 @@ pub fn run_runtime_plan_capture(
 }
 
 pub fn spawn_runtime_plan_inherit(
-    plan: &ContainerRuntimeInvocationPlan,
+    plan: &ContainerInvocation,
 ) -> Result<(std::process::Child, effigy_ui::steps::TerminalGuard), EffigyRuntimeError> {
     spawn_command_inherit_os(
         &plan.repo_root,
@@ -212,7 +208,7 @@ fn spawn_shutdown_ack_watcher(flag: Arc<AtomicBool>) {
 }
 
 pub fn run_compose_plan_inherit_with_stop_flag(
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     stop_flag: &AtomicBool,
 ) -> Result<ComposeRunOutcome, EffigyRuntimeError> {
     let (child, _terminal) = spawn_command_inherit_os(

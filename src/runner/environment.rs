@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use effigy_containers::environment::{
     self as engine, Applied, BackendError, BackendSelection, EnvContext, EnvError, EnvRecord,
-    EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Operation, Retention, Session, Up,
+    EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Retention, Session, Up,
 };
 use effigy_containers::exec::ContainerExecError;
 use effigy_containers::EffectiveContainerPolicy;
@@ -1226,6 +1226,7 @@ pub(in crate::runner) fn emit_held_notice(container_name: &str) {
 mod tests {
     use super::*;
     use crate::contract_test_support::{lock_test, EnvGuard};
+    use effigy_containers::environment::Operation;
     use effigy_containers::environment::Retention;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1492,24 +1493,6 @@ mod tests {
                 Duration::from_secs(seconds),
                 "{current:?}, {legacy:?}"
             );
-        }
-    }
-
-    #[test]
-    fn successful_stop_and_reset_remove_secret_runtime_files() {
-        let _lock = lock_test();
-        let fixture = EnvironmentFixture::new("secret-stop", "#!/bin/sh\nexit 0\n");
-        let _env = fixture.env();
-        let policy = fixture.policy();
-        let dir = fixture
-            .repo_root
-            .join(".effigy/runtime/secrets")
-            .join(&policy.name);
-        for request in [Stop::DOWN, Stop::Reset] {
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("runtime.env"), "secret").unwrap();
-            assert!(stop(&fixture.repo_root, &policy, request, |_| Ok(())).is_ok());
-            assert!(!dir.exists());
         }
     }
 

@@ -1111,8 +1111,8 @@ fn shared_service_host_alias(
     let driver = config
         .driver
         .unwrap_or(effigy_manifest::ManifestContainerDriver::Colima);
-    if crate::backend::exact_backend(repo_root, container_name, driver).id
-        == crate::BackendId::docker_compose()
+    if !crate::environment::BackendSelection::resolve(repo_root, container_name, driver, "")
+        .is_colima()
     {
         return "host-gateway".to_owned();
     }

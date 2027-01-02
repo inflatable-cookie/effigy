@@ -379,16 +379,13 @@ fn run_runtime_command_capture_for_backend(
     docker_args: &[OsString],
     label: &str,
 ) -> Result<Output, ContainerExecError> {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(
-            &detection,
-            default_runtime_profile().as_str(),
-            "docker",
-            docker_args,
-        )
-        .map_err(container_manager_error)?;
+    let (program, args) = BackendSelection::invocation_for_engine(
+        &backend,
+        default_runtime_profile().as_str(),
+        "docker",
+        docker_args,
+    )
+    .map_err(runtime_backend_error)?;
     let program = program.to_string_lossy().into_owned();
     run_command_capture_os(repo_root, &program, &args, label)
 }
@@ -400,11 +397,9 @@ fn run_runtime_command_capture_for_backend_profile(
     docker_args: &[OsString],
     label: &str,
 ) -> Result<Output, ContainerExecError> {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, profile, "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) =
+        BackendSelection::invocation_for_engine(&backend, profile, "docker", docker_args)
+            .map_err(runtime_backend_error)?;
     let program = program.to_string_lossy().into_owned();
     run_command_capture_os(repo_root, &program, &args, label)
 }
@@ -414,16 +409,13 @@ fn run_runtime_command_capture_allow_failure_for_backend(
     backend: BackendId,
     docker_args: &[OsString],
 ) -> Result<Output, ContainerExecError> {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(
-            &detection,
-            default_runtime_profile().as_str(),
-            "docker",
-            docker_args,
-        )
-        .map_err(container_manager_error)?;
+    let (program, args) = BackendSelection::invocation_for_engine(
+        &backend,
+        default_runtime_profile().as_str(),
+        "docker",
+        docker_args,
+    )
+    .map_err(runtime_backend_error)?;
     let program = program.to_string_lossy().into_owned();
     let resolved_program = crate::compose::resolve_host_cli_program(&program);
     std::process::Command::new(&resolved_program)
@@ -442,11 +434,9 @@ fn run_runtime_command_capture_allow_failure_for_backend_profile(
     profile: &str,
     docker_args: &[OsString],
 ) -> Result<Output, ContainerExecError> {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(backend);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, profile, "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) =
+        BackendSelection::invocation_for_engine(&backend, profile, "docker", docker_args)
+            .map_err(runtime_backend_error)?;
     let program = program.to_string_lossy().into_owned();
     let resolved_program = crate::compose::resolve_host_cli_program(&program);
     std::process::Command::new(&resolved_program)

@@ -2,7 +2,7 @@
 //! environments borrowing another environment's service data volumes.
 
 use super::{temp_repo, with_temp_effigy_home, with_test_compose_backend};
-use crate::compose::ComposeBackend;
+use crate::environment::BackendKind;
 use crate::ContainerPolicyError;
 use crate::EffectiveContainerPolicy;
 use effigy_catalog::volumes::{classify_for_reset, ManagedVolume};
@@ -372,7 +372,7 @@ pub(super) fn with_colima_nerdctl_preflight<T>(run: impl FnOnce() -> T) -> T {
     unsafe {
         std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK", "1");
     }
-    let result = with_test_compose_backend(ComposeBackend::ColimaNerdctl, run);
+    let result = with_test_compose_backend(BackendKind::Colima, run);
     match previous {
         Some(value) => unsafe {
             std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK", value)
@@ -653,7 +653,7 @@ fn colima_mount_budget_refuses_unmodelled_external_volume_forms() {
             "services:\n  postgres:\n    volumes:\n      - stack-postgres-data:/var/lib/postgresql/data\nvolumes:\n  stack-postgres-data:\n    external: true\n",
         )
         .expect("write external-volume overlay");
-        with_test_compose_backend(ComposeBackend::Docker, || {
+        with_test_compose_backend(BackendKind::docker(), || {
             crate::validate_compose_backend_runtime(&root, &hybrid)
                 .expect("Docker must not inherit Colima mount-budget refusals")
         });

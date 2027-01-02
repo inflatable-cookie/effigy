@@ -77,7 +77,7 @@ fn operation(budget: Duration) -> OperationContext {
 
 fn selection() -> BackendSelection {
     BackendSelection {
-        kind: super::super::backend::docker_kind(),
+        kind: super::super::backend::BackendKind::docker(),
         engine: BackendId::docker_compose(),
         context: "ctx".into(),
         reason: super::super::BackendReason::UserPreference,

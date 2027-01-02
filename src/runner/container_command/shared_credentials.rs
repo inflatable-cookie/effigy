@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use effigy_containers::{
-    BackendId, ContainerComposeInvocationPlan, EffectiveContainerPolicy, SharedServiceBinding,
+    BackendId, ContainerInvocation, EffectiveContainerPolicy, SharedServiceBinding,
 };
 use effigy_core::shell::shell_quote;
 
@@ -186,7 +186,7 @@ fn ensure_private_directory(path: &Path, exact: bool) -> Result<(), RunnerError>
 pub(super) fn run_shared_credential_exec(
     cwd: &Path,
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     service: &SharedServiceBinding,
     env: &BTreeMap<String, String>,
     stdin_file: Option<&Path>,
@@ -208,7 +208,7 @@ pub(super) fn run_shared_credential_exec(
 fn run_with_credential(
     cwd: &Path,
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     credential: &SharedCredentialFile,
     stdin_file: Option<&Path>,
     timeout: Duration,

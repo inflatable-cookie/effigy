@@ -315,7 +315,7 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
             .to_string()
             .contains("/workspace-root/acme/some/really/long/path"));
 
-        with_test_compose_backend(ComposeBackend::Docker, || {
+        with_test_compose_backend(BackendKind::docker(), || {
             crate::validate_compose_backend_runtime(&root, &policy)
                 .expect("Docker backend must not inherit nerdctl label limit");
         });
@@ -359,7 +359,7 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
             unsafe {
                 std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK", "1");
             }
-            let result = with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
+            let result = with_test_compose_backend(BackendKind::Colima, || {
                 crate::validate_compose_backend_runtime(&root, &policy)
             });
             match previous {
@@ -452,7 +452,7 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
         );
         assert!(!error.to_string().contains("/run/effigy/secrets"));
 
-        with_test_compose_backend(ComposeBackend::Docker, || {
+        with_test_compose_backend(BackendKind::docker(), || {
             let policy = crate::prepare_container_policy(&root, None).expect("policy");
             crate::validate_compose_backend_runtime(&root, &policy)
                 .expect("Docker must not inherit Colima mount-budget refusals");
@@ -856,19 +856,12 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
                 .read_compose(&creation_policy.compose_files[0])
                 .expect("creation workspace compose");
             let canonical = root.join("late").canonicalize().expect("canonical source");
-            let backend = crate::ContainerManager::defaults();
-            let request = crate::ContainerManagerRequest::new(&root)
-                .backend_override(crate::BackendId::docker_compose());
-            let plan = backend
-                .compose_invocation_plan(
-                    &request,
-                    &crate::ContainerBackendDetection::new(false),
-                    &creation_policy.profile,
-                    &crate::compose::compose_up_args(&creation_policy),
-                    crate::ContainerAction::Activate,
-                    "docker compose up",
-                )
-                .expect("generated compose backend plan");
+            let plan = crate::compose::compose_invocation_plan(
+                &root,
+                &creation_policy,
+                crate::compose::compose_up_args(&creation_policy),
+                "docker compose up",
+            );
             let captured_compose = plan
                 .args
                 .windows(2)
@@ -1448,7 +1441,7 @@ catalog = "web-app"
         .expect("fixture service");
 
     let policy = crate::load_container_policy(&root, None).expect("policy");
-    let error = with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
+    let error = with_test_compose_backend(BackendKind::Colima, || {
         crate::validate_compose_backend_runtime(&root, &policy).expect_err("should fail")
     });
 
@@ -1493,7 +1486,7 @@ catalog = "web-app"
         unsafe {
             std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK", "1");
         }
-        let result = with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
+        let result = with_test_compose_backend(BackendKind::Colima, || {
             crate::validate_compose_backend_runtime(&root, &policy)
         });
         match previous {
@@ -1555,7 +1548,7 @@ catalog = "web-app"
     unsafe {
         std::env::set_var("EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK", "1");
     }
-    with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
+    with_test_compose_backend(BackendKind::Colima, || {
         crate::validate_compose_backend_runtime(&root, &policy)
             .expect("option-less primary-service tmpfs is a modelled mount input")
     });
@@ -1574,7 +1567,7 @@ catalog = "web-app"
         .to_string()
         .contains("primary service mounts a named volume with unmodelled top-level options"));
 
-    with_test_compose_backend(ComposeBackend::Docker, || {
+    with_test_compose_backend(BackendKind::docker(), || {
         crate::validate_compose_backend_runtime(&root, &policy)
             .expect("Docker must not inherit Colima mount-budget refusals");
     });

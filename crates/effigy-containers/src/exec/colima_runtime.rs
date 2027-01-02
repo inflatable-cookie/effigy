@@ -30,9 +30,9 @@ use super::process::{
     run_command_capture_with_absolute_deadline, run_command_capture_with_timeout,
 };
 use crate::{
-    compose::{resolve_compose_backend_for_repo, resolve_host_cli_program, ComposeBackend},
-    user_global_colima_profile, BackendId, ContainerBackendDetection, ContainerManager,
-    ContainerManagerError, EffectiveContainerPolicy, DEFAULT_COLIMA_PROFILE,
+    compose::resolve_host_cli_program,
+    environment::{select_backend, BackendKind, BackendSelection},
+    user_global_colima_profile, BackendId, EffectiveContainerPolicy, DEFAULT_COLIMA_PROFILE,
 };
 
 /// Bound for the `container up` prune of leaked nerdctl health-check pid
@@ -205,7 +205,7 @@ pub fn acquire_colima_profile_bringup_guard(
     policy: &EffectiveContainerPolicy,
     repo_root: &Path,
 ) -> Result<ColimaProfileBringupGuard, ContainerExecError> {
-    if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::ColimaNerdctl {
+    if !select_backend(repo_root, policy).is_colima() {
         return Ok(ColimaProfileBringupGuard::none());
     }
     let guard = colima_for()?
@@ -315,8 +315,8 @@ pub fn ensure_runtime_backend_running_report_for_bringup(
     policy: &EffectiveContainerPolicy,
     repo_root: &Path,
 ) -> Result<(ColimaEnsureReport, ColimaProfileBringupGuard), ContainerExecError> {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => {
+    match select_backend(repo_root, policy).kind {
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => {
             let output = run_runtime_command_capture_for_policy_allow_failure(
                 repo_root,
                 policy,
@@ -353,9 +353,7 @@ pub fn ensure_runtime_backend_running_report_for_bringup(
                 })
             }
         }
-        ComposeBackend::ColimaNerdctl => {
-            ensure_colima_profile(policy, repo_root, colima_advice_mode())
-        }
+        BackendKind::Colima => ensure_colima_profile(policy, repo_root, colima_advice_mode()),
     }
 }
 
@@ -363,9 +361,11 @@ pub fn verify_runtime_backend_no_change(
     policy: &EffectiveContainerPolicy,
     repo_root: &Path,
 ) -> Result<ColimaEnsureReport, ContainerExecError> {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => ensure_runtime_backend_running_report(policy, repo_root),
-        ComposeBackend::ColimaNerdctl => colima_for()?
+    match select_backend(repo_root, policy).kind {
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => {
+            ensure_runtime_backend_running_report(policy, repo_root)
+        }
+        BackendKind::Colima => colima_for()?
             .verify_profile_no_change(&policy.profile, colima_advice_mode())
             .map(|report| ColimaEnsureReport::from_barge(&report))
             .map_err(colima_error),
@@ -384,8 +384,8 @@ pub fn runtime_backend_is_running_with_deadline(
     repo_root: &Path,
     deadline: Option<Instant>,
 ) -> Result<bool, ContainerExecError> {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => {
+    match select_backend(repo_root, policy).kind {
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => {
             let output = run_runtime_command_capture_for_policy_allow_failure_with_deadline(
                 repo_root,
                 policy,
@@ -395,9 +395,7 @@ pub fn runtime_backend_is_running_with_deadline(
             )?;
             Ok(output.status.success())
         }
-        ComposeBackend::ColimaNerdctl => {
-            colima_is_running_with_deadline(policy, repo_root, deadline)
-        }
+        BackendKind::Colima => colima_is_running_with_deadline(policy, repo_root, deadline),
     }
 }
 
@@ -405,8 +403,8 @@ pub fn observe_runtime_backend(
     policy: &EffectiveContainerPolicy,
     repo_root: &Path,
 ) -> Result<RuntimeObservation, ContainerExecError> {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => {
+    match select_backend(repo_root, policy).kind {
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => {
             let output = run_runtime_command_capture_for_policy_allow_failure(
                 repo_root,
                 policy,
@@ -430,7 +428,7 @@ pub fn observe_runtime_backend(
                 Err(failure)
             }
         }
-        ComposeBackend::ColimaNerdctl => {
+        BackendKind::Colima => {
             use barge_containers::colima::ColimaObservationDetail;
             let observed = match colima_for()?.observe_detail(&policy.profile) {
                 Ok(observed) => observed,
@@ -479,7 +477,7 @@ pub fn colima_is_running_with_deadline(
 /// Warnings about the policy's managed Colima profile: the shared `default`
 /// name, and a running profile below Effigy's recommended resources.
 pub fn colima_profile_warnings(policy: &EffectiveContainerPolicy, repo_root: &Path) -> Vec<String> {
-    if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::ColimaNerdctl {
+    if !select_backend(repo_root, policy).is_colima() {
         return Vec::new();
     }
     let mut warnings = Vec::new();
@@ -530,23 +528,23 @@ pub fn colima_profile_warnings(policy: &EffectiveContainerPolicy, repo_root: &Pa
 }
 
 pub fn selected_backend_label(policy: &EffectiveContainerPolicy, repo_root: &Path) -> &'static str {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => "docker",
-        ComposeBackend::ColimaNerdctl => "containerd",
+    match select_backend(repo_root, policy).kind {
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => "docker",
+        BackendKind::Colima => "containerd",
     }
 }
 
 pub(super) fn detect_container_backend() -> Result<BackendId, ContainerExecError> {
-    let mut detection =
-        crate::backend::ambient_detection(ContainerBackendDetection::from_env_and_path());
-    if detection.backend_override.is_none() && !running_colima_profiles(Path::new("."))?.is_empty()
-    {
-        detection.backend_override = Some(BackendId::colima_nerdctl());
+    if let Some(backend) = BackendSelection::preferred_engine() {
+        return Ok(backend);
     }
-    ContainerManager::defaults()
-        .registry()
-        .detect_backend(&detection)
-        .map_err(container_manager_error)
+    if !running_colima_profiles(Path::new("."))?.is_empty()
+        || !crate::backend::command_exists("docker")
+    {
+        Ok(BackendId::colima_nerdctl())
+    } else {
+        Ok(BackendId::docker_compose())
+    }
 }
 
 fn colima_profile_entry(profile: &str) -> Option<ColimaProfileEntry> {
@@ -688,7 +686,7 @@ pub(super) fn release_colima_virtiofs_references_after_teardown_with_deadline(
     policy: &EffectiveContainerPolicy,
     deadline: Instant,
 ) {
-    if resolve_compose_backend_for_repo(repo_root, policy) != ComposeBackend::ColimaNerdctl {
+    if !select_backend(repo_root, policy).is_colima() {
         return;
     }
     let timing = effigy_ui::steps::ContainerPhase::start("virtiofs_release", &policy.project_name);
@@ -764,10 +762,7 @@ pub fn run_runtime_command_capture_for_policy_with_timeout(
     label: &str,
     timeout: Duration,
 ) -> Result<Output, ContainerExecError> {
-    let detection = runtime_detection_for_policy(repo_root, policy);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, policy.profile.as_str(), "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) = select_backend(repo_root, policy).cli_invocation("docker", docker_args);
     let program = program.to_string_lossy().into_owned();
     let rendered = args
         .iter()
@@ -793,10 +788,7 @@ pub(super) fn run_runtime_command_capture_for_policy_with_absolute_deadline(
     deadline: Instant,
     reported_timeout: Duration,
 ) -> Result<Output, ContainerExecError> {
-    let detection = runtime_detection_for_policy(repo_root, policy);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, policy.profile.as_str(), "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) = select_backend(repo_root, policy).cli_invocation("docker", docker_args);
     let program = program.to_string_lossy().into_owned();
     let rendered = args
         .iter()
@@ -822,10 +814,7 @@ pub(super) fn run_runtime_command_capture_for_policy_allow_failure_with_deadline
     label: &str,
     deadline: Option<Instant>,
 ) -> Result<Output, ContainerExecError> {
-    let detection = runtime_detection_for_policy(repo_root, policy);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, policy.profile.as_str(), "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) = select_backend(repo_root, policy).cli_invocation("docker", docker_args);
     let program = program.to_string_lossy().into_owned();
     let rendered = args
         .iter()
@@ -845,10 +834,7 @@ pub(super) fn run_runtime_command_capture_for_policy_allow_failure(
     policy: &EffectiveContainerPolicy,
     docker_args: &[OsString],
 ) -> Result<Output, ContainerExecError> {
-    let detection = runtime_detection_for_policy(repo_root, policy);
-    let (program, args) = ContainerManager::defaults()
-        .runtime_process_invocation(&detection, policy.profile.as_str(), "docker", docker_args)
-        .map_err(container_manager_error)?;
+    let (program, args) = select_backend(repo_root, policy).cli_invocation("docker", docker_args);
     let program = program.to_string_lossy().into_owned();
     let resolved_program = resolve_host_cli_program(&program);
     Command::new(&resolved_program)
@@ -859,30 +845,6 @@ pub(super) fn run_runtime_command_capture_for_policy_allow_failure(
             command: format!("{program} {}", format_args(&args)),
             error,
         })
-}
-
-fn runtime_detection_for_policy(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> ContainerBackendDetection {
-    let mut detection = ContainerBackendDetection::from_env_and_path();
-    if detection.backend_override.is_none() {
-        detection.backend_override =
-            Some(match resolve_compose_backend_for_repo(repo_root, policy) {
-                ComposeBackend::Docker => BackendId::docker_compose(),
-                ComposeBackend::ColimaNerdctl => BackendId::colima_nerdctl(),
-            });
-    }
-    detection
-}
-
-fn container_manager_error(error: ContainerManagerError) -> ContainerExecError {
-    ContainerExecError::Failure {
-        command: "container manager backend selection".to_owned(),
-        code: None,
-        stdout: String::new(),
-        stderr: error.to_string(),
-    }
 }
 
 pub fn policy_mounts_host_ssh_agent(policy: &EffectiveContainerPolicy) -> bool {

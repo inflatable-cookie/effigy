@@ -28,7 +28,7 @@ use effigy_containers::exec::{
     verify_compose_volume_reuse_with_policy, UpVolumeDisposition, VolumeReusePolicy,
 };
 use effigy_containers::{
-    load_container_policy, plan_volume_data_handover, ContainerAction, EffectiveContainerPolicy,
+    load_container_policy, plan_volume_data_handover, EffectiveContainerPolicy,
 };
 
 use super::gateway_registration::{
@@ -380,15 +380,14 @@ pub(super) fn stop_peer_data_services(
         let services = active.into_iter().collect::<Vec<_>>();
         let mut tail = vec![std::ffi::OsString::from("stop")];
         tail.extend(services.iter().map(std::ffi::OsString::from));
-        let stop_plan = effigy_runtime::container_manager::compose_invocation_plan_for_project(
+        let args =
+            effigy_containers::compose::compose_project_args(policy, &handover.project_name, tail);
+        let stop_plan = effigy_containers::compose::compose_invocation_plan(
             repo_root,
             policy,
-            &handover.project_name,
-            tail,
-            ContainerAction::Shutdown,
+            args,
             "docker compose stop",
-        )
-        .map_err(RunnerError::from)?;
+        );
         // The narrow stop is still the peer's transition: it refuses while
         // any run holds the peer (R4).
         environment::stop(

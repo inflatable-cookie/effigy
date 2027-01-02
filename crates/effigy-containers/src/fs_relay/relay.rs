@@ -5,7 +5,7 @@ use super::{
     watcher::{Coalescer, EventFilter, PathFingerprint},
 };
 use crate::record_file;
-use crate::{ContainerBackendDetection, ContainerManager, EffectiveFsEventsConfig};
+use crate::{environment::BackendSelection, BackendId, EffectiveFsEventsConfig};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,8 +31,7 @@ pub struct FsEventRelayHandle {
 impl FsEventRelayHandle {
     /// Start one watcher and a persistent runtime exec per target container.
     pub fn start(
-        manager: &ContainerManager,
-        detection: &ContainerBackendDetection,
+        backend: &BackendId,
         profile: &str,
         docker_program: &str,
         targets: Vec<RelayTarget>,
@@ -61,7 +60,7 @@ impl FsEventRelayHandle {
                 .map(OsString::from)
                 .collect();
             let (program, args) =
-                manager.runtime_process_invocation(detection, profile, docker_program, &args)?;
+                BackendSelection::invocation_for_engine(backend, profile, docker_program, &args)?;
             // The runtime CLI may live outside a detached process's `PATH`.
             let program = crate::compose::resolve_host_cli_program(&program.to_string_lossy());
             roots.extend(group.iter().map(|target| target.host.clone()));
@@ -332,13 +331,9 @@ mod tests {
             host: watch.clone(),
             guest: "/workspace".into(),
         };
-        let manager = ContainerManager::defaults();
-        let detection = ContainerBackendDetection::new(true)
-            .backend_override(crate::BackendId::docker_compose());
         let state = dir.path().join("state");
         let handle = FsEventRelayHandle::start(
-            &manager,
-            &detection,
+            &BackendId::docker_compose(),
             "profile",
             script.to_str().expect("utf8"),
             vec![target],
@@ -449,12 +444,8 @@ done
             host: watch.clone(),
             guest: "/workspace".into(),
         };
-        let manager = ContainerManager::defaults();
-        let detection = ContainerBackendDetection::new(true)
-            .backend_override(crate::BackendId::docker_compose());
         let handle = FsEventRelayHandle::start(
-            &manager,
-            &detection,
+            &BackendId::docker_compose(),
             "profile",
             script.to_str().expect("utf8"),
             vec![target],

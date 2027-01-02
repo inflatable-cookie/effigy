@@ -148,7 +148,7 @@ pub struct VerifiedComposeContainer {
     pub(super) checkout: std::path::PathBuf,
     pub(super) scope: Option<String>,
     pub(super) profile: String,
-    pub(super) backend: crate::compose::ComposeBackend,
+    pub(super) backend: crate::environment::BackendKind,
 }
 
 impl VerifiedComposeContainer {
@@ -739,7 +739,7 @@ impl OwnershipContext {
                 .as_deref()
                 .map(|scope| scope.trim().to_owned()),
             profile: policy.profile.clone(),
-            backend: crate::compose::resolve_compose_backend_for_repo(repo_root, policy),
+            backend: crate::environment::select_backend(repo_root, policy).kind,
         })
     }
 }
@@ -750,7 +750,7 @@ mod immutable_render_ownership_tests {
     use std::collections::BTreeSet;
     use std::fs;
 
-    use crate::compose::ComposeBackend;
+    use crate::environment::BackendKind;
 
     fn digest() -> String {
         "0123456789abcdef".repeat(4)
@@ -844,18 +844,17 @@ mod immutable_render_ownership_tests {
         let shutdown = format!("{id}\t{project}\t{working_dir}\t{label}\t\n");
         let listed = format!("{id}\trunning\tfalse\t{working_dir}\t{label}\t\n");
         let inspected_json = inspect(&project, working_dir, checkout);
-        let inspected =
-            crate::compose::with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
-                fixture
-                    .context
-                    .verify_inspected(
-                        &fixture.root,
-                        &fixture.policy,
-                        &row(&project),
-                        &inspected_json,
-                    )
-                    .is_ok()
-            });
+        let inspected = crate::compose::with_test_compose_backend(BackendKind::Colima, || {
+            fixture
+                .context
+                .verify_inspected(
+                    &fixture.root,
+                    &fixture.policy,
+                    &row(&project),
+                    &inspected_json,
+                )
+                .is_ok()
+        });
         [
             fixture
                 .context

@@ -285,11 +285,7 @@ impl Draft {
         }
         // The backend this generation will run on decides one render rule:
         // nerdctl compose cannot run the `CMD` exec form of a health check.
-        let backend = crate::compose::resolve_declared_backend(
-            &policy.repo_root,
-            &policy.name,
-            policy.driver,
-        );
+        let backend = crate::environment::select_backend(&policy.repo_root, policy).kind;
         let names = self
             .files
             .keys()
@@ -330,7 +326,7 @@ impl Draft {
                         .get(Path::new(source))
                         .map(|name| relative_name(directory, Path::new(name)))
                 });
-                if backend == crate::compose::ComposeBackend::ColimaNerdctl {
+                if backend == crate::environment::BackendKind::Colima {
                     healthcheck::normalize_exec_form(&mut value);
                 }
                 serde_yaml::to_string(&value).map_err(error)?.into_bytes()
@@ -423,7 +419,7 @@ impl Draft {
 /// (effigy#377). The bind sources stay absolute, inside that directory.
 fn finish_shared_render(
     pending: PendingSharedRender,
-    backend: crate::compose::ComposeBackend,
+    backend: crate::environment::BackendKind,
 ) -> Result<(crate::SharedRender, String, PathBuf), ContainerPolicyError> {
     let compose_name = format!("{}.generated.compose.yml", pending.project_name);
     let mut document: serde_yaml::Value = serde_yaml::from_str(&pending.compose_yaml)
@@ -435,7 +431,7 @@ fn finish_shared_render(
         &pending.directory,
         true,
     );
-    if backend == crate::compose::ComposeBackend::ColimaNerdctl {
+    if backend == crate::environment::BackendKind::Colima {
         healthcheck::normalize_exec_form(&mut document);
     }
     crate::workspace::map_compose_paths(&mut document, &mut |source, _| {
@@ -513,10 +509,11 @@ fn label_shared_render(document: &mut serde_yaml::Value, digest: &str) {
     }
 }
 
-fn backend_name(backend: crate::compose::ComposeBackend) -> &'static str {
+fn backend_name(backend: crate::environment::BackendKind) -> &'static str {
+    use crate::environment::BackendKind;
     match backend {
-        crate::compose::ComposeBackend::Docker => "docker",
-        crate::compose::ComposeBackend::ColimaNerdctl => "colima-nerdctl",
+        BackendKind::DockerDesktop | BackendKind::DockerEngine => "docker",
+        BackendKind::Colima => "colima-nerdctl",
     }
 }
 

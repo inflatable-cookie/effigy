@@ -445,10 +445,6 @@
       "std::fs::remove_file": 1,
       "std::fs::write": 4
     },
-    "crates/effigy-containers/src/manager.rs": {
-      "std::env::set_var": 3,
-      "std::fs::write": 2
-    },
     "crates/effigy-containers/src/mount_spec.rs": {
       "std::env::remove_var": 2,
       "std::env::set_var": 1
@@ -650,10 +646,6 @@
     "crates/effigy-rhai/src/tests/script_policy.rs": {
       "std.process.Command.new": 1,
       "std.process.Command.output": 1
-    },
-    "crates/effigy-runtime/src/container_manager.rs": {
-      "std::env::remove_var": 9,
-      "std::env::set_var": 12
     },
     "crates/effigy-runtime/src/read/discovery.rs": {
       "std::fs::write": 13

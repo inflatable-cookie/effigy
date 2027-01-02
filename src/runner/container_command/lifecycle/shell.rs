@@ -119,7 +119,7 @@ fn probe_runtime_shell_capability(
 
 fn run_runtime_shell_exec(
     policy: &EffectiveContainerPolicy,
-    plan: &effigy_containers::ContainerComposeInvocationPlan,
+    plan: &effigy_containers::ContainerInvocation,
     capture: bool,
     stream_command: bool,
 ) -> Result<Output, effigy_runtime::EffigyRuntimeError> {

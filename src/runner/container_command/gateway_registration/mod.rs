@@ -423,10 +423,7 @@ pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
     deadline: Option<Instant>,
     on_recreate_primary: &mut dyn FnMut() -> Result<(), RunnerError>,
 ) -> Result<bool, RunnerError> {
-    let is_colima = matches!(
-        effigy_containers::compose::resolve_compose_backend_for_repo(repo_root, policy),
-        effigy_containers::compose::ComposeBackend::ColimaNerdctl
-    );
+    let is_colima = effigy_containers::environment::select_backend(repo_root, policy).is_colima();
     repair_ephemeral_gateway_port_collisions_for_bringup_with(
         repo_root,
         policy,
@@ -1294,8 +1291,7 @@ fn colima_profile_is_running_but_unreachable(
     policy: &EffectiveContainerPolicy,
 ) -> bool {
     if policy.driver != effigy_manifest::ManifestContainerDriver::Colima
-        || effigy_containers::compose::resolve_compose_backend_for_repo(repo_root, policy)
-            != effigy_containers::compose::ComposeBackend::ColimaNerdctl
+        || !effigy_containers::environment::select_backend(repo_root, policy).is_colima()
     {
         return false;
     }

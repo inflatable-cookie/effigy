@@ -359,11 +359,10 @@ fn parse_compose_exec_args_defaults_to_tty_when_not_disabled() {
 #[test]
 fn verified_target_exec_args_replace_service_alias_with_verified_id() {
     let target = "a".repeat(64);
-    let plan = effigy_containers::ContainerComposeInvocationPlan {
+    let plan = effigy_containers::ContainerInvocation {
         backend_id: effigy_containers::BackendId::docker_compose(),
         repo_root: PathBuf::from("/repo"),
         profile: "effigy".to_owned(),
-        action: effigy_containers::ContainerAction::Exec,
         program: OsString::from("docker"),
         args: [
             "compose",
@@ -459,8 +458,7 @@ fn copy_file_into_service_invocation_prefers_policy_backend_over_installed_docke
         "exact-target",
         Path::new("/unshared/host/artifact"),
         "/tmp/effigy-stage",
-    )
-    .expect("invocation");
+    );
     assert_eq!(program, OsString::from("colima"));
     assert_eq!(stdin_file, Some(PathBuf::from("/unshared/host/artifact")));
     assert_eq!(
@@ -493,8 +491,7 @@ fn copy_file_into_service_invocation_prefers_policy_backend_over_installed_docke
         "exact-target",
         Path::new("/host/artifact"),
         "/tmp/stage",
-    )
-    .unwrap();
+    );
     assert_eq!(program, "docker");
     assert!(stdin_file.is_none());
     assert_eq!(

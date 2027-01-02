@@ -96,15 +96,15 @@ require_absent(
 );
 
 let cwd_pattern = `std::env::current_dir\(`;
-let backend_pattern = `resolve_compose_backend|ComposeBackend`;
+let backend_pattern = `select_backend\(|resolve_compose_backend|ComposeBackend`;
 let raw_pattern = `Command::new\("(docker|colima|nerdctl)"`;
-let compose_pattern = `compose_args\(`;
+let compose_pattern = `compose_(project_)?args\(`;
 let glob = #{ glob: "*.rs" };
 
 let cwd_allow = `^src/runner/(command_context/cwd|exec_command/tests)\.rs$`;
-let backend_allow = `^(src/runner/doctor_ports\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
+let backend_allow = `^(crates/effigy-runtime/src/read\.rs|src/runner/doctor_ports\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
 let raw_allow = `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
-let compose_allow = `^(crates/effigy-runtime/src/container_manager\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`;
+let compose_allow = `^(src/runner/container_command/handover\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`;
 
 require_contains(guard_source, cwd_allow, "cwd allowlist regex");
 require_contains(guard_source, backend_allow, "backend allowlist regex");
@@ -114,6 +114,10 @@ require_contains(guard_source, compose_allow, "compose_args allowlist regex");
 let fixture = fs::make_temp_dir("effigy-runtime-container-drift-controls");
 let runner = path::join(fixture, "src/runner");
 let runtime = path::join(fixture, "crates/effigy-runtime/src");
+fs::write_file(
+    path::join(runtime, "read.rs"),
+    "fn status() { let _ = select_backend(root, policy); }\n",
+);
 
 fs::write_file(
     path::join(runner, "exec_command/tests.rs"),
@@ -141,7 +145,7 @@ fs::write_file(
 );
 fs::write_file(
     path::join(runner, "container_command/lifecycle/prepare.rs"),
-    "fn adapter() { let _ = ComposeBackend::ColimaNerdctl; }\n",
+    "fn adapter() { let _ = select_backend(root, policy); }\n",
 );
 fs::write_file(
     path::join(runner, "exec_command/transport/argv.rs"),
@@ -153,7 +157,7 @@ fs::write_file(
 );
 fs::write_file(
     path::join(runner, "container_command/lifecycle/up.rs"),
-    "fn orchestration() { let _ = ComposeBackend::ColimaNerdctl; }\n",
+    "fn orchestration() { let _ = select_backend(root, policy); }\n",
 );
 fs::write_file(
     path::join(runner, "bootstrap_command/mod.rs"),
@@ -172,8 +176,8 @@ fs::write_file(
     "fn production() {\n    match ComposeBackend::Docker { _ => \"docker-compose\" }\n    let _ = compose_args(policy, [\"down\"]);\n}\n",
 );
 fs::write_file(
-    path::join(runtime, "container_manager.rs"),
-    "fn adapter() { let _ = compose_args(policy, [\"ps\"]); }\n",
+    path::join(runner, "container_command/handover.rs"),
+    "fn adapter() { let _ = compose_project_args(policy, peer, [\"stop\"]); }\n",
 );
 fs::write_file(
     path::join(runner, "managed_shell.rs"),
@@ -238,8 +242,9 @@ expect_allowed("cwd", cwd_hits, "src/runner/command_context/cwd.rs");
 expect_rejected("current_dir", cwd_hits, "src/runner/qa_group_command/execute.rs");
 
 let backend_hits = unexpected_matches(fixture, shared_roots, backend_pattern, glob, backend_allow);
+expect_allowed("backend", backend_hits, "crates/effigy-runtime/src/read.rs");
 expect_allowed("backend", backend_hits, "src/runner/doctor_ports.rs");
-expect_allowed("backend", backend_hits, "src/runner/exec_command/transport.rs");
+expect_rejected("backend", backend_hits, "src/runner/exec_command/transport.rs");
 expect_allowed("backend", backend_hits, "src/runner/container_command/lifecycle/prepare.rs");
 expect_allowed("backend", backend_hits, "src/runner/exec_command/transport/argv.rs");
 expect_allowed("backend", backend_hits, "src/runner/container_command/gateway_registration/mod.rs");
@@ -256,7 +261,7 @@ expect_allowed("raw runtime", raw_hits, "src/runner/workspace_command/permission
 expect_rejected("raw runtime", raw_hits, "src/runner/workspace_command/permissions.rs");
 
 let compose_hits = unexpected_matches(fixture, shared_roots, compose_pattern, glob, compose_allow);
-expect_allowed("compose_args", compose_hits, "crates/effigy-runtime/src/container_manager.rs");
+expect_allowed("compose_args", compose_hits, "src/runner/container_command/handover.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/container_command/support/shared_compose.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/container_command/support/shared_services.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/workspace_command/provisioning/guest_io.rs");

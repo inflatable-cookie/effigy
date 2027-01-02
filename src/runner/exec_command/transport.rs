@@ -6,15 +6,10 @@ use std::path::Path;
 use std::process::{Command as ProcessCommand, Output};
 use std::time::Instant;
 
-#[cfg(test)]
-use effigy_containers::ContainerAction;
 use effigy_containers::{
-    compose::{
-        compose_args, compose_invocation_for_repo, resolve_compose_backend_for_repo, ComposeBackend,
-    },
-    EffectiveContainerPolicy,
+    compose::{compose_args, compose_invocation_plan},
+    BackendId, ContainerInvocation, EffectiveContainerPolicy,
 };
-use effigy_containers::{BackendId, ContainerComposeInvocationPlan};
 use effigy_core::shell::shell_quote;
 use effigy_exec::detection::{build_capabilities_from_results, standard_probe_spec, ProbeResult};
 
@@ -65,22 +60,13 @@ pub(in crate::runner) fn run_compose_exec_with_options(
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
 ) -> Result<Output, RunnerError> {
-    let (program, resolved_args) = compose_invocation_for_repo(repo_root, policy, args);
-    let plan = ContainerComposeInvocationPlan {
-        backend_id: active_backend_id_for_policy(repo_root, policy),
-        repo_root: repo_root.to_path_buf(),
-        profile: policy.profile.clone(),
-        action: effigy_containers::ContainerAction::Exec,
-        program: OsString::from(program),
-        args: resolved_args,
-        label: label.to_owned(),
-    };
+    let plan = compose_invocation_plan(repo_root, policy, args, label);
     run_owned_compose_exec_plan_with_deadline(policy, &plan, capture, stdin_file, deadline)
 }
 
 pub(in crate::runner) fn run_compose_exec_plan_with_options(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     capture: bool,
     stdin_file: Option<&Path>,
 ) -> Result<Output, RunnerError> {
@@ -95,7 +81,7 @@ pub(in crate::runner) fn run_compose_exec_plan_with_options(
 /// instead of running the client without a credential (effigy#487).
 pub(in crate::runner) fn run_compose_exec_plan_with_credentials(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     stdin_file: Option<&Path>,
     credential_env: &BTreeMap<String, String>,
 ) -> Result<Output, RunnerError> {
@@ -119,7 +105,7 @@ pub(in crate::runner) fn run_compose_exec_plan_with_credentials(
 
 fn run_credential_bootstrap_exec(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     credential: &DataCredentialFile,
     stdin_file: Option<&Path>,
 ) -> Result<Output, RunnerError> {
@@ -213,7 +199,7 @@ fn credential_bootstrap_invocation(
 
 pub(in crate::runner) fn run_managed_compose_exec_plan(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     capture: bool,
     stream_command: bool,
 ) -> Result<Output, RunnerError> {
@@ -250,7 +236,7 @@ pub(in crate::runner) fn run_managed_compose_exec_plan(
             );
         }
         let command = crate::runner::managed_secrets::relay(&program, &args, &names);
-        let relay = ContainerComposeInvocationPlan {
+        let relay = ContainerInvocation {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), command.into()],
             label: "managed container exec".into(),
@@ -275,7 +261,7 @@ fn managed_attach_stdin(capture: bool, stream_command: bool) -> bool {
 
 fn run_owned_compose_exec_plan_with_deadline(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     capture: bool,
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
@@ -294,7 +280,7 @@ fn run_owned_compose_exec_plan_with_deadline(
 /// targets that ID, never a mutable service/name or the Colima name cache.
 pub(in crate::runner) fn run_verified_compose_exec_plan(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     binding: &effigy_containers::exec::VerifiedComposeContainer,
     capture: bool,
     stdin_file: Option<&Path>,
@@ -313,7 +299,7 @@ pub(in crate::runner) fn run_verified_compose_exec_plan(
 
 fn run_verified_compose_exec_plan_with_stdin(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     binding: &effigy_containers::exec::VerifiedComposeContainer,
     capture: bool,
     stdin_file: Option<&Path>,
@@ -356,7 +342,7 @@ fn run_verified_compose_exec_plan_with_stdin(
     }
     let (program, args) =
         verified_native_exec_invocation(policy, plan, binding, attach_stdin, deadline)?;
-    let plan = ContainerComposeInvocationPlan {
+    let plan = ContainerInvocation {
         program,
         args,
         ..plan.clone()
@@ -370,7 +356,7 @@ fn run_verified_compose_exec_plan_with_stdin(
 /// verified binding path; diagnosis keeps its original bounded observation cost.
 pub(in crate::runner) fn run_compose_exec_plan_with_deadline(
     policy: &EffectiveContainerPolicy,
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     capture: bool,
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
@@ -417,7 +403,7 @@ pub(in crate::runner) fn run_compose_exec_plan_with_deadline(
 }
 
 fn run_exec_process_plan(
-    plan: &ContainerComposeInvocationPlan,
+    plan: &ContainerInvocation,
     capture: bool,
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
@@ -470,13 +456,6 @@ fn run_exec_process_plan(
     })
 }
 
-fn active_backend_id_for_policy(repo_root: &Path, policy: &EffectiveContainerPolicy) -> BackendId {
-    match resolve_compose_backend_for_repo(repo_root, policy) {
-        ComposeBackend::Docker => BackendId::docker_compose(),
-        ComposeBackend::ColimaNerdctl => BackendId::colima_nerdctl(),
-    }
-}
-
 /// Copy into the full container id the caller already verified. Resolving a
 /// service alias here could select a replacement after the caller's fence.
 pub(in crate::runner) fn copy_file_into_service(
@@ -492,8 +471,7 @@ pub(in crate::runner) fn copy_file_into_service(
         container_id,
         host_source,
         container_dest,
-    )
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    );
     let output = run_command_capture_allow_failure_with_stdin(
         repo_root,
         program.as_os_str(),
@@ -856,11 +834,10 @@ mod managed_stream_tests {
         assert!(managed_attach_stdin(false, false));
         assert!(!managed_attach_stdin(true, false));
 
-        let mut plan = ContainerComposeInvocationPlan {
+        let mut plan = ContainerInvocation {
             backend_id: BackendId::docker_compose(),
             repo_root: std::env::temp_dir(),
             profile: "fixture".into(),
-            action: ContainerAction::Exec,
             program: "docker".into(),
             args: ["compose", "exec", "-T", "app", "sh", "-c", "echo live"]
                 .map(OsString::from)
