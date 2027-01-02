@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use effigy_core::git_source::{canonical_git_cache_identity, sanitize_cache_segment, sha256_hex};
+use effigy_core::git_source::sha256_hex;
 use effigy_kernel::{
     ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext, Placement},
     fs::{DirFd, FileName},
@@ -374,20 +374,16 @@ fn resolve_source(
             ),
         });
     }
-    // Read-only migration view. Prepare imports these exact bytes before any
-    // first-run acquisition. Discovery never records a pin or refreshes them.
-    if let Some(root) = legacy_root(manifest, selection)
-        .filter(|root| root.is_dir() || matches!(selection, BundleSelection::Path { .. }))
-    {
-        let version_hint = legacy_version(&root, selection);
+    // A local path bundle works before the first snapshot/pin is written.
+    if let BundleSelection::Path { path } = selection {
         return Ok(ResolvedBundleSource {
             source_type: selection.kind(),
             source_path: selection.label(),
-            version_hint: version_hint.clone(),
-            local_path: root.clone(),
+            version_hint: None,
+            local_path: path.clone(),
             stale: false,
             fallback: None,
-            git_provenance: git_provenance(selection, selection, version_hint.as_deref(), None),
+            git_provenance: None,
         });
     }
     Err(error(manifest, format!("source `{name}` is not prepared; run `effigy bundle sync` (or start `effigy dev` / `effigy bootstrap`)")))
@@ -524,30 +520,6 @@ fn behind_notice(name: &str, pin: &SourcePin) -> String {
     )
 }
 
-fn legacy_root(manifest: &Path, selection: &BundleSelection) -> Option<PathBuf> {
-    let cache = parent(manifest).join(".effigy/cache/bundles");
-    Some(match selection {
-        BundleSelection::Path { path } => path.clone(),
-        BundleSelection::Git {
-            url,
-            reference,
-            rev,
-        } => cache
-            .join("git")
-            .join(sha256_hex(canonical_git_cache_identity(url).as_bytes()))
-            .join(sanitize_cache_segment(
-                rev.as_deref().or(reference.as_deref()).unwrap_or("main"),
-            )),
-        BundleSelection::Oci { url } => {
-            let locator = oci_bundle_cache_locator(url);
-            cache
-                .join("oci")
-                .join(locator.registry)
-                .join(locator.repository_path)
-                .join(locator.version_segment)
-        }
-    })
-}
 fn read_small(path: &Path, max: u64) -> Option<String> {
     let mut bytes = String::new();
     let file = std::fs::File::open(path).ok()?;
@@ -557,75 +529,29 @@ fn read_small(path: &Path, max: u64) -> Option<String> {
     file.take(max + 1).read_to_string(&mut bytes).ok()?;
     (bytes.len() as u64 <= max).then_some(bytes)
 }
-fn legacy_version(root: &Path, selection: &BundleSelection) -> Option<String> {
-    match selection {
-        BundleSelection::Git { .. } => {
-            let head = read_small(&root.join(".git/HEAD"), 4096)?;
-            let head = head.trim();
-            if let Some(reference) = head.strip_prefix("ref: ") {
-                if !reference.starts_with("refs/")
-                    || !Path::new(reference)
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
-                {
-                    return None;
-                }
-                read_small(&root.join(".git").join(reference), 4096)
-                    .map(|value| value.trim().to_owned())
-                    .or_else(|| {
-                        let packed = read_small(&root.join(".git/packed-refs"), 1024 * 1024)?;
-                        packed
-                            .lines()
-                            .filter_map(|line| line.split_once(' '))
-                            .find_map(|(sha, name)| (name == reference).then(|| sha.to_owned()))
-                    })
-            } else {
-                Some(head.into())
-            }
-        }
-        BundleSelection::Oci { .. } => read_small(&root.join(".effigy-bundle-source.digest"), 4096)
-            .map(|value| value.trim().into()),
-        BundleSelection::Path { .. } => None,
-    }
-}
-struct OciBundleCacheLocator {
-    registry: String,
-    repository_path: String,
-    version_segment: String,
-}
 
-fn oci_bundle_cache_locator(reference: &str) -> OciBundleCacheLocator {
-    let (without_digest, version_segment) = if let Some((path, digest)) = reference.rsplit_once('@')
-    {
-        (path, sanitize_cache_segment(digest))
+fn git_head_revision(root: &Path) -> Option<String> {
+    let head = read_small(&root.join(".git/HEAD"), 4096)?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        if !reference.starts_with("refs/")
+            || !Path::new(reference)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return None;
+        }
+        read_small(&root.join(".git").join(reference), 4096)
+            .map(|value| value.trim().to_owned())
+            .or_else(|| {
+                let packed = read_small(&root.join(".git/packed-refs"), 1024 * 1024)?;
+                packed
+                    .lines()
+                    .filter_map(|line| line.split_once(' '))
+                    .find_map(|(sha, name)| (name == reference).then(|| sha.to_owned()))
+            })
     } else {
-        let slash_index = reference.rfind('/').unwrap_or(0);
-        let tag_index = reference[slash_index..]
-            .rfind(':')
-            .map(|index| slash_index + index);
-        if let Some(tag_index) = tag_index {
-            (
-                &reference[..tag_index],
-                sanitize_cache_segment(&reference[tag_index + 1..]),
-            )
-        } else {
-            (reference, "latest".to_owned())
-        }
-    };
-
-    let (registry, repository_path) = without_digest
-        .split_once('/')
-        .map(|(registry, path)| (registry.to_owned(), path.to_owned()))
-        .unwrap_or_else(|| ("oci".to_owned(), without_digest.to_owned()));
-
-    OciBundleCacheLocator {
-        registry: sanitize_cache_segment(&registry),
-        repository_path: repository_path
-            .split('/')
-            .map(sanitize_cache_segment)
-            .collect::<Vec<_>>()
-            .join("/"),
-        version_segment,
+        Some(head.into())
     }
 }
 
@@ -635,7 +561,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     #[test]
-    fn legacy_git_version_reads_packed_ref_and_prefers_loose_ref() {
+    fn git_head_revision_reads_packed_ref_and_prefers_loose_ref() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".git/refs/heads")).unwrap();
         std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -644,20 +570,58 @@ mod tests {
             "# pack-refs\nother refs/heads/main-extra\nabc123 refs/heads/main\n^peeled\n",
         )
         .unwrap();
-        let selection = BundleSelection::Git {
-            url: "https://example.com/repo".into(),
-            reference: None,
-            rev: None,
-        };
-        assert_eq!(
-            legacy_version(root.path(), &selection).as_deref(),
-            Some("abc123")
-        );
+        assert_eq!(git_head_revision(root.path()).as_deref(), Some("abc123"));
         std::fs::write(root.path().join(".git/refs/heads/main"), "loose\n").unwrap();
-        assert_eq!(
-            legacy_version(root.path(), &selection).as_deref(),
-            Some("loose")
-        );
+        assert_eq!(git_head_revision(root.path()).as_deref(), Some("loose"));
+    }
+
+    #[test]
+    fn unpinned_remote_sources_ignore_old_bundle_cache_while_path_resolves() {
+        let home = tempfile::tempdir().unwrap();
+        let manifest = home.path().join("effigy.toml");
+        let git_cache = home.path().join(format!(
+            ".effigy/cache/bundles/git/{}/main",
+            effigy_core::git_source::sha256_hex(
+                effigy_core::git_source::canonical_git_cache_identity(
+                    "https://invalid.invalid/bundle"
+                )
+                .as_bytes()
+            )
+        ));
+        let oci_cache = home
+            .path()
+            .join(".effigy/cache/bundles/oci/ghcr.io/example/bundle/latest");
+        for dir in [&git_cache, &oci_cache] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("bundle.toml"), "[bundle]\nname = \"old\"\n").unwrap();
+        }
+        for selection in [
+            BundleSelection::Git {
+                url: "https://invalid.invalid/bundle".into(),
+                reference: None,
+                rev: None,
+            },
+            BundleSelection::Oci {
+                url: "ghcr.io/example/bundle:latest".into(),
+            },
+        ] {
+            let err = resolve_materialized_bundle_source(&manifest, &selection)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("effigy bundle sync"), "{selection:?}: {err}");
+        }
+        // Old cache folders are never deleted.
+        assert!(git_cache.join("bundle.toml").is_file());
+        assert!(oci_cache.join("bundle.toml").is_file());
+
+        // Local path bundles still resolve with no pin.
+        let local_bundle = home.path().join("local-bundle");
+        let local = BundleSelection::Path {
+            path: local_bundle.clone(),
+        };
+        let resolved = resolve_materialized_bundle_source(&manifest, &local).unwrap();
+        assert_eq!(resolved.local_path, local_bundle);
+        assert_eq!(resolved.source_type, BundleSourceType::Path);
     }
     #[test]
     fn missing_remote_source_is_a_pure_error() {

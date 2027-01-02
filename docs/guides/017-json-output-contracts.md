@@ -251,7 +251,7 @@ effigy --json scan duplicate-blocks
 effigy --json service list
 effigy --json config path
 effigy --json config get containers.backend
-effigy --json config --schema --target test
+effigy --json config --schema
 effigy --json test --plan
 effigy --json test
 effigy --json init --dry-run

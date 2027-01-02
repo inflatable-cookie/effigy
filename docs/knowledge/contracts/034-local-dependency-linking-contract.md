@@ -47,6 +47,11 @@ effigy deps unlink <cargo|bun> <LIBRARY_PATH> [--dry-run]
 - Support multiple local libraries simultaneously.
 - Link and unlink are idempotent.
 - Re-link refreshes desired state and repairs manager drift.
+- A killed Cargo link is reversible: the ledger record is written before the
+  patch, `status` reports a record with no patch or an unverified patch as an
+  unfinished link and suggests `unlink`, and `unlink` removes a record whose
+  patch was never written without error. Records written by older versions
+  still unlink.
 - Unlink removes only state Effigy owns for that consumer/library/manager.
 - An unlinked unlink is a successful no-op with a note.
 - A library with no matching consumer dependencies produces a no-match report
@@ -74,6 +79,8 @@ Status must tolerate and report:
 
 - ledger missing while an Effigy-managed Cargo block exists
 - ledger entry whose library path no longer exists
+- a Cargo ledger record whose patch is missing, unverified, or has no recorded
+  resolutions to check, as an unfinished link whose remediation is `unlink`
 - manager state missing after a previously successful link
 - foreign or hand-managed state that Effigy does not own
 
@@ -193,7 +200,14 @@ Unix.
 - Use one repo-root `.cargo/config.toml` with canonical absolute library paths.
 - Write entries under `[patch."<exact-url>"]` inside clearly delimited
   Effigy-managed blocks.
-- Preserve unrelated tables, comments, and hand-managed entries.
+- Write the ledger record before the patch, marked pending verification until
+  the link verifies. A killed link therefore still has the record `unlink`
+  removes; a failed link's rollback restores or removes that record with the
+  other changes, and a successful link clears the pending marker so completed
+  records keep the legacy shape.
+- Preserve unrelated tables, comments, and hand-managed entries, and remove
+  only the managed block so a pre-existing config returns to its original
+  bytes.
 - `link` may adopt a pre-Effigy patch table only when every entry belongs to
   the requested library and resolves to its canonical local crate path.
   `unlink` may remove that same compatible legacy table directly when the
@@ -244,7 +258,9 @@ Unix.
 ### Verification
 
 - After link, Cargo metadata/tree evidence must resolve each matched crate from
-  the expected local path.
+  the expected local path. Verification success clears the record's pending
+  marker; an interruption before that leaves the link reported as unfinished
+  and removable by `unlink`.
 - After unlink, the same packages must resolve from the committed git source.
 - Verification failure leaves an explicit failed/drifted report; it must not be
   rendered as success.

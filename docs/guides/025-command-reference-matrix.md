@@ -141,9 +141,9 @@ through the help route.
 | `effigy rhai` | Inspect the registered Rhai host API surface available to scripts, including module/function names and side-effect posture | `surface`, `--json` | `effigy.rhai.surface.v1` | `061-rhai-script-steps-guide.md`, `068-rhai-host-surface-audit.md` |
 | `effigy bootstrap` | Clone or update a repo from a git URL (or use this checkout with no URL), materialise its pinned bundle, catalog and `[sources.<name>]` sources, initialise submodules when `[bootstrap] submodules = true`, run `setup`, optional ordered `seed`, and `start` selectors | `[<git-url>]`, `--path`, `--branch`, `--seed`, `--no-seed`, `--no-start`, `--ephemeral`, `--plan`, `--json` | `effigy.bootstrap.v1` | `057-bootstrap-repo-bringup.md` |
 | `effigy scan` | Run the built-in repo scanners `god-files` (oversized code files, per-language size defaults) and `duplicate-blocks` (repeated code spans, opt-in) | `god-files`, `duplicate-blocks`, `--threshold/--warn`, `--high`, `--critical`, `--include`, `--exclude`, `--show-warnings`, `--no-gitignore`, `--fail-on-findings`, `--markdown`, `--out`, `--json` | `effigy.scan.god-files.v1`, `effigy.scan.duplicate-blocks.v1` | `022-manifest-cookbook.md` |
-| `effigy test` | Plan or run detected and configured test suites | `--plan`, `--verbose-results`, `--tui`, `--json` | `effigy.test.plan.v1`, `effigy.test.results.v1` | `013-testing-orchestration.md` |
+| `effigy test` | Plan or run detected and configured test suites | `--plan`, `--verbose-results`, `--json` | `effigy.test.plan.v1`, `effigy.test.results.v1` | `013-testing-orchestration.md` |
 | `effigy init` | Create a starter manifest and point to the Effigy skill | `--dry-run`, `--force`, `--json` | `effigy.init.v1` | `019-init-foundation.md` |
-| `effigy config` | Render config reference/schema snippets, inspect the effective composed manifest, or manage user-global container defaults | `inspect`, `schema`, `path`, `get`, `set`, `unset`, `--inspect`, `--path`, `--schema`, `--minimal`, `--target`, `--runner`, `--user-inspect`, `--json` | `effigy.config.v1` | `021-quick-start-and-command-cookbook.md` |
+| `effigy config` | Print the generated settings reference or full JSON Schema, inspect the effective composed manifest, or manage user-global container defaults | `inspect`, `schema`, `path`, `get`, `set`, `unset`, `--inspect`, `--path`, `--schema`, `--user-inspect`, `--json` | `effigy.config.v1` | `021-quick-start-and-command-cookbook.md` |
 | `effigy state artifact` | Inspect, stage, capture, and push versioned data artifacts to OCI registries or local staging (moved from the retired top-level `effigy artifact` in v0.15) | `inspect`, `stage`, `capture`, `--ref`, `--kind`, `--environment`, `--push`, `--farmyard-handoff`, `--json` | `effigy.artifact.inspect.v1`, `effigy.artifact.stage.v1`, `effigy.artifact.capture.v1` | `072-artifact-commands-guide.md` |
 | `effigy config completion` | Prompt for shell completion setup on a real TTY, export raw shell completion scripts, install user-local completion files, wire bash/zsh startup automatically when needed, and surface selector candidates | `bash\|zsh\|fish`, `--install`, `--export`, `candidates`, `--repo`, `--prefix`, `--json` | `effigy.completion.v2`, `effigy.completion.candidates.v1` | `021-quick-start-and-command-cookbook.md` |
 | `effigy changelog` | Validate, format, analyze, and extract Northstar changelog content | `validate`, `format`, `analyze`, `extract`, `--repo`, `--write`, `--preview`, `--version`, `--json` | changelog subcommands render direct output; some results can be wrapped in `effigy.command.v1` with global JSON mode | `052-changelog-workflows-and-northstar-profile.md` |
@@ -203,8 +203,9 @@ effigy config path [--json]
 effigy config get <containers.backend|containers.profile> [--json]
 effigy config set <containers.backend|containers.profile> <value> [--json]
 effigy config unset <containers.backend|containers.profile> [--json]
+effigy config [--json]
 effigy config --inspect [--path <dotted.path>] [--json]
-effigy config --schema [--minimal] [--target <manifest|section>] [--runner <runner>] [--json]
+effigy config --schema [--json]
 effigy config --user-inspect [--json]
 ```
 
@@ -335,7 +336,7 @@ effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--no-start] [--pl
 ### Testing and Project Workflow
 
 ```sh
-effigy test [--plan] [--verbose-results] [--tui] [suite] [runner args]
+effigy test [--plan] [--verbose-results] [suite] [runner args]
 effigy init [--dry-run] [--force] [--json]
 effigy <task> [--repo <PATH>] [--verbose-root] [--env-schema <PATH>] [--lock-wait-ms <MS>] [--plan] [--json] [task args]
 effigy <catalog>/<task> [--repo <PATH>] [--verbose-root] [--env-schema <PATH>] [--lock-wait-ms <MS>] [--plan] [--json] [task args]
@@ -491,10 +492,11 @@ environment in `session.json` so a whole-environment handover can end
   findings and reports refreshed readiness when a scan family does not enrich
   findings yet
 - scan `--out <PATH>` values resolve relative to the scanned repo root
-- `config --minimal` requires `--schema`
+- `config` prints every setting with its type and description from the generated reference; `config --schema` prints only the full JSON Schema
+- `config --minimal`, `--target` and `--runner` were removed: use `effigy config --schema` for one complete schema or `effigy init --dry-run` for a starter manifest
+- `config --set-*`, `--unset-*` and `--user-path` duplicates were removed: use `effigy config set|unset ...` and `effigy config path`
 - `config --inspect` cannot be combined with `--schema`
 - `config --path` requires `--inspect`
-- `config --runner` requires `--schema --target test`
 - a task's lock is its run's gate: it is released when that run exits and is
   never removed by hand; `effigy tasks status <task>` names a live holder
 - release operator flows should prefer built-in `effigy release ...` commands,

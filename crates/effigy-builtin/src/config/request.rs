@@ -9,10 +9,7 @@ pub(super) struct ConfigRequest {
     pub(super) inspect: bool,
     pub(super) inspect_path: Option<String>,
     pub(super) schema: bool,
-    pub(super) minimal: bool,
     pub(super) output_json: bool,
-    pub(super) target: Option<ConfigSchemaTarget>,
-    pub(super) runner: Option<ConfigTestRunner>,
     pub(super) user_inspect: bool,
     pub(super) user_path: bool,
     pub(super) user_get: Option<UserConfigKey>,
@@ -41,65 +38,6 @@ impl UserConfigKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ConfigSchemaTarget {
-    Manifest,
-    Bundle,
-    PackageManager,
-    Test,
-    Tasks,
-    Defer,
-    Scan,
-}
-
-impl ConfigSchemaTarget {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Manifest => "manifest",
-            Self::Bundle => "bundle",
-            Self::PackageManager => "package_manager",
-            Self::Test => "test",
-            Self::Tasks => "tasks",
-            Self::Defer => "defer",
-            Self::Scan => "scan",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ConfigTestRunner {
-    Vitest,
-    CargoNextest,
-    CargoTest,
-}
-
-impl ConfigTestRunner {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Vitest => "vitest",
-            Self::CargoNextest => "cargo-nextest",
-            Self::CargoTest => "cargo-test",
-        }
-    }
-}
-
-const CONFIG_TARGET_CHOICES: [(&str, ConfigSchemaTarget); 7] = [
-    ("manifest", ConfigSchemaTarget::Manifest),
-    ("bundle", ConfigSchemaTarget::Bundle),
-    ("package_manager", ConfigSchemaTarget::PackageManager),
-    ("test", ConfigSchemaTarget::Test),
-    ("tasks", ConfigSchemaTarget::Tasks),
-    ("defer", ConfigSchemaTarget::Defer),
-    ("scan", ConfigSchemaTarget::Scan),
-];
-
-const CONFIG_RUNNER_CHOICES: [(&str, ConfigTestRunner); 4] = [
-    ("vitest", ConfigTestRunner::Vitest),
-    ("nextest", ConfigTestRunner::CargoNextest),
-    ("cargo-nextest", ConfigTestRunner::CargoNextest),
-    ("cargo-test", ConfigTestRunner::CargoTest),
-];
-
 /// `config --target demos` was removed with the `[demos]` table (Q-009).
 fn retired_config_target_demos() -> String {
     format!(
@@ -108,6 +46,34 @@ fn retired_config_target_demos() -> String {
          CHANGELOG.md",
         effigy_core::retirement_text::DEMO_TO_TASK_RECIPE
     )
+}
+
+fn removed_config_flag_message(flag: &str) -> Option<String> {
+    let replacement = match flag {
+        "--minimal" => {
+            "use `effigy config --schema` for the full JSON Schema or `effigy init --dry-run` for a starter manifest"
+        }
+        "--runner" => {
+            "author `[test.runners]` in effigy.toml; `effigy config --schema` prints the accepted shape"
+        }
+        "--set-container-backend" => {
+            "use `effigy config set containers.backend <containerd|docker>`"
+        }
+        "--set-container-profile" => "use `effigy config set containers.profile <value>`",
+        "--set-container-profile-disk" => {
+            "use `effigy config set containers.profile_disk_gib <value>`"
+        }
+        "--unset-container-backend" => "use `effigy config unset containers.backend`",
+        "--unset-container-profile" => "use `effigy config unset containers.profile`",
+        "--unset-container-profile-disk" => {
+            "use `effigy config unset containers.profile_disk_gib`"
+        }
+        "--user-path" => "use `effigy config path`",
+        _ => return None,
+    };
+    Some(format!(
+        "`{flag}` was removed for built-in `config`: {replacement}"
+    ))
 }
 
 const CONFIG_USER_BACKEND_CHOICES: [(&str, UserContainerBackendPreference); 3] = [
@@ -124,13 +90,10 @@ pub(super) fn parse_config_request(
     let mut inspect = false;
     let mut inspect_path: Option<String> = None;
     let mut schema = false;
-    let mut minimal = false;
     let mut output_json = task
         .options
         .as_ref()
         .is_some_and(|options| options.json_mode);
-    let mut target: Option<ConfigSchemaTarget> = None;
-    let mut runner: Option<ConfigTestRunner> = None;
     let mut user_inspect = false;
     let mut user_path = false;
     let mut user_get: Option<UserConfigKey> = None;
@@ -225,37 +188,10 @@ pub(super) fn parse_config_request(
             &mut [
                 ("--schema", &mut schema),
                 ("--inspect", &mut inspect),
-                ("--minimal", &mut minimal),
                 ("--json", &mut output_json),
                 ("--user-inspect", &mut user_inspect),
-                ("--user-path", &mut user_path),
-                ("--unset-container-backend", &mut unset_container_backend),
-                ("--unset-container-profile", &mut unset_container_profile),
-                (
-                    "--unset-container-profile-disk",
-                    &mut unset_container_profile_disk_gib,
-                ),
             ],
         ) {
-            return Ok(ParseLoopAction::Handled);
-        }
-        if arg == "--target" {
-            // A retired value earns the retirement reason, not the generic
-            // invalid-choice list.
-            if parser
-                .remaining()
-                .first()
-                .is_some_and(|value| value.eq_ignore_ascii_case("demos"))
-            {
-                let _ = parser.next_value("`--target` requires a value for built-in `config`")?;
-                return Err(BuiltinError::task_invocation(retired_config_target_demos()));
-            }
-            target = Some(parser.builtin_choice_flag_value(
-                "config",
-                "--target",
-                "manifest, bundle, package_manager, test, tasks, defer, scan",
-                |value| BuiltinArgParser::choice_ignore_ascii_case(value, &CONFIG_TARGET_CHOICES),
-            )?);
             return Ok(ParseLoopAction::Handled);
         }
         if arg == "--path" {
@@ -266,73 +202,30 @@ pub(super) fn parse_config_request(
             )?);
             return Ok(ParseLoopAction::Handled);
         }
-        if arg == "--runner" {
-            runner = Some(parser.builtin_choice_flag_value(
-                "config",
-                "--runner",
-                "vitest, cargo-nextest, cargo-test",
-                |value| BuiltinArgParser::choice_ignore_ascii_case(value, &CONFIG_RUNNER_CHOICES),
-            )?);
-            return Ok(ParseLoopAction::Handled);
+        if arg == "--target" {
+            // A retired value earns the retirement reason, not the generic
+            // removal notice.
+            if parser
+                .remaining()
+                .first()
+                .is_some_and(|value| value.eq_ignore_ascii_case("demos"))
+            {
+                let _ = parser.next_value("`--target` requires a value for built-in `config`")?;
+                return Err(BuiltinError::task_invocation(retired_config_target_demos()));
+            }
+            return Err(BuiltinError::task_invocation(
+                "`--target` was removed for built-in `config`: use `effigy config --schema` for \
+                 the full JSON Schema or `effigy config` for the settings reference",
+            ));
         }
-        if arg == "--set-container-backend" {
-            set_container_backend = Some(parser.builtin_choice_flag_value(
-                "config",
-                "--set-container-backend",
-                "containerd, docker",
-                |value| {
-                    BuiltinArgParser::choice_ignore_ascii_case(value, &CONFIG_USER_BACKEND_CHOICES)
-                },
-            )?);
-            return Ok(ParseLoopAction::Handled);
-        }
-        if arg == "--set-container-profile" {
-            set_container_profile = Some(parser.mapped_flag_value(
-                "`--set-container-profile` requires a value",
-                |value| {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_owned())
-                    }
-                },
-                |_| "invalid `--set-container-profile` value".to_owned(),
-            )?);
-            return Ok(ParseLoopAction::Handled);
-        }
-        if arg == "--set-container-profile-disk" {
-            set_container_profile_disk_gib = Some(parser.positive_u64_flag_value(
-                "--set-container-profile-disk",
-                "`--set-container-profile-disk` requires a value",
-            )?);
-            return Ok(ParseLoopAction::Handled);
+        if let Some(message) = removed_config_flag_message(arg) {
+            return Err(BuiltinError::task_invocation(message));
         }
         Ok(ParseLoopAction::Unknown)
     })?;
     if inspect && schema {
         return Err(BuiltinError::task_invocation(
             "`--inspect` cannot be combined with `--schema` for built-in `config`",
-        ));
-    }
-    if minimal && !schema {
-        return Err(BuiltinError::task_invocation(
-            "`--minimal` requires `--schema` for built-in `config`",
-        ));
-    }
-    if target.is_some() && !schema {
-        return Err(BuiltinError::task_invocation(
-            "`--target` requires `--schema` for built-in `config`",
-        ));
-    }
-    if runner.is_some() && !schema {
-        return Err(BuiltinError::task_invocation(
-            "`--runner` requires `--schema` for built-in `config`",
-        ));
-    }
-    if runner.is_some() && target != Some(ConfigSchemaTarget::Test) {
-        return Err(BuiltinError::task_invocation(
-            "`--runner` requires `--target test` for built-in `config`",
         ));
     }
     let user_mode = user_inspect
@@ -383,7 +276,7 @@ pub(super) fn parse_config_request(
             || unset_container_profile_disk_gib)
     {
         return Err(BuiltinError::task_invocation(
-            "`path`/`--user-path` cannot be combined with other user-global config operations for built-in `config`",
+            "`path` cannot be combined with other user-global config operations for built-in `config`",
         ));
     }
     if user_get.is_some()
@@ -400,17 +293,17 @@ pub(super) fn parse_config_request(
     }
     if set_container_backend.is_some() && unset_container_backend {
         return Err(BuiltinError::task_invocation(
-            "`--set-container-backend` cannot be combined with `--unset-container-backend` for built-in `config`",
+            "`containers.backend` cannot be set and unset in one built-in `config` operation",
         ));
     }
     if set_container_profile.is_some() && unset_container_profile {
         return Err(BuiltinError::task_invocation(
-            "`--set-container-profile` cannot be combined with `--unset-container-profile` for built-in `config`",
+            "`containers.profile` cannot be set and unset in one built-in `config` operation",
         ));
     }
     if set_container_profile_disk_gib.is_some() && unset_container_profile_disk_gib {
         return Err(BuiltinError::task_invocation(
-            "`--set-container-profile-disk` cannot be combined with `--unset-container-profile-disk` for built-in `config`",
+            "`containers.profile_disk_gib` cannot be set and unset in one built-in `config` operation",
         ));
     }
 
@@ -418,10 +311,7 @@ pub(super) fn parse_config_request(
         inspect,
         inspect_path,
         schema,
-        minimal,
         output_json,
-        target,
-        runner,
         user_inspect,
         user_path,
         user_get,
@@ -439,11 +329,7 @@ pub struct ConfigParseContract {
     pub inspect: bool,
     pub inspect_path: Option<String>,
     pub schema: bool,
-    pub minimal: bool,
     pub output_json: bool,
-    pub target: Option<&'static str>,
-    pub bundle: Option<String>,
-    pub runner: Option<&'static str>,
     pub user_inspect: bool,
     pub user_path: bool,
     pub user_get: Option<&'static str>,
@@ -464,11 +350,7 @@ pub fn parse_config_contract_request(
         inspect: parsed.inspect,
         inspect_path: parsed.inspect_path,
         schema: parsed.schema,
-        minimal: parsed.minimal,
         output_json: parsed.output_json,
-        target: parsed.target.map(ConfigSchemaTarget::as_str),
-        bundle: None,
-        runner: parsed.runner.map(ConfigTestRunner::as_str),
         user_inspect: parsed.user_inspect,
         user_path: parsed.user_path,
         user_get: parsed.user_get.map(UserConfigKey::as_str),

@@ -24,7 +24,7 @@ Rules that span keys are enforced by the loader. `<name>` stands for a key you
 choose and `[]` for a list item.
 ";
 
-pub(super) fn render_reference(schema: &Value) -> String {
+pub fn render_reference(schema: &Value) -> String {
     Renderer::new(schema).render()
 }
 
@@ -75,83 +75,83 @@ impl<'a> Renderer<'a> {
         out
     }
 
-    /// The key table of one object, or of every variant of a tagged union.
+    /// The key table of one object, or one table per variant of a tagged union.
     fn table(&mut self, schema: &'a Value, path: &str) -> String {
-        let variants: Vec<&'a Value> = match schema.get("oneOf").and_then(Value::as_array) {
-            Some(variants) => variants.iter().collect(),
-            None => vec![schema],
-        };
-        let mut keys: BTreeMap<&'a str, Vec<&'a Value>> = BTreeMap::new();
-        let mut required: BTreeMap<&str, usize> = BTreeMap::new();
-        for variant in &variants {
-            for (key, property) in properties(variant) {
-                keys.entry(key).or_default().push(property);
+        if let Some(variants) = tagged_object_variants(schema) {
+            let mut out = String::new();
+            for variant in variants {
+                let heading = match variant_tag(variant) {
+                    Some(tag) => format!("### `type = \"{tag}\"`"),
+                    None => "### Variant".to_owned(),
+                };
+                out.push_str(&heading);
+                out.push_str("\n\n");
+                out.push_str(&self.object_table(variant, path));
+                out.push('\n');
             }
-            for key in required_keys(variant) {
-                *required.entry(key).or_default() += 1;
+            return out.trim_end().to_owned() + "\n";
+        }
+        self.object_table(schema, path)
+    }
+
+    /// The key table of one object shape.
+    fn object_table(&mut self, schema: &'a Value, path: &str) -> String {
+        let keys: BTreeMap<&'a str, &'a Value> = properties(schema).collect();
+        let required: BTreeSet<&'a str> = required_keys(schema).collect();
+        let mut aliases_by_key: BTreeMap<&'a str, Vec<String>> = BTreeMap::new();
+        for (alias, property) in &keys {
+            if let Some(canonical) = property.get(ALIAS_OF_KEY).and_then(Value::as_str) {
+                aliases_by_key
+                    .entry(canonical)
+                    .or_default()
+                    .push(format!("`{alias}`"));
             }
         }
+        let variant_description = description(schema);
 
         let mut rows = Vec::new();
-        for (key, shapes) in &keys {
-            let property = shapes[0];
-            if property == &Value::Bool(false) || property.get(ALIAS_OF_KEY).is_some() {
+        for (key, property) in &keys {
+            if **property == Value::Bool(false) || property.get(ALIAS_OF_KEY).is_some() {
                 continue;
             }
             let child = join(path, key);
-            let mut kinds = Vec::new();
-            for shape in shapes {
-                let kind = self.kind(shape, &child, &mut BTreeSet::new());
-                if !kinds.contains(&kind) {
-                    kinds.push(kind);
-                }
-            }
+            let kind = self.kind(property, &child, &mut BTreeSet::new());
             let mut notes = Vec::new();
             if property.get("deprecated") == Some(&Value::Bool(true)) {
                 notes.push("Retired.".to_owned());
             }
-            if let Some(text) = description(property) {
+            if let Some(text) = self.shape_description(property) {
                 notes.push(text);
+            } else if *key == "type" && property.get("const").is_some() {
+                if let Some(text) = variant_description.as_ref() {
+                    notes.push(text.clone());
+                }
             }
             if let Some(default) = scalar_default(property) {
                 notes.push(format!("Default `{default}`."));
             }
-            let aliases: Vec<String> = keys
-                .iter()
-                .filter(|(_, shapes)| {
-                    shapes[0].get(ALIAS_OF_KEY).and_then(Value::as_str) == Some(*key)
-                })
-                .map(|(alias, _)| format!("`{alias}`"))
-                .collect();
-            if !aliases.is_empty() {
+            if let Some(aliases) = aliases_by_key.get(*key) {
                 notes.push(format!("Also accepts {}.", aliases.join(", ")));
             }
-            let name = if required.get(key) == Some(&variants.len()) {
+            let name = if required.contains(*key) {
                 format!("`{key}` (required)")
             } else {
                 format!("`{key}`")
             };
-            rows.push(format!(
-                "| {name} | {} | {} |",
-                kinds.join(" or "),
-                notes.join(" ")
-            ));
+            rows.push(format!("| {name} | {kind} | {} |", notes.join(" ")));
         }
 
         // Keys the author names, beside any fixed keys above.
-        for variant in &variants {
-            match variant.get("additionalProperties") {
-                Some(Value::Bool(false)) | None => {}
-                Some(Value::Bool(true)) => {
-                    rows.push(
-                        "| `<name>` | any value | Further keys are passed through. |".to_owned(),
-                    );
-                }
-                Some(values) => {
-                    let child = join(path, "<name>");
-                    let kind = self.kind(values, &child, &mut BTreeSet::new());
-                    rows.push(format!("| `<name>` | {kind} | |"));
-                }
+        match schema.get("additionalProperties") {
+            Some(Value::Bool(false)) | None => {}
+            Some(Value::Bool(true)) => {
+                rows.push("| `<name>` | any value | Further keys are passed through. |".to_owned());
+            }
+            Some(values) => {
+                let child = join(path, "<name>");
+                let kind = self.kind(values, &child, &mut BTreeSet::new());
+                let notes = self.shape_description(values).unwrap_or_default();
+                rows.push(format!("| `<name>` | {kind} | {notes} |"));
             }
         }
         rows.dedup();
@@ -160,6 +160,12 @@ impl<'a> Renderer<'a> {
             "| Key | Value | Notes |\n| --- | --- | --- |\n{}\n",
             rows.join("\n")
         )
+    }
+
+    fn shape_description(&self, schema: &'a Value) -> Option<String> {
+        description(schema).or_else(|| {
+            reference_name(schema).and_then(|name| description(definition(self.root, name)))
+        })
     }
 
     /// A short phrase for one value shape, queueing any table it reaches.
@@ -229,6 +235,22 @@ impl<'a> Renderer<'a> {
 
 fn definition<'a>(root: &'a Value, name: &str) -> &'a Value {
     &root["$defs"][name]
+}
+
+fn tagged_object_variants(schema: &Value) -> Option<Vec<&Value>> {
+    let variants = schema.get("oneOf")?.as_array()?;
+    variants
+        .iter()
+        .all(|variant| variant.get("properties").is_some())
+        .then(|| variants.iter().collect())
+}
+
+fn variant_tag(schema: &Value) -> Option<&str> {
+    schema
+        .get("properties")?
+        .get("type")?
+        .get("const")?
+        .as_str()
 }
 
 fn reference_name(schema: &Value) -> Option<&str> {

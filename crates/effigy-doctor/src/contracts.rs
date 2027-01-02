@@ -67,7 +67,7 @@ pub mod remediation {
     pub const REDUCE_DUPLICATE_BLOCKS: &str =
         "Extract shared logic into reusable helpers/modules, suppress intentional boilerplate, or disable doctor integration intentionally.";
     pub const MANIFEST_SCHEMA: &str =
-        "Change the key or value the loader names to one it accepts, or run `effigy config --schema` for the accepted shape.";
+        "Change the key or value the loader names to one it accepts; run `effigy config` for the settings reference or `effigy config --schema` for the JSON Schema.";
     pub const RESOLVE_PINNED_SOURCE_DRIFT: &str =
         "Resolve the pinned source by hand: commit or discard its local changes, or check out the pinned commit. Effigy never resets, fetches forward or cleans a working copy; move the pin only by editing `rev` or `rev_file` (see CHANGELOG.md).";
     pub const UPGRADE_EFFIGY_FOR_BUNDLE: &str =
@@ -78,7 +78,7 @@ pub mod remediation {
         "Fix file permissions/path issues and re-run `effigy doctor`.";
     pub const MANIFEST_TOML_SYNTAX: &str = "Fix TOML syntax and re-run `effigy doctor`.";
     pub const MANIFEST_STRICT_PARSE: &str =
-        "Align keys/types with `effigy config --schema` and retry.";
+        "Align keys/types with `effigy config` or `effigy config --schema` and retry.";
     pub const INSTALL_JS_PM_OR_CONFIGURE: &str =
         "Install one of bun/pnpm/npm or define `[package_manager].js` to match your toolchain.";
 }

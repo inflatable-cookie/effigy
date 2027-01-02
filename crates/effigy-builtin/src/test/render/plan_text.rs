@@ -27,7 +27,6 @@ pub(super) fn render_builtin_test_plan_text(
     requested_suite: Option<&str>,
     passthrough: &[String],
     runnable_count: usize,
-    runtime_mode: &str,
 ) -> Result<String, BuiltinError> {
     let mut renderer = text_renderer();
     renderer.section("Test Plan")?;
@@ -35,7 +34,7 @@ pub(super) fn render_builtin_test_plan_text(
         KeyValue::new("request", task.name.clone()),
         KeyValue::new("root", root.display().to_string()),
         KeyValue::new("targets", runnable_count.to_string()),
-        KeyValue::new("runtime", runtime_mode.to_owned()),
+        KeyValue::new("runtime", "text".to_owned()),
     ])?;
     if !target_set.excluded_targets.is_empty() {
         renderer.text("")?;

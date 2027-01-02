@@ -23,7 +23,7 @@ fn run_manifest_task_builtin_help_precedence_contract_table() {
             "builtin-config-help-precedence",
             "config",
             &["--help", "--wat"],
-            &["effigy.toml Reference", "[tasks]"],
+            &["# 086 - Manifest Key Reference", "## Task"],
         ),
     ]);
     cases.extend(builtin_scan_help_precedence_cases());

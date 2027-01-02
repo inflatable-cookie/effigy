@@ -38,7 +38,8 @@ Useful companion commands while editing:
 
 ```sh
 effigy init
-effigy config --schema --minimal
+effigy config
+effigy config --schema
 effigy config --inspect
 effigy tasks
 effigy test --plan

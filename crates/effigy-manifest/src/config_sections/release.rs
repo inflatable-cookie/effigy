@@ -9,20 +9,26 @@ use indexmap::IndexMap;
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseConfig {
+    /// File carrying the single identity's version; the shorthand sets `kind = "semver"`.
     #[serde(default, alias = "version-file")]
     #[schemars(extend("x-effigy-aliases" = ["version-file"]))]
     pub version_file: Option<String>,
+    /// Dotted path to the version inside `version_file` when it is not at the root.
     #[serde(default, alias = "version-path")]
     #[schemars(extend("x-effigy-aliases" = ["version-path"]))]
     pub version_path: Option<String>,
+    /// Changelog path for the shorthand identity; defaults to `CHANGELOG.md`.
     #[serde(default)]
     pub changelog: Option<String>,
+    /// Treat the shorthand identity as pre-1.0 for version bump rules.
     #[serde(default, alias = "pre-1-0")]
     #[schemars(extend("x-effigy-aliases" = ["pre-1-0"]))]
     pub pre_1_0: Option<bool>,
+    /// Use the current version for the initial tag instead of bumping it.
     #[serde(default, alias = "initial-tag-current-version")]
     #[schemars(extend("x-effigy-aliases" = ["initial-tag-current-version"]))]
     pub initial_tag_current_version: Option<bool>,
+    /// Files that carry the identity's version and are updated together with the version file.
     #[serde(default, alias = "sync-files")]
     #[schemars(extend("x-effigy-aliases" = ["sync-files"]))]
     pub sync_files: Vec<String>,
@@ -33,8 +39,10 @@ pub struct ManifestReleaseConfig {
     )]
     #[schemars(skip)]
     _retired_catalog_pack_support_policy: Option<toml::Value>,
+    /// Release gates keyed by name: a shell command string or a table with command/task and stage.
     #[serde(default)]
     pub gates: IndexMap<String, ManifestReleaseGateConfig>,
+    /// Tag template with `{version}` placeholder; defaults to `v{version}`.
     #[serde(default, alias = "tag-format")]
     #[schemars(extend("x-effigy-aliases" = ["tag-format"]))]
     pub tag_format: Option<String>,
@@ -73,12 +81,16 @@ pub enum ManifestReleaseGateConfig {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseGateDetails {
+    /// Shell command that runs the gate.
     #[serde(default)]
     pub command: Option<String>,
+    /// Effigy task selector that runs the gate.
     #[serde(default)]
     pub task: Option<String>,
+    /// Optional human description of the gate.
     #[serde(default)]
     pub description: Option<String>,
+    /// Stage that runs the gate: `pre` or `certify` (default `certify`).
     #[serde(default)]
     pub stage: Option<ManifestReleaseGateStage>,
 }
@@ -106,14 +118,18 @@ pub enum ManifestReleaseIdentityKind {
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseIdentityConfig {
+    /// Identity kind: `semver` (default), `digest`, `source`, or `task`.
     #[serde(default)]
     pub kind: Option<ManifestReleaseIdentityKind>,
+    /// For `kind = "semver"`: file carrying this identity's version.
     #[serde(default, alias = "version-file")]
     #[schemars(extend("x-effigy-aliases" = ["version-file"]))]
     pub version_file: Option<String>,
+    /// For `kind = "semver"`: dotted path to the version inside `version_file`.
     #[serde(default, alias = "version-path")]
     #[schemars(extend("x-effigy-aliases" = ["version-path"]))]
     pub version_path: Option<String>,
+    /// For `kind = "semver"`: tag template with `{version}` placeholder.
     #[serde(default, alias = "tag-format")]
     #[schemars(extend("x-effigy-aliases" = ["tag-format"]))]
     pub tag_format: Option<String>,
@@ -137,7 +153,9 @@ pub struct ManifestReleaseIdentityConfig {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseArtifactConfig {
+    /// Task selector that builds this release artifact.
     pub task: String,
+    /// Path to the built artifact, relative to the repository root.
     pub path: String,
 }
 
@@ -151,6 +169,7 @@ pub enum ManifestReleaseTargetKind {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseTargetConfig {
+    /// Target kind: `tag` pushes one annotated tag per identity, `task` runs a project publish task.
     pub kind: ManifestReleaseTargetKind,
     /// For `kind = "task"`: the task that publishes the candidate.
     #[serde(default)]

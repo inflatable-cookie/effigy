@@ -23,7 +23,6 @@ mod command_spec;
 mod completion;
 mod config;
 pub mod constants;
-mod doc_render;
 mod doctor;
 mod error;
 mod help;

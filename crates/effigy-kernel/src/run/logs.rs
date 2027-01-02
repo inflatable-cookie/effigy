@@ -129,10 +129,7 @@ fn read_segments(
     offset: u64,
     max: usize,
 ) -> Result<ReadAttempt<Option<LogRead>>, crate::fs::FsError> {
-    let committed = match plain_extent(dir, sequence, stream)? {
-        ReadAttempt::Ready(extent) => extent,
-        ReadAttempt::Busy => return Ok(ReadAttempt::Busy),
-    };
+    let plain = plain_mode(dir, sequence, stream)?;
     let prefix = format!("{sequence}.{}.", stream.name());
     let mut bases: Vec<u64> = dir
         .list(SEGMENTS_MAX)?
@@ -153,7 +150,11 @@ fn read_segments(
         return Ok(ReadAttempt::Busy);
     };
     let physical_end = last + last_len;
-    let end = committed.unwrap_or(physical_end).min(physical_end);
+    let end = if matches!(plain, PlainMode::EmptyStderr) {
+        0
+    } else {
+        physical_end
+    };
     let from = offset.max(bases[0]).min(end);
     let mut bytes = Vec::new();
     let mut position = from;
@@ -186,7 +187,7 @@ fn read_segments(
         position += read;
     }
     let mut from = from;
-    if committed.is_some() {
+    if !matches!(plain, PlainMode::Raw) {
         if from > offset {
             let skip = bytes
                 .iter()
@@ -220,45 +221,33 @@ fn read_segments(
     })))
 }
 
-fn plain_extent(
-    dir: &DirFd,
-    sequence: i64,
-    stream: Stream,
-) -> Result<ReadAttempt<Option<u64>>, crate::fs::FsError> {
+enum PlainMode {
+    Raw,
+    Plain,
+    EmptyStderr,
+}
+
+fn plain_mode(dir: &DirFd, sequence: i64, stream: Stream) -> Result<PlainMode, crate::fs::FsError> {
     let bad = |reason| crate::fs::FsError::untrusted(dir.path(), reason);
     let name = crate::custody::capture::plain_name(sequence, stream)
         .map_err(|e| bad(format!("plain name: {e}")))?;
     let Some((mut file, stat)) = dir.open_file(&name, libc::O_RDONLY, None, Trust::Private)? else {
-        let other = if stream == Stream::Stderr {
-            Stream::Stdout
-        } else {
-            Stream::Stderr
-        };
-        let other_name = crate::custody::capture::plain_name(sequence, other)
-            .map_err(|e| bad(format!("plain name: {e}")))?;
-        if let Some((mut other_file, other_stat)) =
-            dir.open_file(&other_name, libc::O_RDONLY, None, Trust::Private)?
-        {
-            let mut format = [0; 16];
-            other_file
-                .read_exact(&mut format)
-                .map_err(|e| bad(format!("plain format: {e}")))?;
-            if other_stat.st_size == 16
-                && &format == b"effigy.plain.v2\n"
-                && stream == Stream::Stderr
+        if stream == Stream::Stderr {
+            let stdout_name = crate::custody::capture::plain_name(sequence, Stream::Stdout)
+                .map_err(|e| bad(format!("plain name: {e}")))?;
+            if let Some((mut stdout_file, stdout_stat)) =
+                dir.open_file(&stdout_name, libc::O_RDONLY, None, Trust::Private)?
             {
-                return Ok(ReadAttempt::Ready(Some(0))); // The original merged capture has no stderr extent.
+                let mut format = [0; 16];
+                stdout_file
+                    .read_exact(&mut format)
+                    .map_err(|e| bad(format!("plain format: {e}")))?;
+                if stdout_stat.st_size == 16 && &format == b"effigy.plain.v2\n" {
+                    return Ok(PlainMode::EmptyStderr);
+                }
             }
-            return Err(bad("separate plain capture marker missing".into()));
         }
-        let guard = crate::custody::capture::guard_name(sequence, stream)
-            .map_err(|e| bad(format!("guard name: {e}")))?;
-        let extent = crate::custody::capture::extent_name(sequence, stream)
-            .map_err(|e| bad(format!("extent name: {e}")))?;
-        if dir.entry(&guard)?.is_some() || dir.entry(&extent)?.is_some() {
-            return Err(bad("plain capture marker missing".into()));
-        }
-        return Ok(ReadAttempt::Ready(None));
+        return Ok(PlainMode::Raw);
     };
     let mut format = [0; 16];
     file.read_exact(&mut format)
@@ -266,55 +255,7 @@ fn plain_extent(
     if stat.st_size != 16 || !matches!(&format, b"effigy.plain.v2\n" | b"effigy.plain.v3\n") {
         return Err(bad("invalid plain capture format".into()));
     }
-    let before = extent_record(dir, sequence, stream)?;
-    let name = crate::custody::capture::guard_name(sequence, stream)
-        .map_err(|e| bad(format!("guard name: {e}")))?;
-    let Some((_guard, stat)) = dir.open_file(&name, libc::O_RDONLY, None, Trust::Private)? else {
-        return Err(bad("capture guard missing".into()));
-    };
-    if crate::custody::FileIdentity::of(&stat) != before.guard {
-        return Err(bad("capture guard identity changed".into()));
-    }
-    // The atomically published pending record precedes every append and keeps
-    // its previous committed end until the new extent is durable. Read that
-    // conservative boundary instead of contending with the writer's fsync.
-    // A commit may advance between observations, but never expands this read
-    // past the first extent or past an unfinished append's recovery boundary.
-    let record = extent_record(dir, sequence, stream)?;
-    if record.guard != before.guard {
-        return Err(bad("capture guard changed during read".into()));
-    }
-    let name = crate::custody::capture::extent_name(sequence, stream)
-        .map_err(|e| bad(format!("extent name: {e}")))?;
-    let pending = crate::custody::merged::atomic::pending_extent(dir, &name, record.guard)
-        .map_err(|e| bad(format!("pending capture: {e}")))?;
-    Ok(ReadAttempt::Ready(Some(
-        pending
-            .unwrap_or(record.committed)
-            .min(record.committed)
-            .min(before.committed),
-    )))
-}
-fn extent_record(
-    dir: &DirFd,
-    sequence: i64,
-    stream: Stream,
-) -> Result<crate::custody::capture::DurableExtent, crate::fs::FsError> {
-    let bad = |reason| crate::fs::FsError::untrusted(dir.path(), reason);
-    let name = crate::custody::capture::extent_name(sequence, stream)
-        .map_err(|e| bad(format!("extent name: {e}")))?;
-    let Some((file, stat)) = dir.open_file(&name, libc::O_RDONLY, None, Trust::Private)? else {
-        return Err(bad("plain committed extent missing".into()));
-    };
-    if stat.st_size < 0 || stat.st_size > 256 {
-        return Err(bad("invalid committed extent size".into()));
-    }
-    let record: crate::custody::capture::DurableExtent = serde_json::from_reader(file.take(257))
-        .map_err(|e| bad(format!("committed extent: {e}")))?;
-    if record.version != 1 {
-        return Err(bad("unsupported committed extent".into()));
-    }
-    Ok(record)
+    Ok(PlainMode::Plain)
 }
 
 fn segment_len(

@@ -157,6 +157,11 @@ pub struct DesiredDependencyLink {
     pub cargo_resolutions: Vec<CargoExpectedResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_ownership: Option<CargoLinkOwnership>,
+    /// True only while a Cargo link record was written before its patch was
+    /// verified. Completed links, including records written by older versions,
+    /// omit this field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cargo_pending_verification: bool,
 }
 
 impl DesiredDependencyLink {
@@ -978,6 +983,10 @@ impl BunRegistrationIndex {
                 .cmp(&(&right.package_name, &right.package_path))
         });
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]

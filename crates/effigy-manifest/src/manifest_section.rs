@@ -8,13 +8,13 @@ use crate::ManifestError;
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "ManifestCompositionSection")]
 pub(crate) struct ManifestSectionConfig {
-    /// Fragment files composed into this manifest.
+    /// Ordered partial-manifest fragments resolved relative to the including file.
     #[serde(default)]
     pub(crate) include: Vec<ManifestIncludeEntry>,
     /// Files applied over the composed manifest.
     #[serde(default)]
     pub(crate) extend: Vec<String>,
-    /// Oldest Effigy version that may load this manifest.
+    /// Optional binary floor for this manifest fragment and anything that includes it.
     #[serde(default)]
     pub(crate) minimum_effigy_version: Option<String>,
     /// Newest Effigy version the bundle declares support for.
@@ -32,6 +32,7 @@ pub(crate) enum ManifestIncludeEntry {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManifestIncludeDirective {
+    /// Path to a partial manifest fragment, relative to the including file.
     pub(crate) path: String,
 }
 

@@ -28,7 +28,7 @@ pub(super) use scope::{
 
 pub(super) fn extract_builtin_test_flags(
     raw_args: &[String],
-) -> (BuiltinTestCliFlags, Vec<String>) {
+) -> Result<(BuiltinTestCliFlags, Vec<String>), BuiltinError> {
     flags::extract_builtin_test_flags(raw_args)
 }
 

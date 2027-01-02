@@ -11,7 +11,6 @@ mod plan_text;
 use effigy_cli::TaskInvocation;
 
 use super::super::super::response::render_text_or_json_lazy;
-use super::super::execution::should_run_builtin_test_tui;
 use super::super::planning::{BuiltinTestCliFlags, BuiltinTestTargetSet};
 use super::super::suite_selection::BuiltinSuiteSelectionError;
 use crate::BuiltinError;
@@ -47,12 +46,6 @@ pub(crate) fn render_builtin_test_plan(
     runnable_count: usize,
     flags: BuiltinTestCliFlags,
 ) -> Result<String, BuiltinError> {
-    let runtime_mode = if should_run_builtin_test_tui(flags.tui, runnable_count, flags.output_json)
-    {
-        "tui"
-    } else {
-        "text"
-    };
     render_text_or_json_lazy(
         flags.output_json,
         || {
@@ -63,19 +56,9 @@ pub(crate) fn render_builtin_test_plan(
                 requested_suite,
                 passthrough,
                 runnable_count,
-                runtime_mode,
             )
         },
-        || {
-            build_builtin_test_plan_payload(
-                task,
-                root,
-                target_set,
-                requested_suite,
-                passthrough,
-                runtime_mode,
-            )
-        },
+        || build_builtin_test_plan_payload(task, root, target_set, requested_suite, passthrough),
     )
 }
 

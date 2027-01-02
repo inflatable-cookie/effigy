@@ -6,39 +6,40 @@ use crate::runner::tests::prelude::{
 fn run_manifest_task_builtin_config_rejects_invalid_flag_combinations() {
     let cases = [
         BuiltinInvocationCase {
-            workspace: "builtin-config-target-requires-schema",
-            args: &["--target", "test"],
-            expected: &["`--target` requires `--schema`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-runner-requires-schema",
-            args: &["--runner", "vitest"],
-            expected: &["`--runner` requires `--schema`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-runner-requires-test-target",
-            args: &["--schema", "--target", "tasks", "--runner", "vitest"],
-            expected: &["`--runner` requires `--target test`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-invalid-runner",
-            args: &["--schema", "--target", "test", "--runner", "jest"],
-            expected: &["invalid `--runner` value `jest`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-target-requires-value",
-            args: &["--schema", "--target"],
-            expected: &["`--target` requires a value"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-invalid-target",
-            args: &["--schema", "--target", "python"],
-            expected: &["invalid `--target` value `python`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-minimal-requires-schema",
+            workspace: "builtin-config-minimal-removed",
             args: &["--minimal"],
-            expected: &["`--minimal` requires `--schema`"],
+            expected: &["`--minimal` was removed", "`effigy config --schema`"],
+        },
+        BuiltinInvocationCase {
+            workspace: "builtin-config-target-removed",
+            args: &["--target", "test"],
+            expected: &["`--target` was removed", "`effigy config --schema`"],
+        },
+        BuiltinInvocationCase {
+            workspace: "builtin-config-runner-removed",
+            args: &["--runner", "vitest"],
+            expected: &["`--runner` was removed", "`[test.runners]`"],
+        },
+        BuiltinInvocationCase {
+            workspace: "builtin-config-set-backend-removed",
+            args: &["--set-container-backend", "containerd"],
+            expected: &[
+                "`--set-container-backend` was removed",
+                "`effigy config set containers.backend",
+            ],
+        },
+        BuiltinInvocationCase {
+            workspace: "builtin-config-unset-backend-removed",
+            args: &["--unset-container-backend"],
+            expected: &[
+                "`--unset-container-backend` was removed",
+                "`effigy config unset containers.backend`",
+            ],
+        },
+        BuiltinInvocationCase {
+            workspace: "builtin-config-user-path-removed",
+            args: &["--user-path"],
+            expected: &["`--user-path` was removed", "`effigy config path`"],
         },
         BuiltinInvocationCase {
             workspace: "builtin-config-inspect-conflicts-with-schema",
@@ -73,48 +74,11 @@ fn run_manifest_task_builtin_config_rejects_invalid_flag_combinations() {
             expected: &["`--path` cannot be combined with user-global config flags"],
         },
         BuiltinInvocationCase {
-            workspace: "builtin-config-user-inspect-conflicts-with-update",
-            args: &["--user-inspect", "--set-container-backend", "containerd"],
+            workspace: "builtin-config-user-inspect-conflicts-with-path",
+            args: &["path", "--user-inspect"],
             expected: &[
                 "`--user-inspect` cannot be combined with other user-global config operations",
             ],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-container-backend-conflict",
-            args: &[
-                "--set-container-backend",
-                "containerd",
-                "--unset-container-backend",
-            ],
-            expected: &[
-                "`--set-container-backend` cannot be combined with `--unset-container-backend`",
-            ],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-container-profile-conflict",
-            args: &[
-                "--set-container-profile",
-                "effigy",
-                "--unset-container-profile",
-            ],
-            expected: &[
-                "`--set-container-profile` cannot be combined with `--unset-container-profile`",
-            ],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-container-backend-requires-value",
-            args: &["--set-container-backend"],
-            expected: &["`--set-container-backend` requires a value"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-container-backend-invalid",
-            args: &["--set-container-backend", "podman"],
-            expected: &["invalid `--set-container-backend` value `podman`"],
-        },
-        BuiltinInvocationCase {
-            workspace: "builtin-config-container-profile-requires-value",
-            args: &["--set-container-profile"],
-            expected: &["`--set-container-profile` requires a value"],
         },
         BuiltinInvocationCase {
             workspace: "builtin-config-get-requires-key",

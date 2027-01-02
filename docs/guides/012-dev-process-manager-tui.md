@@ -67,26 +67,22 @@ started or neutral exits. The selected tab name is shown in reverse video;
 other names are muted. `NO_COLOR` or `EFFIGY_COLOR=never` turns colour off while
 keeping the glyphs and selected-tab mark.
 
-Effigy readers show only the committed extent. A failed or interrupted append
-stops capture. The next start, including one after a reboot, continues the log
-from its committed text and keeps the unfinished bytes in a private file beside
-it; the log names that file, and you can delete it once you don't need it. If the
-log or its records are damaged, or the host stopped at the one moment that leaves
-the last output undecided, the start is refused and lists the files to move aside
-together before starting again.
-Underlay and direct file reads are presentation-only: they can show a safe line
-awaiting sync that is later lost on crash, and acknowledge no durability.
+Host-process output is redacted before it is appended to a private `0600` file.
+Each supervisor run starts a fresh file and rotates the previous run's redacted
+log beside it (`<name>.previous.log`), so one restart of history stays readable.
+Readers use the file's length, hold back an incomplete trailing UTF-8 character,
+and restart at byte zero if the file is replaced or gets shorter. A power cut
+can lose the last few lines, and a damaged or half-written log never blocks the
+next start.
 
-A host log left by the raw-log writer is never converted automatically. On the
-first start after upgrading, Effigy refuses to append to it and names the path;
-move that file aside once and start again, and the same public path admits a
-fresh canonical log. The old file keeps its bytes and permissions, and no
-Effigy reader serves it as canonical. **Stop and reopen pre-upgrade attached log
-followers after upgrading** as well: an already-open POSIX descriptor cannot be
-revoked. The bundled Underlay follower detects the new inode and reports a
-log-restarted gap, including when the replacement grew beyond the old byte
-offset. Old bytes are not replayed, and continuity across this one-time
-transition is not promised.
+Any older raw log left by a pre-redaction version is never shown and never
+deleted: on the next start Effigy sets it aside under a `.legacy.<run>` name
+and opens a fresh private file at the log path. **Stop and reopen pre-upgrade
+attached log followers after upgrading** as well: an already-open POSIX
+descriptor cannot be revoked. The bundled Underlay follower detects the new
+inode and reports a log-restarted gap, including when the replacement grew
+beyond the old byte offset. Old bytes are not replayed, and continuity across
+this one-time transition is not promised.
 
 ## 2) Two Valid Shapes
 

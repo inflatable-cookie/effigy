@@ -126,7 +126,7 @@ impl SettlementAdapter for SourceSettlement {
     }
 }
 
-/// Explicit sync updates selected sources, after importing any v0.14.1 bytes.
+/// Explicit sync updates selected sources.
 pub fn sync_bundle_source(
     manifest: &Path,
     preparation: &SourcePreparation,
@@ -184,8 +184,6 @@ impl RefreshReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourcePlan {
-    /// Missing-pin reads can snapshot legacy bytes without launching a child.
-    Import,
     Acquire(RefreshReason),
     /// A floating Git source whose remote check is due.
     RemoteCheck,
@@ -320,9 +318,6 @@ fn prepare_with_version(
                     Some(pin) if parent(&manifest).join(".effigy").join(&pin.object).is_dir() => {
                         SourcePlan::Keep
                     }
-                    None if legacy_root(&manifest, selection).is_some_and(|root| root.is_dir()) => {
-                        SourcePlan::Import
-                    }
                     _ => SourcePlan::Acquire(RefreshReason::Missing),
                 },
                 Mode::Refresh => plan_source(
@@ -417,8 +412,8 @@ fn prepare_with_version(
     let mut random = [0; 10];
     getrandom::fill(&mut random).map_err(|err| error(&manifest, err.to_string()))?;
     let run_id = RunId::new(0, random).map_err(|err| error(&manifest, err.to_string()))?;
-    // A legacy import is local snapshot/publication work. Keep its real run
-    // and gates, but do not wait for a sentinel when no child can be launched.
+    // Path sources snapshot locally without launching a child process, so only
+    // remote acquisitions and checks need sentinel custody.
     let remote = selections.iter().any(|(name, selection)| {
         !matches!(selection, BundleSelection::Path { .. })
             && matches!(
@@ -894,61 +889,7 @@ fn acquire_and_publish(
     let objects = source_dir(&cache, "sources", cx, manifest)?;
     let generation_id = run.id().to_string();
     let mut generation = None;
-    let mut imported = old.sources.clone();
-    let mut imported_now = Vec::new();
-    // Preserve the exact pre-upgrade bytes even when the first explicit sync
-    // subsequently fails. No legacy cache is changed or removed.
-    for (name, selection) in selections {
-        if imported.contains_key(name) {
-            continue;
-        }
-        if let Some(legacy) = legacy_root(manifest, selection).filter(|root| root.is_dir()) {
-            let generation =
-                ensure_generation(manifest, &objects, &generation_id, &mut generation, cx, run)?;
-            let object = source_dir(
-                generation,
-                &format!("import-{}", sha256_hex(name.as_bytes())),
-                cx,
-                manifest,
-            )?;
-            let version = snapshot(&legacy, &object, cx, manifest)?;
-            imported.insert(
-                name.clone(),
-                SourcePin {
-                    declaration: selection.spec(),
-                    object: relative_object(manifest, object.path())?,
-                    version,
-                    revision: legacy_version(&legacy, selection),
-                    fallback: None,
-                },
-            );
-            imported_now.push(name.clone());
-        }
-    }
-    if imported.len() != old.sources.len() {
-        publish_lock(
-            manifest,
-            &SourceLock {
-                version: 1,
-                sources: imported.clone(),
-            },
-            &directory,
-            run,
-        )?;
-    }
-    // If a legacy directory disappeared after planning, refuse honestly rather
-    // than silently falling through to a fetch without planned custody.
-    for (name, plan) in plans {
-        if *plan == SourcePlan::Import && !imported.contains_key(name) {
-            return Err(error(
-                manifest,
-                format!(
-                    "legacy source `{name}` disappeared before import; run `effigy bundle sync`"
-                ),
-            ));
-        }
-    }
-    let mut pins = imported.clone();
+    let mut pins = old.sources.clone();
     let mut reports = BTreeMap::new();
     let mut changed = false;
     let mut notes = Vec::new();
@@ -958,15 +899,6 @@ fn acquire_and_publish(
     for (name, selection) in selections {
         let pinned = pins.get(name).cloned();
         let mut reason = match plans.get(name) {
-            // A task run that just imported this source's v0.14.1 bytes already
-            // has a usable pin, so it is neither acquired nor refused. A
-            // Prepare path still refreshes what is behind: the import is its
-            // safety net if the update fails.
-            Some(SourcePlan::Acquire(_))
-                if mode == Mode::Missing && imported_now.contains(name) =>
-            {
-                None
-            }
             Some(SourcePlan::Acquire(reason)) => Some(*reason),
             _ => None,
         };
@@ -1326,7 +1258,6 @@ fn acquire_source(
         } => acquire_git_source(
             manifest,
             name,
-            selection,
             url,
             reference.as_deref(),
             rev.as_deref(),
@@ -1409,7 +1340,6 @@ fn acquire_source(
 fn acquire_git_source(
     manifest: &Path,
     name: &str,
-    selection: &BundleSelection,
     url: &str,
     reference: Option<&str>,
     rev: Option<&str>,
@@ -1454,7 +1384,7 @@ fn acquire_git_source(
         fetch_ref,
         Some(progress),
     )?;
-    let head_revision = legacy_version(checkout.path(), selection);
+    let head_revision = git_head_revision(checkout.path());
 
     if name == "bundle" {
         match super::super::compatibility::check_bundle_dir_compatibility(
@@ -1519,7 +1449,7 @@ fn acquire_git_source(
                 )?;
                 return Ok((
                     snapshot(checkout.path(), object, cx, manifest)?,
-                    legacy_version(checkout.path(), selection),
+                    git_head_revision(checkout.path()),
                     Some(fallback),
                 ));
             }
@@ -2636,7 +2566,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (manifest, prep) = fixture(tmp.path());
         let first = prepare_bundle_sources(&manifest, &prep).unwrap().unwrap();
-        assert!(!first.changed);
+        assert!(first.changed);
         assert!(first.notes.is_empty(), "{:?}", first.notes);
         assert!(selected(&manifest).contains("echo old"));
         std::fs::write(
@@ -3545,5 +3475,168 @@ base = { type = "git", url = "https://invalid.invalid/should-not-fetch", ref = "
             err.contains("<= 0.14.9") && err.contains("0.15.0") && !err.contains("upgrade Effigy"),
             "{err}"
         );
+    }
+
+    fn seed_pinned_git_source(
+        repo: &GitBundleRepo,
+        root: &Path,
+        revision: &str,
+    ) -> (PathBuf, SourcePreparation) {
+        let (manifest, prep) = git_consumer_fixture(root, &repo.bare, None);
+        let project = parent(&manifest);
+        let object = format!("cache/sources/pinned/{}", sha256_hex(b"bundle"));
+        let object_root = project.join(".effigy").join(&object);
+        std::fs::create_dir_all(&object_root).unwrap();
+        std::fs::write(
+            object_root.join("bundle.toml"),
+            "[bundle]\nname = \"fixture\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            object_root.join("effigy.toml"),
+            "[tasks.hello]\nrun = \"echo pinned\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".effigy").join(LOCK_FILE),
+            serde_json::to_vec(&SourceLock {
+                version: 1,
+                sources: BTreeMap::from([(
+                    "bundle".to_owned(),
+                    SourcePin {
+                        declaration: ManifestBundleBase::Git {
+                            url: repo.bare.display().to_string(),
+                            r#ref: None,
+                            rev: None,
+                        },
+                        object: object.into(),
+                        version: "pinned-version".into(),
+                        revision: Some(revision.to_owned()),
+                        fallback: None,
+                    },
+                )]),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        (manifest, prep)
+    }
+
+    fn source_generation_names(manifest: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(parent(manifest).join(".effigy/cache/sources"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn capture_source_progress(
+        prep: &mut SourcePreparation,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<SourceProgressEvent>>> {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&events);
+        prep.progress = SourceProgress::to(move |event| sink.lock().unwrap().push(event));
+        events
+    }
+
+    fn has_prune_note(events: &std::sync::Arc<std::sync::Mutex<Vec<SourceProgressEvent>>>) -> bool {
+        events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                SourceProgressEvent::Note { message } if message.contains("source generation")
+            )
+        })
+    }
+
+    #[test]
+    fn unchanged_remote_check_does_not_create_a_generation_or_prune_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = GitBundleRepo::new(tmp.path());
+        let revision = repo.commit_bundle(
+            "[bundle]\nname = \"fixture\"\n",
+            "[tasks.hello]\nrun = \"echo remote\"\n",
+            "initial",
+            None,
+        );
+        let (manifest, mut prep) = seed_pinned_git_source(&repo, tmp.path(), &revision);
+        let lock_before = lock_bytes(parent(&manifest));
+        let events = capture_source_progress(&mut prep);
+
+        let report = prepare_bundle_sources(&manifest, &prep).unwrap().unwrap();
+
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(source_generation_names(&manifest), ["pinned"]);
+        assert_eq!(lock_bytes(parent(&manifest)), lock_before);
+        assert!(!has_prune_note(&events));
+    }
+
+    #[test]
+    fn changed_remote_prunes_and_reports_the_previous_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = GitBundleRepo::new(tmp.path());
+        let previous = repo.commit_bundle(
+            "[bundle]\nname = \"fixture\"\n",
+            "[tasks.hello]\nrun = \"echo remote\"\n",
+            "initial",
+            None,
+        );
+        let (manifest, mut prep) = seed_pinned_git_source(&repo, tmp.path(), &previous);
+        let revision = repo.commit_bundle(
+            "[bundle]\nname = \"fixture\"\n",
+            "[tasks.hello]\nrun = \"echo advanced\"\n",
+            "advanced",
+            None,
+        );
+        assert_ne!(revision, previous);
+        let events = capture_source_progress(&mut prep);
+
+        let report = prepare_bundle_sources(&manifest, &prep).unwrap().unwrap();
+
+        assert_eq!(
+            report.sources["bundle"].version_hint.as_deref(),
+            Some(revision.as_str())
+        );
+        assert!(source_generation_names(&manifest)
+            .iter()
+            .all(|name| name != "pinned"));
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            SourceProgressEvent::Note { message }
+                if message == "pruned 1 source generation nothing pins"
+        )));
+    }
+
+    #[test]
+    fn failed_refresh_removes_its_generation_without_a_prune_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = GitBundleRepo::new(tmp.path());
+        let previous = repo.commit_bundle(
+            "[bundle]\nname = \"fixture\"\n",
+            "[tasks.hello]\nrun = \"echo remote\"\n",
+            "initial",
+            None,
+        );
+        let (manifest, mut prep) = seed_pinned_git_source(&repo, tmp.path(), &previous);
+        let revision = repo.commit_bundle(
+            "[bundle]\nname = \"fixture\"\n",
+            "[tasks.hello]\nrun = 42\n",
+            "invalid bundle",
+            None,
+        );
+        assert_ne!(revision, previous);
+        let lock_before = lock_bytes(parent(&manifest));
+        let events = capture_source_progress(&mut prep);
+
+        let report = prepare_bundle_sources(&manifest, &prep).unwrap().unwrap();
+
+        assert!(!report.warnings.is_empty());
+        assert_eq!(
+            report.sources["bundle"].version_hint.as_deref(),
+            Some(previous.as_str())
+        );
+        assert_eq!(source_generation_names(&manifest), ["pinned"]);
+        assert_eq!(lock_bytes(parent(&manifest)), lock_before);
+        assert!(!has_prune_note(&events));
     }
 }

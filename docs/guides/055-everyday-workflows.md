@@ -230,7 +230,7 @@ move that detail into `effigy.toml`.
 effigy init
 effigy init --dry-run
 npx skills add inflatable-cookie/effigy -g
-effigy config --schema --minimal
+effigy config
 ```
 
 This is usually where Effigy starts to feel easier: env handling, test

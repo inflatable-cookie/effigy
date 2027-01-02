@@ -11,13 +11,13 @@ effigy-cli = { path = "../effigy-cli" }
 effigy-core = { path = "../effigy-core" }
 effigy-kernel = { path = "../effigy-kernel" }
 effigy-env = { path = "../effigy-env" }
+effigy-json-schema = { path = "../effigy-json-schema" }
 effigy-managed = { path = "../effigy-managed" }
 effigy-manifest = { path = "../effigy-manifest" }
 effigy-process = { path = "../effigy-process" }
 effigy-routing = { path = "../effigy-routing" }
 effigy-scan = { path = "../effigy-scan" }
 effigy-tasks = { path = "../effigy-tasks" }
-effigy-tui = { path = "../effigy-tui" }
 effigy-ui = { path = "../effigy-ui" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

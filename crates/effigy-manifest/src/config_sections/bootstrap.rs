@@ -33,12 +33,15 @@ pub struct ManifestBootstrapConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestPinnedSourceConfig {
+    /// Git URL of the pinned source repository.
     pub git: String,
+    /// Exact commit revision to pin; mutually exclusive with `rev_file`.
     #[serde(default)]
     pub rev: Option<String>,
     /// A file holding the pinned commit, relative to the manifest.
     #[serde(default)]
     pub rev_file: Option<String>,
+    /// Pinned working-copy path, relative to the manifest.
     pub path: String,
 }
 

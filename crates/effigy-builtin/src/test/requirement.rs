@@ -24,7 +24,7 @@ pub fn test_run_requirement(
     root: &Path,
     catalogs: &[LoadedCatalog],
 ) -> Result<TestRunRequirement, BuiltinError> {
-    let (flags, passthrough) = planning::extract_builtin_test_flags(&args.passthrough);
+    let (flags, passthrough) = planning::extract_builtin_test_flags(&args.passthrough)?;
     if flags.plan_mode {
         return Ok(TestRunRequirement::Observe);
     }

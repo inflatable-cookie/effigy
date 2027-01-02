@@ -2,15 +2,20 @@ use std::collections::BTreeMap;
 
 use crate::ManifestInlineTaskDefinition;
 
+/// Secret declarations with consumer targets (tasks, containers, rhai, deploy, state, artifacts).
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretsConfig {
+    /// Declared secrets backend; `effigy-vault` is the default local backend.
     #[serde(default)]
     pub backend: Option<ManifestSecretsBackend>,
+    /// Local encrypted Effigy vault configuration.
     #[serde(default)]
     pub vault: Option<ManifestSecretsVaultConfig>,
+    /// External secret backend adapter configuration.
     #[serde(default)]
     pub external: Option<ManifestSecretsExternalConfig>,
+    /// Named secret declarations and their consumer targets.
     #[serde(default)]
     pub keys: BTreeMap<String, ManifestSecretKeyConfig>,
 }
@@ -22,17 +27,22 @@ pub enum ManifestSecretsBackend {
     External,
 }
 
+/// Local encrypted Effigy vault configuration. The vault uses a passphrase by default; `effigy dev` uses a separate ignored local-dev key after vault setup.
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(from = "VaultConfig")]
 pub struct ManifestSecretsVaultConfig {
+    /// Local encrypted vault file path.
     pub path: Option<String>,
+    /// Optional local/dev bootstrap hook used by `effigy secrets init` and required-secret task startup.
     pub generate: Option<ManifestInlineTaskDefinition>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct VaultConfig {
+    /// Local encrypted vault file path.
     path: Option<String>,
+    /// Optional local/dev bootstrap hook used by `effigy secrets init` and required-secret task startup.
     generate: Option<ManifestInlineTaskDefinition>,
     #[serde(
         default,
@@ -112,6 +122,7 @@ fn reject_vault_policy<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretsExternalConfig {
+    /// External adapter name.
     #[serde(default)]
     pub adapter: Option<String>,
 }
@@ -119,10 +130,13 @@ pub struct ManifestSecretsExternalConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretKeyConfig {
+    /// Whether task/consumer startup requires this secret.
     #[serde(default)]
     pub required: bool,
+    /// Consumers that may read this secret: tasks, containers, rhai, deploy, or artifacts.
     #[serde(default)]
     pub targets: Vec<ManifestSecretTarget>,
+    /// Human description of the secret's purpose.
     #[serde(default)]
     pub description: Option<String>,
 }

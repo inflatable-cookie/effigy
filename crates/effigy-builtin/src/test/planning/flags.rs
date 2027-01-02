@@ -1,12 +1,12 @@
 use super::model::BuiltinTestCliFlags;
+use crate::BuiltinError;
 
 pub(super) fn extract_builtin_test_flags(
     raw_args: &[String],
-) -> (BuiltinTestCliFlags, Vec<String>) {
+) -> Result<(BuiltinTestCliFlags, Vec<String>), BuiltinError> {
     let mut flags = BuiltinTestCliFlags {
         plan_mode: false,
         verbose_results: false,
-        tui: false,
         output_json: false,
     };
     let mut passthrough = Vec::<String>::new();
@@ -24,14 +24,16 @@ pub(super) fn extract_builtin_test_flags(
         } else if arg == "--verbose-results" {
             flags.verbose_results = true;
         } else if arg == "--tui" {
-            flags.tui = true;
+            return Err(BuiltinError::task_invocation(
+                "`--tui` is no longer needed: `effigy test` always shows plain progress and results, and the live test panes were removed; delete the flag (see CHANGELOG.md)",
+            ));
         } else if arg == "--json" {
             flags.output_json = true;
         } else {
             passthrough.push(arg.clone());
         }
     }
-    (flags, passthrough)
+    Ok((flags, passthrough))
 }
 
 #[cfg(test)]

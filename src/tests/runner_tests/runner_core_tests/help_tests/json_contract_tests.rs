@@ -17,7 +17,7 @@ fn run_manifest_task_builtin_help_json_contract_table_has_stable_schema_topic_an
             "config",
             &["--help", "--json", "--wat"],
             "config",
-            "effigy.toml Reference",
+            "# 086 - Manifest Key Reference",
         ),
         builtin_help_json_case(
             "builtin-init-help-json-contract",

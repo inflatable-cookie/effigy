@@ -4,17 +4,23 @@ use super::task_runtime::{
     ManifestEnvFileDirective, ManifestManagedRun, ManifestManagedRunStep, ManifestRunStepEnv,
 };
 
+/// Built-in test fanout and execution behavior.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestConfig {
+    /// Maximum number of test targets to run in parallel.
     #[serde(default)]
     pub max_parallel: Option<usize>,
+    /// Cargo env auto-apply matcher: executable-only, prefix-aware, or shell-aware.
     #[serde(default)]
     pub cargo_env_match: ManifestCargoEnvMatchMode,
+    /// Catalog aliases omitted from root test fanout; direct alias/test still works.
     #[serde(default)]
     pub exclude_catalogs: BTreeSet<String>,
+    /// Per-runner command overrides for built-in detection.
     #[serde(default)]
     pub runners: BTreeMap<String, ManifestTestRunnerOverride>,
+    /// Optional named suite commands used as the source of truth.
     #[serde(default)]
     pub suites: BTreeMap<String, ManifestTestSuite>,
 }
@@ -45,9 +51,11 @@ pub enum ManifestTestRunnerOverride {
     Config(ManifestTestRunnerOverrideTable),
 }
 
+/// Optional nested override for a single test runner.
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestRunnerOverrideTable {
+    /// Shell command for this runner override.
     #[serde(default)]
     pub command: Option<String>,
 }
@@ -68,24 +76,32 @@ pub enum ManifestTestSuite {
     Config(ManifestTestSuiteTable),
 }
 
+/// Optional lifecycle-aware suite for managed test environments.
 #[allow(dead_code)]
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestSuiteTable {
+    /// Command or managed run sequence for this suite.
     pub run: ManifestManagedRun,
+    /// Set false for a focused suite that only runs when named explicitly.
     #[serde(default = "default_true")]
     pub default: bool,
     /// Platform constraint for Oxide placement.
     #[serde(default, deserialize_with = "crate::deserialize_platform")]
     pub platform: Option<String>,
+    /// Suite environment values or named profile.
     #[serde(default)]
     pub env: Option<ManifestRunStepEnv>,
+    /// Dotenv files loaded for this suite.
     #[serde(default)]
     pub env_file: Option<ManifestEnvFileDirective>,
+    /// Steps that run before the suite.
     #[serde(default)]
     pub setup: Vec<ManifestManagedRunStep>,
+    /// Steps that run after the suite.
     #[serde(default)]
     pub teardown: Vec<ManifestManagedRunStep>,
+    /// Whether teardown runs always or only on success.
     #[serde(default)]
     pub teardown_policy: ManifestTestSuiteTeardownPolicy,
 }

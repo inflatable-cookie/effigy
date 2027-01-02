@@ -143,14 +143,15 @@ pub fn plan_cargo_link(
         packages,
         cargo_resolutions: expected_resolutions.clone(),
         cargo_ownership: Some(cargo_ownership),
+        cargo_pending_verification: false,
     };
 
-    let mut planned_state = state.clone();
-    planned_state.links.retain(|link| link.key != key);
-    planned_state.links.push(desired.clone());
-    planned_state.normalize();
     let ledger_before = read_optional_string(state_store.path())?;
-    let ledger_after = Some(render_repo_state(&planned_state, state_store.path())?);
+    let mut completed_state = state.clone();
+    completed_state.links.retain(|link| link.key != key);
+    completed_state.links.push(desired.clone());
+    completed_state.normalize();
+    let ledger_after_completed = Some(render_repo_state(&completed_state, state_store.path())?);
     let (gitignore_before, gitignore_after) = plan_link_gitignore(&repo_root)?;
     let affected_lockfiles = affected_lockfiles_for_workspaces(
         &repo_root,
@@ -162,7 +163,30 @@ pub fn plan_cargo_link(
         observer,
     )?;
 
+    // The ledger is written before the Cargo patch and marked pending until
+    // verification passes. A killed link therefore always has the record an
+    // unlink needs, while status can still call it unfinished.
+    let patch_changes = config_before != config_after;
+    let ledger_after = if patch_changes || ledger_before != ledger_after_completed {
+        let mut pending_state = state.clone();
+        pending_state.links.retain(|link| link.key != key);
+        let mut pending_desired = desired.clone();
+        pending_desired.cargo_pending_verification = true;
+        pending_state.links.push(pending_desired);
+        pending_state.normalize();
+        Some(render_repo_state(&pending_state, state_store.path())?)
+    } else {
+        ledger_after_completed
+    };
+
     let mut changes = Vec::new();
+    push_file_change(
+        &mut changes,
+        state_store.path().to_path_buf(),
+        "record the desired Cargo dependency link",
+        ledger_before,
+        ledger_after,
+    );
     push_file_change(
         &mut changes,
         config_path,
@@ -176,13 +200,6 @@ pub fn plan_cargo_link(
         "ensure machine-local dependency state and Cargo config are ignored",
         gitignore_before,
         gitignore_after,
-    );
-    push_file_change(
-        &mut changes,
-        state_store.path().to_path_buf(),
-        "record the desired Cargo dependency link",
-        ledger_before,
-        ledger_after,
     );
 
     let mut warnings = vec![
@@ -1074,17 +1091,17 @@ fn replace_block(raw: &str, block: ManagedBlock<'_>, replacement: &str) -> Strin
 }
 
 fn append_block(raw: &str, block: &str) -> String {
-    let mut rendered = raw.to_owned();
-    if !rendered.is_empty() {
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        if !rendered.ends_with("\n\n") {
-            rendered.push('\n');
-        }
+    if raw.is_empty() {
+        return block.to_owned();
     }
-    rendered.push_str(block);
-    rendered
+    if raw.ends_with('\n') {
+        // Appending at a line boundary keeps the original bytes untouched, so
+        // removing the managed block restores the pre-link config exactly.
+        return format!("{raw}{block}");
+    }
+    // A newline is needed before the marker line. Putting the block first
+    // leaves every original byte after it, so removal is still byte-exact.
+    format!("{block}{raw}")
 }
 
 fn render_managed_block(library_path: &Path, patch_groups: &PatchGroups) -> String {
@@ -1347,7 +1364,7 @@ fn cargo_config_ignore_present(raw: &str) -> bool {
     })
 }
 
-fn render_repo_state(state: &RepoLinkState, path: &Path) -> Result<String, DepsError> {
+pub(crate) fn render_repo_state(state: &RepoLinkState, path: &Path) -> Result<String, DepsError> {
     let mut rendered = serde_json::to_string_pretty(state)
         .map_err(|error| DepsError::json("render", path, error))?;
     rendered.push('\n');
@@ -2022,6 +2039,65 @@ mod tests {
         assert_eq!(requests[0].args[0], "ls-files");
         assert_eq!(requests[1].args[0], "status");
         assert!(requests.iter().all(|request| request.program == "git"));
+    }
+
+    #[test]
+    fn unlink_plans_removal_of_a_record_whose_patch_was_never_written() {
+        let (_consumer, repo, _library, library) = setup();
+        let workspaces = vec![workspace(
+            &repo,
+            vec![matched("signal-core", SOURCE_A, DependencyDepth::Direct)],
+        )];
+        let observer = FixtureObserver::default();
+        let link = plan_cargo_link(&repo, &library, &workspaces, true, &observer).unwrap();
+        let ledger_path = RepoLinkStateStore::for_repo(&repo).path().to_path_buf();
+        let ledger_change = change(&link, &ledger_path);
+        write(&ledger_path, ledger_change.after.as_ref().unwrap());
+        assert!(!repo.join(".cargo/config.toml").exists());
+
+        let unlink = plan_cargo_unlink(&repo, &library.root, true, &observer).unwrap();
+
+        assert_eq!(unlink.desired, None);
+        assert_eq!(
+            change(&unlink, &ledger_path).action,
+            PlannedChangeAction::Delete
+        );
+        assert!(!unlink
+            .operation
+            .changes
+            .iter()
+            .any(|change| change.target.ends_with(".cargo/config.toml")));
+    }
+
+    #[test]
+    fn legacy_ledger_without_the_pending_field_still_plans_unlink() {
+        let (_consumer, repo, _library, library) = setup();
+        let workspaces = vec![workspace(
+            &repo,
+            vec![matched("signal-core", SOURCE_A, DependencyDepth::Direct)],
+        )];
+        let observer = FixtureObserver::default();
+        let link = plan_cargo_link(&repo, &library, &workspaces, true, &observer).unwrap();
+        let mut desired = link.desired.unwrap();
+        desired.cargo_resolutions.clear();
+        let mut state = RepoLinkState::empty();
+        state.links.push(desired);
+        RepoLinkStateStore::for_repo(&repo).write(&state).unwrap();
+        let raw = fs::read_to_string(RepoLinkStateStore::for_repo(&repo).path()).unwrap();
+        assert!(!raw.contains("cargo_pending_verification"), "{raw}");
+
+        let unlink = plan_cargo_unlink(&repo, &library.root, true, &observer).unwrap();
+
+        assert!(unlink.desired.is_none());
+        assert_eq!(
+            unlink.expected_resolutions.len(),
+            1,
+            "legacy records without cargo_resolutions rebuild them from packages"
+        );
+        assert_eq!(
+            change(&unlink, RepoLinkStateStore::for_repo(&repo).path()).action,
+            PlannedChangeAction::Delete
+        );
     }
 
     #[test]

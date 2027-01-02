@@ -6,8 +6,8 @@ checkout journal; only gateway endpoints/routes, ports and admission facts use
 the machine store. §3.1, §7 and §11 govern classification, storage and migration.
 Engine adoption limits are recorded per engine in that engine's own contract.
 
-Local shell tasks, statically resolved local sequences and local test suites,
-including the interactive test TUI, use `ForegroundRun`. Ancestor gate custody,
+Local shell tasks, statically resolved local sequences and local test suites
+use `ForegroundRun`. Ancestor gate custody,
 verified parent grants and positive process closure preserve nested admission
 and cleanup without durable records. `--run-id`, managed runs, QA groups,
 environments and remote clients select checkout durability before their first
@@ -1591,56 +1591,28 @@ pipes and one `CanonicalOutput` shared across child generations and supervisor m
 existing custody sanitizer records style data and feeds the existing two-pass
 redactor in merged observed arrival order. Child EOF resets terminal framing;
 only supervisor completion finishes the shared redactor. CR is removed from
-CRLF before redaction. A pump drain commits at most one bounded 64 KiB window
-per stream instead of one durable append per read (effigy#558): a full pipe
-keeps its per-turn read bound and its exact released-byte order, and no commit
-exceeds the styled window a pane matches. Complete UTF-8 text is appended and
-synced before any live/tail fanout. A failed append poisons capture; no
-unwritten output is acknowledged. A partial failed append can leave an
-unacknowledged plain suffix. Effigy readers never expose that suffix. Host and
-managed journal writers publish a durable committed extent after syncing data.
-A synced pending record
-retains the prior extent until publication completes; a failed or interrupted
-append bounds reads to that prior extent. The next host admission recovers it
-(effigy#1432). Holding the owner gate after predecessor settlement proves the
-writer dead, on this boot or an earlier one; a live owner refuses admission
-before its log is touched. Under the log's exclusive lock, recovery syncs every
-byte past the prior extent into a private `.unacknowledged.<run>` record beside
-the log, names that record in the ready provenance, cuts the log back to that
-extent on the same inode, then removes the pending record. An interrupted
-recovery repeats and readers never see past the extent. The ready provenance
-keeps the names until the new run's log has durably named them, so an
-interruption cannot hide a retained record. Effigy never deletes one. Damaged or contradictory records, missing committed bytes and a
-failed recovery still refuse. That refusal names the log and its records and
-says to move them aside together; it never carries the generic advice to retry.
-Managed journal reads cap the first observed extent by the
-current extent and any pending append's prior boundary, retaining the verified
-guard identity. They serve committed bytes while the writer syncs, including
-the final drain, without waiting for its lock or exposing an uncommitted suffix.
-Host canonical reads use the existing nonblocking kernel file-lock boundary.
-Writer lock acquisition
-is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
-A host append moves through three durable states. While its pending record
-stands it is unacknowledged. Before unlinking that record the writer syncs the
-previous extent into a `.host-log-unsettled` mark, and from then on the append is
-undecided. Once the unlink is synced, clearing the mark acknowledges the append.
-A step that fails or a writer that dies earlier leaves the record or the mark
-behind, so a failed append never reads as committed. Readers stay at the previous
-extent for either. A mark without a record proves the append unacknowledged only
-on the boot that wrote it, where admission recovers it. On a later boot the clear
-may have been lost, so admission refuses, naming the log and its records, and
-neither shows nor cuts those bytes. If only the sync of the clear fails, the
-append stays acknowledged and capture stops.
-Host pending records carry version 2.
-A version 1 record from an older writer proves nothing about an extent published
-after it, so recovery refuses that one combination instead of cutting it back.
-A managed journal, which no later run reopens, still acknowledges bytes whose
-data and extent are durable when only that removal sync fails: capture reports
-truncation and stops further appends.
+CRLF before redaction. A pump drain writes at most one bounded 64 KiB window
+per stream (effigy#558): a full pipe keeps its per-turn read bound and its
+exact released-byte order, and no write exceeds the styled window a pane
+matches. Complete UTF-8 text is redacted before being appended to a private
+0600 file (`O_NOFOLLOW`, no symlink following) before any live/tail fanout. A
+failed append (such as a full disk) poisons capture, reports the I/O error and
+stops the child through kernel custody so no process remains running.
+Each supervisor run starts a fresh 0600 file at the host process's log path and
+rotates the previous run's verified redacted log beside it (`<name>.previous.log`,
+or `<name>.previous` when the path does not end in `.log`) so one restart of
+history stays readable. A power cut or mid-line writer death can lose the last
+few lines or leave an incomplete trailing UTF-8 character; it never blocks the
+next start. Readers use the file's length, hold back an incomplete trailing
+UTF-8 character, and reset to byte zero if the file is replaced or gets shorter.
+Managed journal captures (`CanonicalOutput::for_run`) write plain redacted
+rotating segments with a `.plain` format marker and no per-append syncs or
+extent records; `run logs` reads up to the segment length and validates UTF-8
+framing, holding back any incomplete trailing character.
 Managed front ends share one verified-output cursor for offsets, gaps, cutovers,
-UTF-8 boundaries and bounded partial lines. Host followers read through canonical
-provenance directly; text prefixes, CLI logs and pane style events adapt those
-validated ranges without reopening raw payloads.
+UTF-8 boundaries and bounded partial lines. Host followers read through
+`MergedLog`'s verified marker directly; text prefixes, CLI logs and pane style
+events adapt those validated ranges without reopening raw payloads.
 Managed Standard workloads opt into `Terminal::Styled`, which uses the same
 writer with a journal destination and persists merged plain output in stdout
 (the stderr log is empty). The managed supervisor's own sequence-0 pipe capture
@@ -1678,39 +1650,26 @@ A known host run whose journal or owner gate cannot be observed reports
 The neutral ordering and wait-clock model lives in `effigy-core`; panes render
 the same entry states as the scheduler and status readers.
 
-Safe appends cannot make an untrusted historical prefix safe, and v0.16 stops
-converting one. Under the admitted host owner gate, with predecessors settled,
-a path holding content this writer cannot prove is refused: the bytes, their
-inode and their mode stay exactly as they are, are never read as canonical and
-are never moved or deleted automatically. The refusal names the path and asks
-its operator to move it aside once. A foreign empty file is never adopted.
-A new 0600 canonical inode is created exclusively in a private stage, bound to
-the durable ready record, and published with an atomic no-replace move at the
-public path; file and parent directory syncs precede producer admission. The
-durable private ready record `.<sha256(log basename)>.host-log-ready` is
-version 2, with an `owner` array of 32 digest bytes, `canonical:
-{device, inode}` and a `committed` byte extent. A matching ready identity
-allows subsequent generations to append. Changed, foreign, symlinked or
-uncertain identities fail closed, preserving operator data. A crash between the
-ready record and its rename leaves the bound private stage, which the next start
-publishes when its identity and size still match.
+Safe appends cannot make an untrusted historical prefix safe. Under the
+admitted host owner gate, with predecessors settled, any regular file at the
+log path that does not match this writer's private marker
+(`.<sha256(log basename)>.host-log-marker`) — such as a raw log written by an
+older Effigy — is never shown and never deleted: `MergedLog::prepare` sets it
+aside atomically under a unique `.legacy.<run>` name (exclusive rename, never
+overwriting) and opens a fresh 0600 file at the log path. Symlinks and
+non-regular destinations are refused without following them. A damaged,
+half-written or missing marker never blocks a start.
 
-Effigy readers require matching durable ready provenance before opening
-payload bytes and recheck identity before exposure. Bounded followers reset
-both offset and partial text on inode replacement or shrink, reporting a gap;
+Effigy readers require a matching inode in the private marker before opening
+payload bytes and recheck identity after reading. Bounded followers reset both
+offset and partial text on inode replacement or shrink, reporting a gap;
 replacement is detected even when the new file grew beyond the old offset.
 The bundled Underlay presentation follower tracks device/inode and offset,
-resets on replacement/shrink and reports one gap. It does not enforce Effigy
-ready provenance or committed extents. The owner's 2026-10-30 ruling keeps it
-presentation-only: it and an operator reading the file directly can see already
-sanitized/redacted bytes between write and sync. Those reads acknowledge no
-durability and can show a line later lost on crash. Effigy TUI, JSON, doctor,
-status, excerpts and Queue readers honor the committed extent. Before cutover
-Underlay's behavior remains the pre-existing owner
-file contract. An already-open pre-upgrade POSIX descriptor cannot be revoked
-by rename/chmod: stop and reopen older attached followers after upgrading.
-Continuity across that transition is not guaranteed, and numeric offsets are
-never preserved by padding or replay of raw bytes.
+resets on replacement/shrink and reports one gap. Direct file reads and Effigy
+readers both see redacted bytes as they are appended, and a power cut may lose
+the last few lines (2027-01-02 supervision plan ruling). An already-open
+pre-upgrade POSIX descriptor cannot be revoked by rename/chmod: stop and reopen
+older attached followers after upgrading.
 
 Style primitives and the existing ANSI line/parser/SGR implementation live in
 `effigy-core::terminal_text`; the TUI facade reuses them. Redaction clears style
@@ -1720,17 +1679,16 @@ supervisor forwards it to the client that is watching that run, so a replayed
 run log is plain.
 
 A host process's supervisor has no such client, so its writer records styles
-beside the canonical log (effigy#1406). The private
+beside the log (effigy#1406). The private
 `.<sha256(log basename)>.host-log-styles` file holds fixed-size records of
-committed byte range, colour and attributes, and never text: it can carry
-neither a secret nor a terminal control. `MergedLog::read_styled` returns
-exactly the bytes `read_plain` returns, split at those ranges; `read_plain` and
-the log itself are unchanged. The file is a disposable hint. It is bound to the
-log's inode, unsynced, created on the first styled range and emptied when it
-reaches 4 MiB. Ranges that outrun the committed extent at the next start are
-dropped, and a missing, damaged or unusable file means plain text: it never
-fails a capture or a read. TUI typed ingest renders spans directly, without ANSI
-interpretation or a second redactor.
+byte range, colour and attributes, and never text: it can carry neither a
+secret nor a terminal control. `MergedLog::read_styled` returns exactly the
+bytes `read_plain` returns, split at those ranges; `read_plain` and the log
+itself are unchanged. The file is a disposable hint. It is bound to the log's
+inode, unsynced, created on the first styled range, reset for each fresh run
+inode and emptied when it reaches 4 MiB. A missing, damaged or unusable file
+means plain text: it never fails a capture or a read. TUI typed ingest renders
+spans directly, without ANSI interpretation or a second redactor.
 
 Host supervisors resolve project/child schemas once at their child boundary, union
 sensitivity, and retain typed environment provenance for replacement generations.
@@ -1760,14 +1718,9 @@ ignored; parent traversal is not accepted. Other paths and strings containing
 paths still follow the eight-byte rule and kernel argv guard. Schema sensitivity,
 injected secrets and known secret aliases take precedence over this exception.
 
-Canonical shared-lock reads intentionally return `WouldBlock` during writer
-commit. TUI followers retry on their next poll without blocking all panes;
-one-shot consumers may retry within their own deadline or report temporary
-unavailability. They never fall back to raw or uncommitted suffixes. Tests wait
-for a committed extent, rather than a raw visible write, before asserting text.
 The full-pipe/unconsumed-style-reader stop proof requires closure before half the
-kernel drain margin and a non-truncated durable capture report, distinguishing
-prompt stop from waiting for a drain deadline.
+kernel drain margin and a non-truncated capture report, distinguishing prompt
+stop from waiting for a drain deadline.
 
 The initiating TUI capability is non-secret and fixed before detached host
 handoff. Cargo `always` and `CLICOLOR_FORCE=1` are selected only for that ANSI
@@ -3315,7 +3268,7 @@ v0.15 imports nothing (effigy#307, effigy#373).
   strict fake backend, with a concurrent attach; a `Closed` predecessor
   with residue followed by `begin`; owner loss followed by recovery stop over
   a reused or foreign process group; Observe with guarded subprocess and
-  control-socket probes; endpoint reserve and commit; vault write; legacy import.
+  control-socket probes; endpoint reserve and commit; vault write.
 
 | Oracle | Must hold after recovery |
 | --- | --- |

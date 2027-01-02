@@ -1748,45 +1748,13 @@ os.execv('/bin/sleep', ['sleep', '60'])
         assert!(rows[0].listener.is_none(), "{rows:?}");
     }
 
-    /// Leaves `log` as a reboot in the middle of an append does: a pending
-    /// record written under another device number, and bytes past the extent.
-    /// Returns the pending record's path.
-    fn interrupt_append(log: &Path, suffix: &[u8]) -> PathBuf {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let digest = effigy_kernel::id::Digest::of(log.file_name().unwrap().as_encoded_bytes());
-        let ready = log.with_file_name(format!(".{}.host-log-ready", digest.hex()));
-        let record = read_json(&ready);
-        let mut identity = record["canonical"].clone();
-        identity["device"] = (identity["device"].as_u64().unwrap() + 1).into();
-        let pending = PathBuf::from(format!("{}.pending", ready.display()));
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)
-            .unwrap()
-            .write_all(
-                &serde_json::to_vec(&serde_json::json!({
-                    "version": 1, "identity": identity, "committed": record["committed"],
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(log)
-            .unwrap()
-            .write_all(suffix)
-            .unwrap();
-        pending
-    }
-
-    /// A reboot that interrupted one process's log append costs the next start
-    /// nothing: every process comes back, and the log says what was kept aside
-    /// (effigy#1432).
+    /// A writer killed mid-line (leaving an incomplete UTF-8 sequence and no
+    /// trailing newline) never blocks the next start; the fresh run starts
+    /// cleanly, readiness still works, and the previous run's file stays
+    /// readable with the torn character held back.
     #[test]
-    fn a_start_recovers_the_log_append_a_reboot_interrupted() {
+    fn a_writer_killed_mid_line_does_not_block_the_next_start() {
+        use std::io::Write as _;
         let fixture = fixture();
         let policy = policy(
             &fixture.checkout,
@@ -1821,49 +1789,38 @@ os.execv('/bin/sleep', ['sleep', '60'])
         start().expect("first start");
         wait_until("the first output", || text().contains("jobs-up"));
         super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-        let committed = text();
+        let first_run = text();
 
-        let pending = interrupt_append(&log, b"never acknowledged\n");
-        start().expect("the interrupted append is recovered");
-        wait_until("the second output", || {
-            text().matches("jobs-up").count() == 2
-        });
-        let recovered = text();
-        assert!(recovered.starts_with(&committed), "{recovered}");
-        assert!(!recovered.contains("never acknowledged"), "{recovered}");
-        assert!(!pending.exists());
-        let kept = recovered
-            .split('`')
-            .find(|name| name.contains(".unacknowledged."))
-            .expect("the log names the file that keeps the bytes");
+        // Simulate a writer killed mid-line with an incomplete multibyte UTF-8 sequence.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(&[b'p', b'a', b'r', b't', 0xc3])
+            .unwrap();
+        assert_eq!(text(), format!("{first_run}part"));
+
+        start().expect("a half-written log never blocks the next start");
+        wait_until("the second output", || text().contains("jobs-up"));
+        let second_run = text();
+        assert!(second_run.contains("jobs-up"), "{second_run}");
+        assert!(
+            !second_run.contains("part"),
+            "fresh file starts empty: {second_run}"
+        );
+
+        // The previous run's file stays readable with the incomplete UTF-8 byte held back.
+        let prev = effigy_kernel::custody::MergedLog::read_previous(&log, None, 0, 64 * 1024)
+            .expect("previous run log stays readable");
         assert_eq!(
-            fs::read(log.with_file_name(kept)).unwrap(),
-            b"never acknowledged\n"
+            String::from_utf8(prev.bytes).unwrap(),
+            format!("{first_run}part")
         );
         let live = super::kernel_run::host_process_status(&fixture.checkout, &policy);
         assert!(
             live.iter().all(|row| row.state.as_str() == "running"),
             "{live:?}"
         );
-        super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
-
-        // A record recovery cannot read still refuses, and says what to do.
-        let pending = interrupt_append(&log, b"");
-        fs::write(&pending, b"{torn").unwrap();
-        let refused = start()
-            .expect_err("an unusable record is refused")
-            .to_string();
-        for named in [
-            "`jobs`",
-            log.to_str().unwrap(),
-            pending.file_name().unwrap().to_str().unwrap(),
-            "restarting unchanged fails the same way",
-        ] {
-            assert!(refused.contains(named), "missing {named}: {refused}");
-        }
-        for advice in ["retry", "try again"] {
-            assert!(!refused.contains(advice), "{refused}");
-        }
     }
 
     /// Test-only transcription of the Underlay profile follower's import
@@ -2003,12 +1960,11 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
         sleep(0.25)
 "#;
 
-    /// A log written by an older Effigy is refused and kept, then the bundled
-    /// direct inode/offset follower's contract is proved against the canonical
-    /// log the operator admitted by moving the old file aside. The follower
-    /// proof is transcribed test-only so it needs no submodule checkout.
+    /// A log written by an older Effigy is never shown and is set aside
+    /// automatically without deleting it when the new supervisor starts; the
+    /// bundled direct inode/offset follower cuts over to the fresh inode.
     #[test]
-    fn legacy_log_is_refused_and_the_bundled_underlay_follower_uses_the_new_inode() {
+    fn legacy_log_is_set_aside_and_the_bundled_underlay_follower_uses_the_new_inode() {
         use std::os::unix::fs::MetadataExt as _;
         let fixture = fixture();
         fs::write(
@@ -2030,14 +1986,8 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
         fs::write(&path, legacy).unwrap();
         let old = fs::metadata(&path).unwrap();
         assert!(effigy_kernel::custody::MergedLog::read_plain(&path, None, 0, 4096).is_err());
-        let refused =
-            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
-                .expect_err("an older writer's log is refused");
-        assert!(refused.to_string().contains("move it aside"), "{refused}");
-        assert_eq!(fs::read(&path).unwrap(), legacy);
-        fs::rename(&path, directory.join("app.log.legacy")).unwrap();
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy)
-            .expect("custody producer starts");
+            .expect("older raw log is set aside and custody producer starts");
         wait_until("new producer closes", || {
             super::kernel_run::host_process_status(&fixture.checkout, &policy)
                 .first()
@@ -2064,10 +2014,20 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
                 && !text.contains("legacy-457-secret")
                 && !text.contains('\x1b')
         );
+        let set_aside = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("app.log.legacy.")
+            })
+            .expect("older raw log was set aside rather than deleted");
         assert_eq!(
-            fs::read(directory.join("app.log.legacy")).unwrap(),
+            fs::read(set_aside.path()).unwrap(),
             legacy,
-            "the operator's moved-aside file stays exactly as written"
+            "the set-aside legacy file stays untouched on disk"
         );
         // The producer's colour crosses from its supervisor beside that text.
         let (styled, spans) =

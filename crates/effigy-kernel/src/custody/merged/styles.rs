@@ -5,7 +5,7 @@
 //!
 //! It is a disposable hint: it is not synced, it is bounded, and any doubt
 //! about it renders plain text. It never fails a capture or a plain read.
-use super::migration::{hidden, names};
+use super::{hidden, open_parent};
 use crate::fs::{self, DirFd, FileName, Trust};
 use effigy_core::terminal_text::style::{Color, Modifier, Style};
 use effigy_core::terminal_text::StyledSpan;
@@ -146,8 +146,8 @@ pub(super) struct Styles {
     disabled: bool,
 }
 impl Styles {
-    pub(super) fn open(path: &Path, log: &File, committed: u64) -> io::Result<Self> {
-        let (dir, log_name, _, _) = names(path)?;
+    pub(super) fn open(path: &Path, log: &File) -> io::Result<Self> {
+        let (dir, log_name) = open_parent(path)?;
         let name = hidden(&log_name, "styles")?;
         let inode = super::FileIdentity::of(&fs::fstat(log.as_raw_fd())?).inode;
         let mut styles = Self {
@@ -157,21 +157,15 @@ impl Styles {
             file: None,
             disabled: false,
         };
-        styles.disabled = styles.reopen(committed).is_err();
+        styles.disabled = styles.reopen().is_err();
         Ok(styles)
     }
-    /// Keep an earlier writer's ranges only when all of them lie inside this
-    /// log's committed text; a crash can leave ranges for bytes that never
-    /// committed, and later text must not inherit them.
-    fn reopen(&mut self, committed: u64) -> io::Result<()> {
+    /// Reset the style file when its header does not match this fresh log inode.
+    fn reopen(&mut self) -> io::Result<()> {
         let Some(file) = open(&self.dir, &self.name, libc::O_RDWR | libc::O_APPEND, false)? else {
             return Ok(());
         };
-        let usable = match ranges(&file, self.inode)? {
-            Some(0) => true,
-            Some(count) => range(&file, count - 1)?.end() <= committed,
-            None => false,
-        };
+        let usable = ranges(&file, self.inode)?.is_some();
         self.file = Some(file);
         if !usable {
             self.restart()?;
@@ -227,7 +221,7 @@ impl Styles {
 
 /// The styled ranges that overlap `from..to` of the log with this inode.
 fn overlapping(path: &Path, inode: u64, from: u64, to: u64) -> io::Result<Vec<StyledRange>> {
-    let (dir, log_name, _, _) = names(path)?;
+    let (dir, log_name) = open_parent(path)?;
     let Some(file) = open(&dir, &hidden(&log_name, "styles")?, libc::O_RDONLY, false)? else {
         return Ok(Vec::new());
     };
@@ -314,7 +308,7 @@ mod tests {
         Style::default().fg(Color::Red)
     }
     fn style_file(path: &Path) -> PathBuf {
-        let (_, name, _, _) = names(path).unwrap();
+        let (_, name) = open_parent(path).unwrap();
         path.with_file_name(hidden(&name, "styles").unwrap().as_str())
     }
     fn read(path: &Path, offset: u64, max: usize) -> Vec<StyledSpan> {
@@ -356,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn styled_reads_follow_any_offset_and_survive_a_writer_restart() {
+    fn styled_reads_follow_any_offset_and_reset_on_fresh_run() {
         let home = effigy_test_support::short_tempdir("hs-").unwrap();
         let path = home.path().join("app.log");
         let mut log = MergedLog::prepare_test(&path).unwrap();
@@ -365,8 +359,6 @@ mod tests {
         assert!(!style_file(&path).exists(), "plain output writes no styles");
         log.append_styled(&[span("née", red()), span(" ok\n", Style::default())])
             .unwrap();
-        drop(log);
-        let mut log = MergedLog::open(&path).unwrap();
         log.append_styled(&[span("again", red())]).unwrap();
 
         assert_eq!(
@@ -384,6 +376,12 @@ mod tests {
             read(&path, 10, 6),
             [span(" ok\n", Style::default()), span("ag", red())]
         );
+
+        // A new run starts a fresh inode and resets the style file cleanly.
+        drop(log);
+        let mut fresh = MergedLog::prepare_test(&path).unwrap();
+        fresh.append_styled(&[span("new", red())]).unwrap();
+        assert_eq!(read(&path, 0, 4096), [span("new", red())]);
     }
 
     #[test]
@@ -400,15 +398,6 @@ mod tests {
         );
         let plain = [span("first\n", Style::default())];
 
-        // A range that outlived its uncommitted text is dropped on restart.
-        let stale = StyledRange::encode(6, 10, red()).unwrap();
-        let mut bytes = std::fs::read(&styles).unwrap();
-        bytes.extend_from_slice(&stale);
-        std::fs::write(&styles, &bytes).unwrap();
-        drop(log);
-        let mut log = MergedLog::open(&path).unwrap();
-        assert_eq!(read(&path, 0, 4096), plain);
-
         for damaged in [&b"torn"[..], &header(0)[..], &[0xff; RECORD * 3][..]] {
             std::fs::write(&styles, damaged).unwrap();
             assert_eq!(read(&path, 0, 4096), plain);
@@ -417,17 +406,14 @@ mod tests {
         drop(log);
         std::fs::remove_file(&styles).unwrap();
         std::fs::create_dir(&styles).unwrap();
-        log = MergedLog::open(&path).unwrap();
+        log = MergedLog::prepare_test(&path).unwrap();
         log.append_styled(&[span("second\n", red())]).unwrap();
         assert!(!log.incomplete());
         assert_eq!(
             MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
-            b"first\nsecond\n"
+            b"second\n"
         );
-        assert_eq!(
-            read(&path, 0, 4096),
-            [span("first\nsecond\n", Style::default())]
-        );
+        assert_eq!(read(&path, 0, 4096), [span("second\n", Style::default())]);
     }
 
     #[test]

@@ -854,7 +854,10 @@ fn run_up(
         // deadline here would cap a slow first build at a number nothing in the
         // manifest controls (effigy#370).
         lifetime: Lifetime::Open(OpenReason::DevServer),
-        terminal: Terminal::Inherit { capture: false },
+        terminal: Terminal::Inherit {
+            capture: false,
+            lease: true,
+        },
         label: "environment up".to_owned(),
     };
     let lease_policy = match &plan.binding {
