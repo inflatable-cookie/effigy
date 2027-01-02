@@ -67,11 +67,19 @@ fn retired_spellings_refuse_with_actionable_messages() {
         // system -> container
         (
             &["system", "up"],
-            &["`effigy system up` is retired in v0.15", "effigy container up", "CHANGELOG.md"],
+            &[
+                "`effigy system up` is retired in v0.15",
+                "effigy container up",
+                "CHANGELOG.md",
+            ],
         ),
         (
             &["system", "down"],
-            &["`effigy system down` is retired in v0.15", "effigy container down", "CHANGELOG.md"],
+            &[
+                "`effigy system down` is retired in v0.15",
+                "effigy container down",
+                "CHANGELOG.md",
+            ],
         ),
         (
             &["system", "status"],
@@ -83,7 +91,11 @@ fn retired_spellings_refuse_with_actionable_messages() {
         ),
         (
             &["system", "logs"],
-            &["`effigy system logs` is retired in v0.15", "effigy container logs", "CHANGELOG.md"],
+            &[
+                "`effigy system logs` is retired in v0.15",
+                "effigy container logs",
+                "CHANGELOG.md",
+            ],
         ),
         (
             &["system", "repair"],
@@ -131,48 +143,172 @@ fn retired_spellings_refuse_with_actionable_messages() {
             &["effigy run status <key>"],
         ),
         // graph
-        (&["graph"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
-        (&["graph", "--help"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
-        (&["graph", "explore", "x"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
+        (
+            &["graph"],
+            &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"],
+        ),
+        (
+            &["graph", "--help"],
+            &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"],
+        ),
+        (
+            &["graph", "explore", "x"],
+            &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"],
+        ),
         // tasks migrate
-        (&["tasks", "migrate"], &["`effigy tasks migrate` is retired"]),
+        (
+            &["tasks", "migrate"],
+            &["`effigy tasks migrate` is retired"],
+        ),
         // docs context
         (
             &["docs", "context", "release gates"],
-            &["was removed in v0.15", "docs/README.md", "effigy docs check", "CHANGELOG.md"],
+            &[
+                "was removed in v0.15",
+                "docs/README.md",
+                "effigy docs check",
+                "CHANGELOG.md",
+            ],
         ),
         // contracts validate-selection
         (
-            &["contracts", "validate-selection", "--artifact", "tmp/selected.json"],
-            &["validate-selection", "check-json --validate-selection", "--artifact", "CHANGELOG.md"],
+            &[
+                "contracts",
+                "validate-selection",
+                "--artifact",
+                "tmp/selected.json",
+            ],
+            &[
+                "validate-selection",
+                "check-json --validate-selection",
+                "--artifact",
+                "CHANGELOG.md",
+            ],
         ),
         // release retired subcommands
-        (&["release", "validate"], &["retired in v0.15", "release:metadata"]),
-        (&["release", "preflight"], &["retired in v0.15", "effigy release:preflight", "`pre-gates` stage"]),
-        (&["release", "proof"], &["retired in v0.15", "release:proof"]),
-        (&["release", "check-binary"], &["retired in v0.15", "release:check-binary"]),
-        (&["release", "verify-install"], &["retired in v0.15", "release:verify:install"]),
-        (&["release", "evidence"], &["retired in v0.15", "release receipt"]),
-        (&["release", "simulate"], &["retired", "effigy release --plan"]),
+        (
+            &["release", "validate"],
+            &["retired in v0.15", "release:metadata"],
+        ),
+        (
+            &["release", "preflight"],
+            &[
+                "retired in v0.15",
+                "effigy release:preflight",
+                "`pre-gates` stage",
+            ],
+        ),
+        (
+            &["release", "proof"],
+            &["retired in v0.15", "release:proof"],
+        ),
+        (
+            &["release", "check-binary"],
+            &["retired in v0.15", "release:check-binary"],
+        ),
+        (
+            &["release", "verify-install"],
+            &["retired in v0.15", "release:verify:install"],
+        ),
+        (
+            &["release", "evidence"],
+            &["retired in v0.15", "release receipt"],
+        ),
+        (
+            &["release", "simulate"],
+            &["retired", "effigy release --plan"],
+        ),
         // gateway repair & listener-handoff
-        (&["gateway", "repair"], &["retired in v0.15", "reclaimed automatically"]),
-        (&["gateway", "repair", "--yes"], &["retired in v0.15", "reclaimed automatically"]),
-        (&["gateway", "repair", "--owner-checkout", "/worktrees/deleted"], &["retired in v0.15", "reclaimed automatically"]),
-        (&["gateway", "repair", "--yes", "--expect-plan", "abc123"], &["retired in v0.15", "reclaimed automatically"]),
-        (&["gateway", "setup-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
-        (&["gateway", "listener-handoff-status"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
-        (&["gateway", "remove-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
+        (
+            &["gateway", "repair"],
+            &["retired in v0.15", "reclaimed automatically"],
+        ),
+        (
+            &["gateway", "repair", "--yes"],
+            &["retired in v0.15", "reclaimed automatically"],
+        ),
+        (
+            &[
+                "gateway",
+                "repair",
+                "--owner-checkout",
+                "/worktrees/deleted",
+            ],
+            &["retired in v0.15", "reclaimed automatically"],
+        ),
+        (
+            &["gateway", "repair", "--yes", "--expect-plan", "abc123"],
+            &["retired in v0.15", "reclaimed automatically"],
+        ),
+        (
+            &["gateway", "setup-listener-handoff"],
+            &["retired", "effigy gateway up", "CHANGELOG.md"],
+        ),
+        (
+            &["gateway", "listener-handoff-status"],
+            &["retired", "effigy gateway up", "CHANGELOG.md"],
+        ),
+        (
+            &["gateway", "remove-listener-handoff"],
+            &["retired", "effigy gateway up", "CHANGELOG.md"],
+        ),
         // deploy
-        (&["deploy"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
-        (&["deploy", "model"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
-        (&["deploy", "plan", "uat"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
+        (
+            &["deploy"],
+            &["`effigy deploy` was removed", "[tasks.deploy]"],
+        ),
+        (
+            &["deploy", "model"],
+            &["`effigy deploy` was removed", "[tasks.deploy]"],
+        ),
+        (
+            &["deploy", "plan", "uat"],
+            &["`effigy deploy` was removed", "[tasks.deploy]"],
+        ),
         // state stack verbs & top-level artifact
-        (&["state", "plan"], &["`effigy state plan` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
-        (&["state", "apply"], &["`effigy state apply` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
-        (&["state", "capture"], &["`effigy state capture` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
-        (&["state", "capture-set"], &["`effigy state capture-set` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
-        (&["state", "history"], &["`effigy state history` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
-        (&["artifact", "inspect", "seed.sql"], &["removed in v0.15", "effigy state artifact inspect|stage|capture", "CHANGELOG.md"]),
+        (
+            &["state", "plan"],
+            &[
+                "`effigy state plan` was removed in v0.16",
+                "docs/knowledge/deployment-data-workflows.md",
+            ],
+        ),
+        (
+            &["state", "apply"],
+            &[
+                "`effigy state apply` was removed in v0.16",
+                "docs/knowledge/deployment-data-workflows.md",
+            ],
+        ),
+        (
+            &["state", "capture"],
+            &[
+                "`effigy state capture` was removed in v0.16",
+                "docs/knowledge/deployment-data-workflows.md",
+            ],
+        ),
+        (
+            &["state", "capture-set"],
+            &[
+                "`effigy state capture-set` was removed in v0.16",
+                "docs/knowledge/deployment-data-workflows.md",
+            ],
+        ),
+        (
+            &["state", "history"],
+            &[
+                "`effigy state history` was removed in v0.16",
+                "docs/knowledge/deployment-data-workflows.md",
+            ],
+        ),
+        (
+            &["artifact", "inspect", "seed.sql"],
+            &[
+                "removed in v0.15",
+                "effigy state artifact inspect|stage|capture",
+                "CHANGELOG.md",
+            ],
+        ),
     ];
     super::assert_err_contains(cases);
 }

@@ -6,14 +6,32 @@ use crate::{
 #[test]
 fn selector_restoration_argv_parses() {
     let cases: &[(&[&str], Command)] = &[
-        (&["local", "up", "--attach"], super::task("local", &["up", "--attach"])),
-        (&["repo", "scan", "god-files"], super::task("repo", &["scan", "god-files"])),
-        (&["deliver", "release", "gates"], super::task("deliver", &["release", "gates"])),
-        (&["extend", "skill", "tasks"], super::task("extend", &["skill", "tasks"])),
-        (&["admin", "config", "get", "key"], super::task("admin", &["config", "get", "key"])),
+        (
+            &["local", "up", "--attach"],
+            super::task("local", &["up", "--attach"]),
+        ),
+        (
+            &["repo", "scan", "god-files"],
+            super::task("repo", &["scan", "god-files"]),
+        ),
+        (
+            &["deliver", "release", "gates"],
+            super::task("deliver", &["release", "gates"]),
+        ),
+        (
+            &["extend", "skill", "tasks"],
+            super::task("extend", &["skill", "tasks"]),
+        ),
+        (
+            &["admin", "config", "get", "key"],
+            super::task("admin", &["config", "get", "key"]),
+        ),
         (&["admin", "config"], super::task("admin", &["config"])),
         (&["admin/test"], super::task("admin/test", &[])),
-        (&["repo/graph", "status"], super::task("repo/graph", &["status"])),
+        (
+            &["repo/graph", "status"],
+            super::task("repo/graph", &["status"]),
+        ),
         (
             &["docs", "check", "links"],
             Command::Docs(DocsArgs {
@@ -48,7 +66,10 @@ fn selector_restoration_argv_parses() {
         (
             &["service", "extract", "redis"],
             Command::Service(ServiceArgs {
-                subcommand: ServiceSubcommand::Extract { service: "redis".into(), dir: None },
+                subcommand: ServiceSubcommand::Extract {
+                    service: "redis".into(),
+                    dir: None,
+                },
                 repo_override: None,
                 output_json: false,
             }),
@@ -57,7 +78,10 @@ fn selector_restoration_argv_parses() {
     super::assert_rows(cases);
 
     for (grouped, direct) in [
-        (&["repo", "scan", "god-files"][..], &["scan", "god-files"][..]),
+        (
+            &["repo", "scan", "god-files"][..],
+            &["scan", "god-files"][..],
+        ),
         (&["deliver", "release", "gates"], &["release", "gates"]),
         (&["local", "exec", "--json"], &["exec", "--json"]),
         (&["extend", "skill", "tasks"], &["skill", "tasks"]),

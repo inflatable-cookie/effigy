@@ -17,8 +17,14 @@ fn state_argv_parses() {
     let cases: &[(&[&str], Command)] = &[
         (
             &[
-                "state", "artifact", "inspect", "oci://ghcr.io/acme/private-data:uat",
-                "--repo", "/tmp/repo", "--farmyard-handoff", "--json",
+                "state",
+                "artifact",
+                "inspect",
+                "oci://ghcr.io/acme/private-data:uat",
+                "--repo",
+                "/tmp/repo",
+                "--farmyard-handoff",
+                "--json",
             ],
             st(
                 Sub::ArtifactInspect {
@@ -42,10 +48,18 @@ fn state_argv_parses() {
         ),
         (
             &[
-                "state", "artifact", "capture", "./dumps/uat.sql.gz",
-                "--ref", "oci://ghcr.io/acme/uat-content:2026-05-06",
-                "--kind", "uat-content-snapshot", "--environment", "uat",
-                "--farmyard-handoff", "--json",
+                "state",
+                "artifact",
+                "capture",
+                "./dumps/uat.sql.gz",
+                "--ref",
+                "oci://ghcr.io/acme/uat-content:2026-05-06",
+                "--kind",
+                "uat-content-snapshot",
+                "--environment",
+                "uat",
+                "--farmyard-handoff",
+                "--json",
             ],
             st(
                 Sub::ArtifactCapture {
@@ -61,8 +75,14 @@ fn state_argv_parses() {
             ),
         ),
         (&["state", "artifact"], Command::Help(HelpTopic::State)),
-        (&["state", "artifact", "--help"], Command::Help(HelpTopic::State)),
-        (&["state", "artifact", "inspect", "--help"], Command::Help(HelpTopic::State)),
+        (
+            &["state", "artifact", "--help"],
+            Command::Help(HelpTopic::State),
+        ),
+        (
+            &["state", "artifact", "inspect", "--help"],
+            Command::Help(HelpTopic::State),
+        ),
     ];
     super::assert_rows(cases);
 }

@@ -89,8 +89,16 @@ fn json_mode_detection_and_parsing() {
     for (command, global, expected) in [
         (Command::Version, false, false),
         (Command::Version, true, true),
-        (raw_task("tasks", &["--resolve", "catalog-a/api"], false), false, false),
-        (raw_task("tasks", &["--resolve", "catalog-a/api"], false), true, true),
+        (
+            raw_task("tasks", &["--resolve", "catalog-a/api"], false),
+            false,
+            false,
+        ),
+        (
+            raw_task("tasks", &["--resolve", "catalog-a/api"], false),
+            true,
+            true,
+        ),
         (raw_task("tasks", &["--json"], false), false, true),
         (raw_task("snapshot", &["--", "--json"], false), false, false),
         (raw_task("snapshot", &["--", "--json"], false), true, true),

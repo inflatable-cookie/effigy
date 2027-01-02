@@ -14,7 +14,10 @@ fn doctor_and_tasks_argv_parses() {
         ),
         (
             &["doctor", "--verbose"],
-            Command::Doctor(DoctorArgs { verbose: true, ..super::doctor() }),
+            Command::Doctor(DoctorArgs {
+                verbose: true,
+                ..super::doctor()
+            }),
         ),
         (
             &["doctor", "catalog_a/build", "--", "--watch"],
@@ -45,7 +48,10 @@ fn doctor_and_tasks_argv_parses() {
         ),
         (
             &["tasks", "--json"],
-            Command::Tasks(TasksArgs { output_json: true, ..TasksArgs::default() }),
+            Command::Tasks(TasksArgs {
+                output_json: true,
+                ..TasksArgs::default()
+            }),
         ),
         (
             &["tasks", "status", "catalog_a/api", "--json"],
@@ -69,10 +75,19 @@ fn doctor_and_tasks_argv_parses() {
 
 #[test]
 fn doctor_and_tasks_argv_refuses() {
-    super::assert_err_eq(&[(&["tasks", "status", "--json"], "`tasks status` requires a selector")]);
+    super::assert_err_eq(&[(
+        &["tasks", "status", "--json"],
+        "`tasks status` requires a selector",
+    )]);
     super::assert_err_contains(&[
         (&["doctor", "--all-catalogs"], &["require `--deep`"]),
-        (&["doctor", "--deep", "--catalog", "api", "--all-catalogs"], &["mutually exclusive"]),
-        (&["doctor", "build", "--deep"], &["explanation mode cannot combine"]),
+        (
+            &["doctor", "--deep", "--catalog", "api", "--all-catalogs"],
+            &["mutually exclusive"],
+        ),
+        (
+            &["doctor", "build", "--deep"],
+            &["explanation mode cannot combine"],
+        ),
     ]);
 }

@@ -17,8 +17,13 @@ fn qa_group_argv_parses() {
     let cases: &[(&[&str], Command)] = &[
         (
             &[
-                "tasks", "qa-groups", "list", "agent",
-                "--file", "config/qa-groups/2026-10-02-check.toml", "--json",
+                "tasks",
+                "qa-groups",
+                "list",
+                "agent",
+                "--file",
+                "config/qa-groups/2026-10-02-check.toml",
+                "--json",
             ],
             qa(
                 Qa::GroupsList {
@@ -32,10 +37,18 @@ fn qa_group_argv_parses() {
         ),
         (
             &[
-                "tasks", "qa-group", "run", "agent-cli",
-                "--scope", "cargo-package:effigy-cli",
-                "--scope", "path:crates/effigy-cli/src/main.rs",
-                "--plan", "--json", "--repo", "/tmp/repo",
+                "tasks",
+                "qa-group",
+                "run",
+                "agent-cli",
+                "--scope",
+                "cargo-package:effigy-cli",
+                "--scope",
+                "path:crates/effigy-cli/src/main.rs",
+                "--plan",
+                "--json",
+                "--repo",
+                "/tmp/repo",
             ],
             qa(
                 Qa::GroupRun {
@@ -53,19 +66,40 @@ fn qa_group_argv_parses() {
         ),
         (
             &["tasks", "qa-group", "status", "qa-1-2-3", "--json"],
-            qa(Qa::GroupStatus { run_id: "qa-1-2-3".into(), output_json: true }, None),
+            qa(
+                Qa::GroupStatus {
+                    run_id: "qa-1-2-3".into(),
+                    output_json: true,
+                },
+                None,
+            ),
         ),
         (
             &["tasks", "qa-group", "logs", "qa-1-2-3", "--follow"],
-            qa(Qa::GroupLogs { run_id: "qa-1-2-3".into(), follow: true }, None),
+            qa(
+                Qa::GroupLogs {
+                    run_id: "qa-1-2-3".into(),
+                    follow: true,
+                },
+                None,
+            ),
         ),
         (
             &["tasks", "qa-group", "stop", "qa-1-2-3"],
-            qa(Qa::GroupStop { run_id: "qa-1-2-3".into(), output_json: false }, None),
+            qa(
+                Qa::GroupStop {
+                    run_id: "qa-1-2-3".into(),
+                    output_json: false,
+                },
+                None,
+            ),
         ),
         (&["qa-groups"], super::task("qa-groups", &[])),
         (&["qa-group"], super::task("qa-group", &[])),
-        (&["tasks", "qa-group", "run", "--help"], Command::Help(HelpTopic::Tasks)),
+        (
+            &["tasks", "qa-group", "run", "--help"],
+            Command::Help(HelpTopic::Tasks),
+        ),
     ];
     super::assert_rows(cases);
 }
@@ -74,7 +108,13 @@ fn qa_group_argv_parses() {
 fn qa_group_argv_refuses() {
     super::assert_err_contains(&[
         (&["tasks", "qa-groups"], &["supports only `list`"]),
-        (&["tasks", "qa-group", "run", "--plan"], &["requires a group selector"]),
-        (&["tasks", "qa-group", "prune"], &["run, status, logs, and stop"]),
+        (
+            &["tasks", "qa-group", "run", "--plan"],
+            &["requires a group selector"],
+        ),
+        (
+            &["tasks", "qa-group", "prune"],
+            &["run, status, logs, and stop"],
+        ),
     ]);
 }

@@ -23,11 +23,28 @@ fn boot(
 #[test]
 fn bootstrap_argv_parses() {
     let cases: &[(&[&str], Command)] = &[
-        (&["bootstrap", "--ephemeral"], boot(None, false, true, false, false)),
-        (&["bootstrap", "--ephemeral", "--plan"], boot(None, false, true, true, false)),
         (
-            &["bootstrap", "https://example.com/app.git", "--seed", "--ephemeral"],
-            boot(Some("https://example.com/app.git"), true, true, false, false),
+            &["bootstrap", "--ephemeral"],
+            boot(None, false, true, false, false),
+        ),
+        (
+            &["bootstrap", "--ephemeral", "--plan"],
+            boot(None, false, true, true, false),
+        ),
+        (
+            &[
+                "bootstrap",
+                "https://example.com/app.git",
+                "--seed",
+                "--ephemeral",
+            ],
+            boot(
+                Some("https://example.com/app.git"),
+                true,
+                true,
+                false,
+                false,
+            ),
         ),
     ];
     super::assert_rows(cases);

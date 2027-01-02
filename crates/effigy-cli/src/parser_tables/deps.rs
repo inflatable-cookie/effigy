@@ -21,11 +21,71 @@ fn deps_argv_parses() {
     let cases: &[(&[&str], Command)] = &[
         (&["deps"], status_none.clone()),
         (&["deps", "status"], status_none),
-        (&["deps", "status", "cargo", "--repo", "/tmp/consumer", "--json"], deps(Sub::Status { manager: Some(Mgr::Cargo) }, Some("/tmp/consumer"), true)),
-        (&["deps", "link", "cargo", "../signal", "--dry-run"], deps(Sub::Link { manager: Mgr::Cargo, library_path: "../signal".into(), dry_run: true }, None, false)),
-        (&["deps", "unlink", "bun", "../poodle"], deps(Sub::Unlink { manager: Mgr::Bun, library_path: "../poodle".into(), dry_run: false }, None, false)),
-        (&["deps", "pin", "bun", "../poodle", "--dry-run"], deps(Sub::Pin { manager: Mgr::Bun, library_path: "../poodle".into(), dry_run: true }, None, false)),
-        (&["deps", "unpin", "cargo", "../poodle"], deps(Sub::Unpin { manager: Mgr::Cargo, library_path: "../poodle".into(), dry_run: false }, None, false)),
+        (
+            &[
+                "deps",
+                "status",
+                "cargo",
+                "--repo",
+                "/tmp/consumer",
+                "--json",
+            ],
+            deps(
+                Sub::Status {
+                    manager: Some(Mgr::Cargo),
+                },
+                Some("/tmp/consumer"),
+                true,
+            ),
+        ),
+        (
+            &["deps", "link", "cargo", "../signal", "--dry-run"],
+            deps(
+                Sub::Link {
+                    manager: Mgr::Cargo,
+                    library_path: "../signal".into(),
+                    dry_run: true,
+                },
+                None,
+                false,
+            ),
+        ),
+        (
+            &["deps", "unlink", "bun", "../poodle"],
+            deps(
+                Sub::Unlink {
+                    manager: Mgr::Bun,
+                    library_path: "../poodle".into(),
+                    dry_run: false,
+                },
+                None,
+                false,
+            ),
+        ),
+        (
+            &["deps", "pin", "bun", "../poodle", "--dry-run"],
+            deps(
+                Sub::Pin {
+                    manager: Mgr::Bun,
+                    library_path: "../poodle".into(),
+                    dry_run: true,
+                },
+                None,
+                false,
+            ),
+        ),
+        (
+            &["deps", "unpin", "cargo", "../poodle"],
+            deps(
+                Sub::Unpin {
+                    manager: Mgr::Cargo,
+                    library_path: "../poodle".into(),
+                    dry_run: false,
+                },
+                None,
+                false,
+            ),
+        ),
     ];
     super::assert_rows(cases);
 
@@ -38,13 +98,26 @@ fn deps_argv_parses() {
         },
     )
     .unwrap();
-    assert_eq!(applied, deps(Sub::Status { manager: None }, Some("/tmp/global-consumer"), true));
+    assert_eq!(
+        applied,
+        deps(
+            Sub::Status { manager: None },
+            Some("/tmp/global-consumer"),
+            true
+        )
+    );
 }
 
 #[test]
 fn deps_argv_refuses() {
     super::assert_err_contains(&[
-        (&["deps", "link", "npm", "../library"], &["expected `cargo` or `bun`"]),
-        (&["deps", "status", "--dry-run"], &["accepted only by dependency mutation commands"]),
+        (
+            &["deps", "link", "npm", "../library"],
+            &["expected `cargo` or `bun`"],
+        ),
+        (
+            &["deps", "status", "--dry-run"],
+            &["accepted only by dependency mutation commands"],
+        ),
     ]);
 }

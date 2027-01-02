@@ -51,7 +51,16 @@ fn docs_and_contracts_argv_parses() {
     let repo = Some(PathBuf::from("/tmp/repo"));
     let cases: &[(&[&str], Command)] = &[
         (
-            &["docs", "check", "links", "--repo", "/tmp/repo", "README.md", "docs/guides/README.md", "--json"],
+            &[
+                "docs",
+                "check",
+                "links",
+                "--repo",
+                "/tmp/repo",
+                "README.md",
+                "docs/guides/README.md",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::Links),
                 paths: vec!["README.md".into(), "docs/guides/README.md".into()],
@@ -62,10 +71,22 @@ fn docs_and_contracts_argv_parses() {
         ),
         (
             &[
-                "docs", "check", "json-examples", "--repo", "/tmp/repo",
-                "--file", "docs/guides/examples.md", "--section", "Examples",
-                "--min-blocks", "3", "--require", "\"schema\": \"example\"",
-                "--require-block", "2:\"cache_state\": \"miss\"", "--json",
+                "docs",
+                "check",
+                "json-examples",
+                "--repo",
+                "/tmp/repo",
+                "--file",
+                "docs/guides/examples.md",
+                "--section",
+                "Examples",
+                "--min-blocks",
+                "3",
+                "--require",
+                "\"schema\": \"example\"",
+                "--require-block",
+                "2:\"cache_state\": \"miss\"",
+                "--json",
             ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::JsonExamples),
@@ -83,7 +104,18 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "index", "--policy-index", "vision", "--dir", "docs/notes", "--index", "docs/notes/README.md", "--json"],
+            &[
+                "docs",
+                "check",
+                "index",
+                "--policy-index",
+                "vision",
+                "--dir",
+                "docs/notes",
+                "--index",
+                "docs/notes/README.md",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::Index),
                 policy_index: Some("vision".into()),
@@ -94,7 +126,16 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "next-action", "--repo", "/tmp/repo", "--policy", "vision", "--json"],
+            &[
+                "docs",
+                "check",
+                "next-action",
+                "--repo",
+                "/tmp/repo",
+                "--policy",
+                "vision",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::NextAction),
                 policy_name: Some("vision".into()),
@@ -104,7 +145,18 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "forbidden", "--repo", "/tmp/repo", "AGENTS.md", "docs/README.md", "--forbid", "--repo .", "--json"],
+            &[
+                "docs",
+                "check",
+                "forbidden",
+                "--repo",
+                "/tmp/repo",
+                "AGENTS.md",
+                "docs/README.md",
+                "--forbid",
+                "--repo .",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::Forbidden),
                 paths: vec!["AGENTS.md".into(), "docs/README.md".into()],
@@ -115,7 +167,17 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "headings", "--repo", "/tmp/repo", "docs/guides/024-ci-and-automation-recipes.md", "--require-heading", "## Vision Alignment", "--json"],
+            &[
+                "docs",
+                "check",
+                "headings",
+                "--repo",
+                "/tmp/repo",
+                "docs/guides/024-ci-and-automation-recipes.md",
+                "--require-heading",
+                "## Vision Alignment",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::Headings),
                 paths: vec!["docs/guides/024-ci-and-automation-recipes.md".into()],
@@ -126,7 +188,16 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "paths", "--repo", "/tmp/repo", "README.md", "docs/README.md", "--json"],
+            &[
+                "docs",
+                "check",
+                "paths",
+                "--repo",
+                "/tmp/repo",
+                "README.md",
+                "docs/README.md",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::Paths),
                 paths: vec!["README.md".into(), "docs/README.md".into()],
@@ -136,7 +207,16 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "check", "workflow-paths", "--repo", "/tmp/repo", "--dir", "docs/guides", "--json"],
+            &[
+                "docs",
+                "check",
+                "workflow-paths",
+                "--repo",
+                "/tmp/repo",
+                "--dir",
+                "docs/guides",
+                "--json",
+            ],
             check(CheckShape {
                 kind: Some(DocsCheckKind::WorkflowPaths),
                 dir: Some("docs/guides".into()),
@@ -146,7 +226,14 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["docs", "add-log-index", "--repo", "/tmp/repo", "docs/notes/2026-03/02-160000-my-log.md", "--json"],
+            &[
+                "docs",
+                "add-log-index",
+                "--repo",
+                "/tmp/repo",
+                "docs/notes/2026-03/02-160000-my-log.md",
+                "--json",
+            ],
             Command::Docs(DocsArgs {
                 subcommand: DocsSubcommand::AddLogIndex {
                     log_path: "docs/notes/2026-03/02-160000-my-log.md".into(),
@@ -165,7 +252,18 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["contracts", "check-json", "--repo", "/tmp/repo", "--contract", "docs/knowledge/contracts/selection.json", "--validate-selection", "--artifact", "tmp/selected.json", "--json"],
+            &[
+                "contracts",
+                "check-json",
+                "--repo",
+                "/tmp/repo",
+                "--contract",
+                "docs/knowledge/contracts/selection.json",
+                "--validate-selection",
+                "--artifact",
+                "tmp/selected.json",
+                "--json",
+            ],
             Command::Contracts(ContractsArgs {
                 subcommand: ContractsSubcommand::CheckJson {
                     index_path: None,
@@ -180,7 +278,18 @@ fn docs_and_contracts_argv_parses() {
             }),
         ),
         (
-            &["contracts", "check-json", "--repo", "/tmp/repo", "--index", "docs/knowledge/contracts/index.json", "--changed-only", "origin/main", "--print-selected=json", "--json"],
+            &[
+                "contracts",
+                "check-json",
+                "--repo",
+                "/tmp/repo",
+                "--index",
+                "docs/knowledge/contracts/index.json",
+                "--changed-only",
+                "origin/main",
+                "--print-selected=json",
+                "--json",
+            ],
             Command::Contracts(ContractsArgs {
                 subcommand: ContractsSubcommand::CheckJson {
                     index_path: Some("docs/knowledge/contracts/index.json".into()),
