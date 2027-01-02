@@ -125,12 +125,7 @@ pub(crate) fn wait_for_verified_https(
                 "verified HTTPS request to {hostname} never reached the wanted response inside the \
                  listener readiness budget: last probe stderr {:?}, last response {:?}; gateway={}",
                 probe.stderr,
-                probe
-                    .stdout
-                    .lines()
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                probe.stdout.lines().take(6).collect::<Vec<_>>().join("\n"),
                 gateway_diagnostics(ca)
             );
         }
@@ -633,6 +628,7 @@ fn respond_upstream(mut stream: TcpStream, body: &str) {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct HostEffectSentinels {
     pub(crate) env_path: OsString,
     pub(crate) log: PathBuf,
@@ -641,6 +637,12 @@ pub(crate) struct HostEffectSentinels {
 }
 
 impl HostEffectSentinels {
+    pub(crate) fn bin_dir(&self) -> PathBuf {
+        std::env::split_paths(&self.env_path)
+            .next()
+            .expect("sentinel PATH directory")
+    }
+
     pub(crate) fn new(parent: &Path) -> Self {
         let path = parent.join("sentinel-bin");
         fs::create_dir(&path).expect("sentinel command directory");
@@ -724,17 +726,17 @@ pub(crate) fn fingerprint(root: &Path) -> Vec<(String, Vec<u8>)> {
     entries
 }
 
-pub(crate) struct GatewayCleanup<'a> {
-    effects: &'a HostEffectSentinels,
-    foreign_ca_root: &'a Path,
+pub(crate) struct GatewayCleanup {
+    effects: HostEffectSentinels,
+    foreign_ca_root: PathBuf,
     roots: Vec<PathBuf>,
 }
 
-impl<'a> GatewayCleanup<'a> {
-    pub(crate) fn new(effects: &'a HostEffectSentinels, foreign_ca_root: &'a Path) -> Self {
+impl GatewayCleanup {
+    pub(crate) fn new(effects: &HostEffectSentinels, foreign_ca_root: &Path) -> Self {
         Self {
-            effects,
-            foreign_ca_root,
+            effects: effects.clone(),
+            foreign_ca_root: foreign_ca_root.to_path_buf(),
             roots: Vec::new(),
         }
     }
@@ -750,36 +752,28 @@ impl<'a> GatewayCleanup<'a> {
     }
 }
 
-impl Drop for GatewayCleanup<'_> {
+impl Drop for GatewayCleanup {
     fn drop(&mut self) {
         for root in &self.roots {
-            let _ = run_gateway(root, "down", self.effects, Some(self.foreign_ca_root), &[]);
+            let _ = run_gateway(
+                root,
+                "down",
+                &self.effects,
+                Some(&self.foreign_ca_root),
+                &[],
+            );
         }
     }
 }
 
 /// Starts the disposable private HTTPS gateway shared by managed listener
-/// proofs and returns its state root and OS-assigned HTTPS address.
-pub(crate) fn start_managed_listener_gateway(
-    fixture: &Path,
-    effects: &HostEffectSentinels,
-    foreign_ca: &Path,
-    gateway_cleanup: &mut GatewayCleanup<'_>,
-) -> (PathBuf, SocketAddr) {
-    let (private_gateway, https_address, _) =
-        start_managed_listener_gateway_addresses(fixture, effects, foreign_ca, gateway_cleanup);
-    (private_gateway, https_address)
-}
-
-/// The same private gateway including the plain-HTTP proxy address. That
-/// listener serves the daemon's own `/_effigy/routes` view, which is the
-/// publication the daemon has actually consumed - the fact a proof needs when
-/// the store (written first) is not enough evidence that the proxy serves it.
+/// proofs and returns its state root, OS-assigned HTTPS address, and plain-HTTP
+/// proxy address (which serves `/_effigy/routes`).
 pub(crate) fn start_managed_listener_gateway_addresses(
     fixture: &Path,
     effects: &HostEffectSentinels,
     foreign_ca: &Path,
-    gateway_cleanup: &mut GatewayCleanup<'_>,
+    gateway_cleanup: &mut GatewayCleanup,
 ) -> (PathBuf, SocketAddr, SocketAddr) {
     let private_gateway = private_root(fixture, "listener-gw");
     let tls = run_gateway(
@@ -820,7 +814,7 @@ pub(crate) fn start_plain_environment_gateway(
     fixture: &Path,
     effects: &HostEffectSentinels,
     foreign_ca: &Path,
-    gateway_cleanup: &mut GatewayCleanup<'_>,
+    gateway_cleanup: &mut GatewayCleanup,
     scope: &str,
 ) -> PathBuf {
     let private_gateway = private_root(fixture, "plain-gw");
@@ -902,7 +896,7 @@ pub(crate) fn private_gateway_daemon_pid(root: &Path) -> u32 {
 /// exact daemon it recorded exited. The gateway is untracked afterwards so the
 /// shared cleanup does not race a second `down` (effigy#493).
 pub(crate) fn stop_private_gateway(
-    gateway_cleanup: &mut GatewayCleanup<'_>,
+    gateway_cleanup: &mut GatewayCleanup,
     effects: &HostEffectSentinels,
     foreign_ca: &Path,
     root: &Path,

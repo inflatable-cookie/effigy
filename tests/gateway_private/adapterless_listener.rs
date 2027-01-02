@@ -160,78 +160,31 @@ pub(super) fn listener_declaration(domain: &str, bind: &str, timeout_secs: u64) 
     )
 }
 
-/// The fixture's own cleanup for one checkout: a private home, the fake
-/// backend, the effect sentinels and the disposable gateway root.
-fn adapterless_cleanup(
-    effects: &HostEffectSentinels,
-    private_gateway: &Path,
-    foreign_ca: &Path,
-    home: &Path,
-    checkout: &Path,
-    docker_log: &Path,
-) -> ManagedContainerCleanup {
-    fs::create_dir_all(home).expect("fixture home");
-    ManagedContainerCleanup::new(
-        vec![checkout.to_path_buf()],
-        home.to_path_buf(),
-        private_gateway.to_path_buf(),
-        foreign_ca,
-        effects,
-        docker_log.to_path_buf(),
-    )
-}
-
-/// Fixture scaffolding shared by these proofs: the fake Docker backend, the
-/// foreign CA sentinel and the disposable private gateway. The caller owns the
-/// `GatewayCleanup`, so the gateway is stopped even when a proof panics.
+/// Fixture scaffolding shared by these proofs: the shared private gateway
+/// stand plus the watchdog that stops recorded generations if this process is
+/// killed.
 pub(super) struct AdapterlessSetup {
-    pub(super) fixture: effigy_test_support::Fixture,
-    foreign_ca: PathBuf,
-    pub(super) private_gateway: PathBuf,
-    https_address: SocketAddr,
-    /// The daemon's plain-HTTP proxy, whose `/_effigy/routes` view is the
-    /// publication it has actually applied.
-    proxy_address: SocketAddr,
-    ca_path: PathBuf,
-    docker_log: PathBuf,
+    pub(super) stand: GatewayFixture,
     /// Stops the fixture's recorded generations if this process is killed.
     watchdog: std::process::Child,
 }
 
 impl AdapterlessSetup {
-    pub(super) fn start(
-        fixture: effigy_test_support::Fixture,
-        effects: &HostEffectSentinels,
-        foreign_ca: &Path,
-        gateway_cleanup: &mut GatewayCleanup<'_>,
-    ) -> Self {
-        let docker_dir = std::env::split_paths(&effects.env_path)
-            .next()
-            .expect("sentinel PATH directory");
-        let docker_log = fixture.path().join("docker-fixture.log");
-        write_fake_docker(&docker_dir.join("docker"));
-        let (private_gateway, https_address, proxy_address) =
-            start_managed_listener_gateway_addresses(
-                fixture.path(),
-                effects,
-                foreign_ca,
-                gateway_cleanup,
-            );
-        let ca_path = private_gateway.join("ca/rootCA.pem");
-        let status = private_gateway_status(&private_gateway).expect("private host control");
+    pub(super) fn new() -> Self {
+        let stand = GatewayFixture::with_gateway();
+        let status = private_gateway_status(&stand.gateway).expect("private host control");
         let identity = read_live_process_identity(status.pid).expect("owned private host");
-        fixture_sweep::record_process(&private_gateway, &identity);
-        let watchdog = fixture_sweep::spawn_watchdog(fixture.path());
-        Self {
-            fixture,
-            foreign_ca: foreign_ca.to_path_buf(),
-            private_gateway,
-            https_address,
-            proxy_address,
-            ca_path,
-            docker_log,
-            watchdog,
-        }
+        fixture_sweep::record_process(&stand.gateway, &identity);
+        let watchdog = fixture_sweep::spawn_watchdog(stand.path());
+        Self { stand, watchdog }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.stand.path()
+    }
+
+    pub(super) fn private_gateway(&self) -> &Path {
+        &self.stand.gateway
     }
 
     /// The gateway daemon has consumed this listener's publication and serves
@@ -246,10 +199,10 @@ impl AdapterlessSetup {
     }
 
     fn verified_https_within(&self, domain: &str, path: &str, deadline: Instant) -> String {
-        wait_for_gateway_route(self.proxy_address, domain, None, deadline);
+        wait_for_gateway_route(self.stand.proxy_addr(), domain, None, deadline);
         wait_for_verified_https(
-            self.https_address,
-            &self.ca_path,
+            self.stand.https_addr(),
+            &self.stand.ca_path(),
             domain,
             path,
             deadline,
@@ -258,30 +211,21 @@ impl AdapterlessSetup {
         )
     }
 
-    pub(super) fn cleanup(
-        &self,
-        effects: &HostEffectSentinels,
-        checkout: &Path,
-        profile: &str,
-    ) -> ManagedContainerCleanup {
-        adapterless_cleanup(
-            effects,
-            &self.private_gateway,
-            &self.foreign_ca,
-            &self.fixture.path().join(format!("home-{profile}")),
-            checkout,
-            &self.docker_log,
-        )
+    pub(super) fn cleanup(&self, checkout: &Path, profile: &str) -> ManagedContainerCleanup {
+        let home = self.stand.path().join(format!("home-{profile}"));
+        fs::create_dir_all(&home).expect("fixture home");
+        self.stand
+            .container_cleanup_with_home(vec![checkout.to_path_buf()], home)
     }
 }
 
-/// The fixture directory goes away when this struct's `fixture` field drops,
-/// which is after this `Drop`. Stopping the daemon while its private root still
-/// exists is what keeps a suite sweep from finding an orphaned gateway; the
-/// caller's `GatewayCleanup` covers the panic path and stops the same daemon.
-/// Recorded generations are signalled first, by identity, so a failed or
-/// unwinding proof cannot leave its plain server running. The watchdog covers
-/// the case where this `Drop` never runs at all.
+/// The fixture directory goes away when `self.stand.fixture` drops, which is
+/// after this `Drop`. Stopping the daemon while its private root still exists
+/// is what keeps a suite sweep from finding an orphaned gateway; `self.stand`'s
+/// `GatewayCleanup` also covers the panic path. Recorded generations are
+/// signalled first, by identity, so a failed or unwinding proof cannot leave
+/// its plain server running. The watchdog covers the case where this `Drop`
+/// never runs at all.
 impl Drop for AdapterlessSetup {
     fn drop(&mut self) {
         let status = Command::new(EFFIGY)
@@ -289,12 +233,13 @@ impl Drop for AdapterlessSetup {
                 "gateway",
                 "down",
                 "--private-state-root",
-                self.private_gateway
+                self.stand
+                    .gateway
                     .to_str()
                     .expect("UTF-8 private gateway root"),
                 "--json",
             ])
-            .env("HOME", &self.private_gateway)
+            .env("HOME", &self.stand.gateway)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -302,8 +247,9 @@ impl Drop for AdapterlessSetup {
         if let Err(error) = status {
             eprintln!("adapterless fixture could not stop its private gateway: {error}");
         }
+        self.stand.gateway_cleanup.untrack(&self.stand.gateway);
         // The recorded identity covers a failed control-socket shutdown.
-        fixture_sweep::terminate_root(self.fixture.path());
+        fixture_sweep::terminate_root(self.stand.path());
         // Nothing is left for the watchdog to guard once the sweeps have run.
         let _ = self.watchdog.kill();
         let _ = self.watchdog.wait();
@@ -326,12 +272,7 @@ http.server.test(HandlerClass=http.server.SimpleHTTPRequestHandler, ServerClass=
 /// `down`.
 #[test]
 fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restarts() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-plain";
     let domain = "adapterless-plain.host.test";
     let manifest = format!(
@@ -339,9 +280,9 @@ fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restart
         toml_quote(LISTENER_NAME),
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
     fs::write(checkout.join("directory-server.py"), DIRECTORY_SERVER).expect("directory server");
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     let log_path = listener_log_path(&checkout, profile, LISTENER_NAME);
 
@@ -365,7 +306,7 @@ fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restart
     assert_ne!(address.port(), 0, "a :0 bind receives a concrete port");
     wait_for_file_contains(&log_path, "is ready at", Duration::from_secs(10));
 
-    let routes_path = setup.private_gateway.to_path_buf();
+    let routes_path = setup.private_gateway().to_path_buf();
     let route_owner = state["route_owner"]
         .as_object()
         .expect("a ready listener owns its route");
@@ -443,18 +384,12 @@ fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restart
 /// answered and the exit code (effigy#358).
 #[test]
 fn managed_host_adapterless_listener_bound_elsewhere_waits_until_the_child_exits() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-elsewhere";
     let domain = "adapterless-elsewhere.host.test";
-    let elsewhere =
-        fixture_listener_address(&format!("adapterless:{}", setup.fixture.path().display()))
-            .parse::<SocketAddr>()
-            .expect("fixture listener address");
+    let elsewhere = fixture_listener_address(&format!("adapterless:{}", setup.path().display()))
+        .parse::<SocketAddr>()
+        .expect("fixture listener address");
     // It serves the other address for longer than the declared readiness
     // budget (1s), then exits 4: the child's own exit is the failure signal.
     let bound_elsewhere = "import os, socket, time\ns = socket.socket()\ns.bind((\"0.0.0.0\", int(os.environ[\"OTHER_PORT\"])))\ns.listen(1)\ntime.sleep(2)\nraise SystemExit(4)";
@@ -465,8 +400,8 @@ fn managed_host_adapterless_listener_bound_elsewhere_waits_until_the_child_exits
         toml_quote(&elsewhere.port().to_string()),
         listener_declaration(domain, "127.0.0.1:0", 1)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
+    let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
 
     let failed = run_container_cli(&checkout, &cleanup, &["up", "--detach", "--json"]);
@@ -509,7 +444,7 @@ fn managed_host_adapterless_listener_bound_elsewhere_waits_until_the_child_exits
         "the failure names the child's exit, not a deadline: {diagnostic}"
     );
     assert!(
-        RouteTable::load(&setup.private_gateway.to_path_buf())
+        RouteTable::load(setup.private_gateway())
             .expect("routes after a failed generation")
             .lookup(domain)
             .is_none(),
@@ -548,12 +483,7 @@ pub(super) fn plain_server(body: &str) -> String {
 /// the reserved port is replaced again and again. The route stays served.
 #[test]
 fn managed_host_listener_watch_mode_respawn_keeps_the_route_served() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-watch";
     let domain = "adapterless-watch.host.test";
     let manifest = format!(
@@ -561,7 +491,7 @@ fn managed_host_listener_watch_mode_respawn_keeps_the_route_served() {
         toml_quote(LISTENER_NAME),
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
     fs::write(checkout.join("directory-server.py"), DIRECTORY_SERVER).expect("directory server");
     fs::write(
         checkout.join("watch.py"),
@@ -580,9 +510,9 @@ while True:
 "#,
     )
     .expect("controlled watch-mode server");
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.to_path_buf();
+    let routes_path = setup.private_gateway().to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -644,12 +574,7 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-outages";
     let domain = "adapterless-outages.host.test";
     let manifest = format!(
@@ -657,7 +582,7 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
         toml_quote(LISTENER_NAME),
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
     let control = TcpListener::bind("127.0.0.1:0").expect("outage control listener");
     let control_address = control.local_addr().unwrap();
     fs::write(
@@ -670,10 +595,10 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
         ),
     )
     .expect("fixture server script");
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     let log_path = listener_log_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.to_path_buf();
+    let routes_path = setup.private_gateway().to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -794,10 +719,10 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
     // 3. Failed republication and retry recovery while the port keeps answering.
     #[cfg(unix)]
     let original_permissions = {
-        let original = fs::metadata(&setup.private_gateway)
+        let original = fs::metadata(setup.private_gateway())
             .expect("the private root's metadata")
             .permissions();
-        fs::set_permissions(&setup.private_gateway, fs::Permissions::from_mode(0o755))
+        fs::set_permissions(setup.private_gateway(), fs::Permissions::from_mode(0o755))
             .expect("widen the private root for the failed publication");
         original
     };
@@ -828,7 +753,7 @@ fn managed_host_listener_survives_outages_and_retries_republication() {
         );
         // Restoring the root is the only change: the still-answering port
         // triggers a retry on the next probe with no further outage.
-        fs::set_permissions(&setup.private_gateway, original_permissions)
+        fs::set_permissions(setup.private_gateway(), original_permissions)
             .expect("restore the private root");
     }
 

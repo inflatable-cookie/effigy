@@ -904,8 +904,9 @@ fn write_cargo_link_consumer(
         "[tasks.health]\nrun = \"sh -lc 'exit 0'\"\n",
     )
     .expect("write manifest");
-    let lockfile = Command::new("cargo")
-        .env("CARGO_HOME", cargo_home)
+    let mut lockfile_cmd = Command::new("cargo");
+    effigy_test_support::cargo::isolate_command(&mut lockfile_cmd, cargo_home);
+    let lockfile = lockfile_cmd
         .args([
             "generate-lockfile",
             "--manifest-path",
@@ -926,12 +927,13 @@ fn link_cargo_library(
     library: &std::path::Path,
     cargo_home: &std::path::Path,
 ) {
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    effigy_test_support::cargo::isolate_command(&mut command, cargo_home);
+    let output = command
         .arg("--repo")
         .arg(consumer)
         .args(["deps", "link", "cargo"])
         .arg(library)
-        .env("CARGO_HOME", cargo_home)
         .output_owned()
         .expect("run deps link");
     assert!(output.status.success(), "deps link failed: {output:?}");
@@ -963,13 +965,14 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
     );
     let doctor = |args: &[&str]| {
         let _ = fs::remove_file(&pids);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        effigy_test_support::cargo::isolate_command(&mut command, &cargo_home);
         timed_out_doctor_leaves_no_child(
             &pids,
-            Command::new(env!("CARGO_BIN_EXE_effigy"))
+            command
                 .args(args)
                 .arg("--repo")
                 .arg(&consumer)
-                .env("CARGO_HOME", &cargo_home)
                 .env("PATH", path_with(&bin)),
         )
     };
@@ -1598,14 +1601,19 @@ fn release_verify_install_repo_task_proves_a_tagged_install() {
     // is a local `file://` remote, so nothing leaves this machine, but offline
     // mode refuses even that fetch and would fail the proof for the wrong
     // reason.
-    let output = Command::new("sh")
+    let mut command = Command::new("sh");
+    // Keep cargo's git checkout and install cache inside this fixture and
+    // clear any outer build variables.
+    effigy_test_support::cargo::isolate_command(
+        &mut command,
+        &effigy_test_support::cargo::fixture_cargo_home(&root),
+    );
+    let output = command
         .arg(&script)
         .args(["verify-install", "--tag", "v0.1.0", "--repo-url", &repo_url])
         .current_dir(&root)
         .env("NO_COLOR", "1")
         .env_remove("CARGO_NET_OFFLINE")
-        // Keep cargo's git checkout and install cache inside this fixture.
-        .env("CARGO_HOME", root.join("cargo-home"))
         .output_owned()
         .expect("run the release:verify:install script");
 

@@ -1,8 +1,8 @@
 use crate::runner::tests::prelude::harness::EnvGuard;
 use crate::runner::tests::prelude::{
     assert_builtin_test_non_zero, assert_invocation_error_contains, assert_output_contains_all, fs,
-    lock_test, parse_json_output_with_schema, plain_cargo_route, run_builtin_err, run_builtin_ok,
-    temp_workspace, write_executable,
+    isolated_cargo_route, lock_test, parse_json_output_with_schema, run_builtin_err,
+    run_builtin_ok, temp_workspace, write_executable,
 };
 use std::path::Path;
 use std::path::PathBuf;
@@ -80,8 +80,8 @@ fn assert_plan_arguments(command: &str, expected: &str) {
 #[test]
 fn run_manifest_task_builtin_test_plan_package_scope_narrows_cargo_command() {
     let _guard = lock_test();
-    let _route = plain_cargo_route();
     let root = temp_workspace("builtin-test-package-scope-plan-narrows");
+    let _route = isolated_cargo_route(&root);
     write_two_package_cargo_workspace(&root);
 
     let command = plan_command_at(
@@ -105,8 +105,8 @@ fn run_manifest_task_builtin_test_plan_package_scope_narrows_cargo_command() {
 #[test]
 fn run_manifest_task_builtin_test_plan_package_scope_ignores_selectors_after_runner_separator() {
     let _guard = lock_test();
-    let _route = plain_cargo_route();
     let root = temp_workspace("builtin-test-package-scope-runner-separator");
+    let _route = isolated_cargo_route(&root);
     write_two_package_cargo_workspace(&root);
 
     // A second `--` survives into the passthrough and becomes the runner's
@@ -152,8 +152,8 @@ fn run_manifest_task_builtin_test_plan_package_scope_ignores_selectors_after_run
 #[test]
 fn run_manifest_task_builtin_test_plan_package_scope_rejects_workspace_plus_package() {
     let _guard = lock_test();
-    let _route = plain_cargo_route();
     let root = temp_workspace("builtin-test-package-scope-rejects-ambiguous");
+    let _route = isolated_cargo_route(&root);
     write_two_package_cargo_workspace(&root);
 
     let recovery = run_builtin_ok(
@@ -199,8 +199,8 @@ fn run_manifest_task_builtin_test_plan_package_scope_rejects_workspace_plus_pack
 #[test]
 fn run_manifest_task_builtin_test_package_scope_execution_omits_unrelated_failing_package() {
     let _guard = lock_test();
-    let _route = plain_cargo_route();
     let root = temp_workspace("builtin-test-package-scope-execution");
+    let _route = isolated_cargo_route(&root);
     write_two_package_cargo_workspace(&root);
 
     let out = run_builtin_ok(root.to_path_buf(), "test", &["-p", "scope-good"]);
@@ -240,8 +240,8 @@ fn run_manifest_task_builtin_test_package_scope_execution_omits_unrelated_failin
 #[test]
 fn run_manifest_task_builtin_test_package_scope_execution_cargo_test_fallback() {
     let _guard = lock_test();
-    let _route = plain_cargo_route();
     let root = temp_workspace("builtin-test-package-scope-cargo-fallback");
+    let _route = isolated_cargo_route(&root);
     write_two_package_cargo_workspace(&root);
 
     let Some(cargo_path) = locate_cargo() else {

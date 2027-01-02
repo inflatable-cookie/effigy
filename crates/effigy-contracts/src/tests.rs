@@ -960,3 +960,29 @@ fn json_contract_home_isolation_is_explicit_and_typed() {
     row["isolated_home"] = json!("true");
     assert!(super::load_active_contract_rows(&json!({"schemas":[row]})).is_err());
 }
+
+#[test]
+fn deps_contract_fixture_isolates_cargo_home_and_outer_build_env() {
+    let repo = tempfile::tempdir().expect("repo");
+    let mut fixtures = super::ContractFixtures::new(repo.path());
+    let (consumer, _library) =
+        super::create_deps_contract_fixtures(&mut fixtures).expect("deps contract fixtures");
+    let fixture_root = consumer.parent().expect("fixture root");
+    let expected_cargo_home = effigy_test_support::cargo::fixture_cargo_home(fixture_root);
+
+    assert_eq!(
+        fixtures.row_env.get("CARGO_HOME").map(String::as_str),
+        Some(expected_cargo_home.to_string_lossy().as_ref()),
+        "contract rows must run under the fixture's private CARGO_HOME"
+    );
+    for key in effigy_test_support::cargo::OUTER_BUILD_ENV_VARS {
+        assert!(
+            fixtures.row_env_remove.iter().any(|entry| entry == key),
+            "contract rows must clear inherited {key}"
+        );
+    }
+    assert!(
+        expected_cargo_home.join("git/db").is_dir(),
+        "cargo generate-lockfile must populate the fixture's private git/db, not ~/.cargo/git/db"
+    );
+}

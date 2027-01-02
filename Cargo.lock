@@ -1084,6 +1084,7 @@ dependencies = [
  "effigy-cli",
  "effigy-json-schema",
  "effigy-manifest",
+ "effigy-test-support",
  "effigy-ui",
  "serde_json",
  "tempfile",
@@ -1113,6 +1114,7 @@ name = "effigy-deps"
 version = "0.21.0"
 dependencies = [
  "effigy-core",
+ "effigy-test-support",
  "fs2",
  "globset",
  "jsonc-parser",

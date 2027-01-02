@@ -6,8 +6,15 @@
 //! and restores each value it replaced on drop. Tests that need the lock
 //! without setting anything ([`lock`]) serialize against them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+fn apply_value(key: &str, value: Option<&OsStr>) {
+    match value {
+        Some(value) => std::env::set_var(key, value),
+        None => std::env::remove_var(key),
+    }
+}
 
 fn process_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -39,15 +46,33 @@ impl ScopedEnv {
         Self::set_many(&[(key, value.as_ref().to_os_string())])
     }
 
+    /// Set or clear several variables under one lock acquisition.
+    pub fn set_optional(values: &[(&str, Option<String>)]) -> Self {
+        Self::apply(values.iter().map(|(key, value)| {
+            (
+                *key,
+                value.as_ref().map(|value| OsString::from(value.as_str())),
+            )
+        }))
+    }
+
     /// Set several variables under one lock acquisition.
     pub fn set_many(values: &[(&str, OsString)]) -> Self {
+        Self::apply(
+            values
+                .iter()
+                .map(|(key, value)| (*key, Some(value.clone()))),
+        )
+    }
+
+    fn apply<'a>(values: impl IntoIterator<Item = (&'a str, Option<OsString>)>) -> Self {
         let guard = lock();
         let previous = values
-            .iter()
+            .into_iter()
             .map(|(key, value)| {
-                let key = (*key).to_owned();
+                let key = key.to_owned();
                 let previous = std::env::var_os(&key);
-                std::env::set_var(&key, value);
+                apply_value(&key, value.as_deref());
                 (key, previous)
             })
             .collect();
@@ -61,10 +86,7 @@ impl ScopedEnv {
 impl Drop for ScopedEnv {
     fn drop(&mut self) {
         for (key, previous) in self.previous.drain(..).rev() {
-            match previous {
-                Some(value) => std::env::set_var(&key, value),
-                None => std::env::remove_var(&key),
-            }
+            apply_value(&key, previous.as_deref());
         }
     }
 }

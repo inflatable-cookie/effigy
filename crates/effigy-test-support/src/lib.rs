@@ -1,4 +1,5 @@
 //! Test-only fixture ownership. All ordinary fixtures live outside the checkout.
+pub mod cargo;
 pub mod catalog;
 pub mod env;
 pub mod gateway;

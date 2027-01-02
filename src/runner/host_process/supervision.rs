@@ -377,11 +377,13 @@ fn supervise_generations(
         };
         if !spec.restart.restarts_after(code) {
             // Nothing retries, so the failure's full block is the only report.
-            if let Some(state) = &failed {
-                state.write(run, HostLifecycleStatus::Failed)?;
-            }
+            // Append the failure line before publishing `Failed` so any reader
+            // woken by the failed state sees the complete log.
             if let Some(line) = failure.and_then(|note| note.line) {
                 append_log_line(spec.output.as_ref(), &line);
+            }
+            if let Some(state) = &failed {
+                state.write(run, HostLifecycleStatus::Failed)?;
             }
             if spec.listener.is_some() {
                 write_terminal_listener_state(run, spec, supervisor_pid, None)?;
@@ -397,6 +399,7 @@ fn supervise_generations(
         match failure {
             Some(note) => {
                 let recorded = failures.record(&note, std::time::SystemTime::now(), delay);
+                log_recorded(spec, &note, &recorded);
                 // A repeat's failed record carries its streak, so status never
                 // sees the failure without it.
                 if let Some(mut state) = failed {
@@ -404,7 +407,6 @@ fn supervise_generations(
                         (recorded.streak.attempts >= 2).then(|| recorded.streak.clone());
                     state.write(run, HostLifecycleStatus::Failed)?;
                 }
-                log_recorded(spec, &note, &recorded);
             }
             None => failures.reset(),
         }

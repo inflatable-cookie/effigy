@@ -1144,7 +1144,24 @@ mod tests {
         );
     }
 
-    fn cargo_link_fixture() -> (TempDir, TempDir) {
+    fn run_cargo(cwd: &Path, cargo_home: &Path, args: &[&str]) {
+        let mut command = Command::new("cargo");
+        command.args(args).current_dir(cwd);
+        effigy_test_support::cargo::isolate_command(&mut command, cargo_home);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "cargo failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn cargo_env_guard(cargo_home: &Path) -> crate::contract_test_support::EnvGuard {
+        let entries = effigy_test_support::cargo::isolated_env_entries(cargo_home);
+        crate::contract_test_support::EnvGuard::set_many(&entries)
+    }
+
+    fn cargo_link_fixture() -> (TempDir, TempDir, TempDir) {
         let library = TempDir::new().unwrap();
         write(
             &library.path().join("Cargo.toml"),
@@ -1186,7 +1203,9 @@ mod tests {
             &consumer.path().join("src/lib.rs"),
             "pub fn consumer() { effigy_cli_link_fixture::value(); }\n",
         );
-        run(consumer.path(), "cargo", &["generate-lockfile"]);
+        let cargo_home_dir = TempDir::new().unwrap();
+        let cargo_home = effigy_test_support::cargo::fixture_cargo_home(cargo_home_dir.path());
+        run_cargo(consumer.path(), &cargo_home, &["generate-lockfile"]);
         run(consumer.path(), "git", &["init", "-q"]);
         run(
             consumer.path(),
@@ -1200,7 +1219,7 @@ mod tests {
         );
         run(consumer.path(), "git", &["add", "."]);
         run(consumer.path(), "git", &["commit", "-qm", "consumer"]);
-        (consumer, library)
+        (consumer, library, cargo_home_dir)
     }
 
     fn status_args(manager: Option<DepsManager>, repo: &Path, output_json: bool) -> DepsArgs {
@@ -2007,7 +2026,10 @@ mod tests {
     #[test]
     fn cargo_link_human_failure_report_includes_errors() {
         let _process_lock = crate::contract_test_support::lock_test();
-        let (consumer, library) = cargo_link_fixture();
+        let (consumer, library, cargo_home_dir) = cargo_link_fixture();
+        let _cargo_env = cargo_env_guard(&effigy_test_support::cargo::fixture_cargo_home(
+            cargo_home_dir.path(),
+        ));
         let mut report =
             execute_cargo_link(consumer.path(), library.path(), true, &StdReadOnlyProcess).unwrap();
         report.outcome = CargoLinkOutcome::VerificationFailed;
@@ -2087,7 +2109,10 @@ mod tests {
     #[test]
     fn cargo_link_dry_run_text_and_json_share_the_exact_non_mutating_report() {
         let _process_lock = crate::contract_test_support::lock_test();
-        let (consumer, library) = cargo_link_fixture();
+        let (consumer, library, cargo_home_dir) = cargo_link_fixture();
+        let _cargo_env = cargo_env_guard(&effigy_test_support::cargo::fixture_cargo_home(
+            cargo_home_dir.path(),
+        ));
         let home = TempDir::new().unwrap();
         let args = |output_json| DepsArgs {
             subcommand: DepsSubcommand::Link {
@@ -2127,7 +2152,10 @@ mod tests {
     #[test]
     fn cargo_unlink_dry_run_text_and_json_keep_the_exact_linked_state() {
         let _process_lock = crate::contract_test_support::lock_test();
-        let (consumer, library) = cargo_link_fixture();
+        let (consumer, library, cargo_home_dir) = cargo_link_fixture();
+        let _cargo_env = cargo_env_guard(&effigy_test_support::cargo::fixture_cargo_home(
+            cargo_home_dir.path(),
+        ));
         let home = TempDir::new().unwrap();
         let linked = run_deps_with_home(
             DepsArgs {

@@ -18,23 +18,10 @@ use super::*;
 /// processes.
 #[test]
 fn container_up_waits_for_slow_service_health_before_host_processes() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_slow_health_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
+    let docker_log = stand.docker_log.clone();
 
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-
-    let checkout = fixture.path().join("slow-health");
+    let checkout = stand.path().join("slow-health");
     init_fixture_checkout(
         &checkout,
         "web",
@@ -45,8 +32,8 @@ fn container_up_waits_for_slow_service_health_before_host_processes() {
         .canonicalize()
         .expect("canonical slow-health checkout");
 
-    let started_marker = fixture.path().join("host-process-started");
-    let healthy_marker = fixture.path().join("service-healthy");
+    let started_marker = stand.path().join("host-process-started");
+    let healthy_marker = stand.path().join("service-healthy");
     let manifest = format!(
         "[containers]\ndefault = \"web\"\n\n\
 [containers.web]\ndriver = \"colima\"\nprofile = \"slow-health\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n\
@@ -63,17 +50,10 @@ fn container_up_waits_for_slow_service_health_before_host_processes() {
     )
     .expect("fixture service");
 
-    let mut cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
+    let mut cleanup = stand.container_cleanup(vec![checkout.clone()]);
 
-    let up_stdout_path = fixture.path().join("up-stdout.json");
-    let up_stderr_path = fixture.path().join("up-stderr.txt");
+    let up_stdout_path = stand.path().join("up-stdout.json");
+    let up_stderr_path = stand.path().join("up-stderr.txt");
     let up_stdout = Stdio::from(fs::File::create(&up_stdout_path).expect("up stdout file"));
     let up_stderr = Stdio::from(fs::File::create(&up_stderr_path).expect("up stderr file"));
     let mut up = container_command(&checkout, &cleanup)
@@ -137,13 +117,6 @@ fn container_up_waits_for_slow_service_health_before_host_processes() {
 /// environment that lists no `concurrent` entry per process.
 struct PlainEnvironmentFixture {
     checkout: PathBuf,
-    home: PathBuf,
-    private_gateway: PathBuf,
-    foreign_ca: PathBuf,
-    effects_path: OsString,
-    mkcert: PathBuf,
-    effect_log: PathBuf,
-    mkcert_calls: PathBuf,
     docker_log: PathBuf,
     healthy: PathBuf,
     api_pid: PathBuf,
@@ -151,41 +124,15 @@ struct PlainEnvironmentFixture {
 }
 
 impl PlainEnvironmentFixture {
-    fn build(
-        fixture: &Path,
-        effects: &HostEffectSentinels,
-        private_gateway: &Path,
-        foreign_ca: &Path,
-    ) -> Self {
+    fn build(stand: &GatewayFixture) -> Self {
         let api_run = "printf 'api serving\\n'; echo $$ > \"$API_PID_FILE\"; exec sleep 60";
         let worker_run = "printf 'worker up\\n'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60";
-        Self::build_with(
-            fixture,
-            effects,
-            private_gateway,
-            foreign_ca,
-            api_run,
-            worker_run,
-        )
+        Self::build_with(stand, api_run, worker_run)
     }
 
     /// [`Self::build`] with the two host processes' own commands.
-    fn build_with(
-        fixture: &Path,
-        effects: &HostEffectSentinels,
-        private_gateway: &Path,
-        foreign_ca: &Path,
-        api_run: &str,
-        worker_run: &str,
-    ) -> Self {
-        let docker_dir = std::env::split_paths(&effects.env_path)
-            .next()
-            .expect("sentinel PATH directory");
-        let docker_log = fixture.join("docker-fixture.log");
-        write_slow_health_fake_docker(&docker_dir.join("docker"));
-
-        let home = fixture.join("home");
-        private_directory(&home);
+    fn build_with(stand: &GatewayFixture, api_run: &str, worker_run: &str) -> Self {
+        let fixture = stand.path();
         let checkout = fixture.join("plain-environment");
         init_fixture_checkout(
             &checkout,
@@ -225,32 +172,15 @@ impl PlainEnvironmentFixture {
         .expect("fixture service");
         Self {
             checkout,
-            home,
-            private_gateway: private_gateway.to_path_buf(),
-            foreign_ca: foreign_ca.to_path_buf(),
-            effects_path: effects.env_path.clone(),
-            mkcert: effects.private_mkcert.clone(),
-            effect_log: effects.log.clone(),
-            mkcert_calls: effects.mkcert_calls.clone(),
-            docker_log,
+            docker_log: stand.docker_log.clone(),
             healthy,
             api_pid,
             worker_pid,
         }
     }
 
-    fn cleanup(&self) -> ManagedContainerCleanup {
-        ManagedContainerCleanup {
-            checkouts: vec![self.checkout.clone()],
-            home: self.home.clone(),
-            private_gateway: self.private_gateway.clone(),
-            foreign_ca: self.foreign_ca.clone(),
-            effects_path: self.effects_path.clone(),
-            mkcert: self.mkcert.clone(),
-            effect_log: self.effect_log.clone(),
-            mkcert_calls: self.mkcert_calls.clone(),
-            docker_log: self.docker_log.clone(),
-        }
+    fn cleanup(&self, stand: &GatewayFixture) -> ManagedContainerCleanup {
+        stand.container_cleanup(vec![self.checkout.clone()])
     }
 
     /// The headless session, logged where the test reads what it showed.
@@ -355,22 +285,10 @@ fn report_session_processes_absent(log: &Path, scope: &str) {
 /// entry per process, no wrapper task.
 #[test]
 fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let private_gateway = start_plain_environment_gateway(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        "plain environment",
-    );
-    let plain =
-        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
-    let mut cleanup = plain.cleanup();
-    let output_path = fixture.path().join("dev-headless.log");
+    let mut stand = GatewayFixture::with_plain_gateway("plain environment");
+    let plain = PlainEnvironmentFixture::build(&stand);
+    let mut cleanup = plain.cleanup(&stand);
+    let output_path = stand.path().join("dev-headless.log");
     let report = || {
         format!(
             "stdout={} stderr={} docker={}",
@@ -455,13 +373,7 @@ fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
         );
     }
     cleanup.checkouts.clear();
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &private_gateway,
-        "plain environment",
-    );
+    stand.stop_gateway("plain environment");
 }
 
 /// The same session over an environment an explicit `container up` already
@@ -470,21 +382,9 @@ fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
 /// environment's property, so a container placement behaves the same way.
 #[test]
 fn managed_plain_environment_session_leaves_a_borrowed_environment_running() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let private_gateway = start_plain_environment_gateway(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        "borrowed plain environment",
-    );
-    let plain =
-        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
-    let cleanup = plain.cleanup();
+    let mut stand = GatewayFixture::with_plain_gateway("borrowed plain environment");
+    let plain = PlainEnvironmentFixture::build(&stand);
+    let cleanup = plain.cleanup(&stand);
     let report = || {
         format!(
             "docker={} api={}",
@@ -502,7 +402,7 @@ fn managed_plain_environment_session_leaves_a_borrowed_environment_running() {
     assert_success(up);
     wait_for_path_exists(&plain.api_pid, Duration::from_secs(60), "the host process");
 
-    let output_path = fixture.path().join("borrowed-headless.log");
+    let output_path = stand.path().join("borrowed-headless.log");
     let dev = plain
         .session(&cleanup, &output_path)
         .spawn_owned()
@@ -591,13 +491,7 @@ fn managed_plain_environment_session_leaves_a_borrowed_environment_running() {
     for pid_file in [&plain.api_pid, &plain.worker_pid] {
         assert_host_process_stopped(pid_file, &report);
     }
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &private_gateway,
-        "borrowed plain environment",
-    );
+    stand.stop_gateway("borrowed plain environment");
 }
 
 const HOST_SECRET: &str = "postgres://wrapped-host-value";
@@ -765,28 +659,14 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let scope = "host process secrets";
-    let private_gateway = start_plain_environment_gateway(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        scope,
-    );
+    let mut stand = GatewayFixture::with_plain_gateway(scope);
     // What the processes saw goes outside the tree the leak scan reads.
     let observations = effigy_test_support::Fixture::workspace("host-secret-seen-").expect("seen");
     let seen = observations.path().canonicalize().expect("canonical seen");
     let quoted = seen.display().to_string();
     let plain = PlainEnvironmentFixture::build_with(
-        fixture.path(),
-        &effects,
-        &private_gateway,
-        &foreign_ca,
+        &stand,
         // The first generation crashes; each later one stays up.
         &format!(
             "n=$(ls '{quoted}' | grep -c '^api-env'); \
@@ -805,11 +685,9 @@ fn prove_wrapped_host_process_secrets(access: VaultAccess) {
     // effigy#1414: in the headless passphrase path, also prove that vault
     // access reaches a host process that is itself an `effigy` command
     // (`exec effigy probe`), while the user `worker` process sees none of it.
-    let probe_pid = fixture.path().join("probe.pid");
+    let probe_pid = stand.path().join("probe.pid");
     if access == VaultAccess::Environment {
-        let bin = std::env::split_paths(&effects.env_path)
-            .next()
-            .expect("sentinel PATH directory");
+        let bin = stand.bin_dir();
         std::os::unix::fs::symlink(EFFIGY, bin.join("effigy")).expect("effigy on PATH");
         let manifest_path = plain.checkout.join("effigy.toml");
         let mut manifest = fs::read_to_string(&manifest_path).expect("session manifest");
@@ -830,8 +708,8 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
         fs::write(&manifest_path, manifest).expect("append nested effigy host process");
     }
     hold_secret_fixture_activation(&plain.checkout);
-    let mut cleanup = plain.cleanup();
-    let output_path = fixture.path().join("dev-headless.log");
+    let mut cleanup = plain.cleanup(&stand);
+    let output_path = stand.path().join("dev-headless.log");
     let api_log = plain
         .checkout
         .join(".effigy/runtime/host-processes/web/api.log");
@@ -940,8 +818,8 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
 
     let mut restart = container_command_for_env(&plain.checkout, &cleanup, "web");
     clear_vault_sources(&mut restart);
-    let restart_stdout = fixture.path().join("restart.stdout");
-    let restart_stderr = fixture.path().join("restart.stderr");
+    let restart_stdout = stand.path().join("restart.stdout");
+    let restart_stderr = stand.path().join("restart.stderr");
     let mut child = restart
         .args(["restart", "api", "--json"])
         .env("EFFIGY_SECRET_PASSPHRASE", HOST_PASSPHRASE)
@@ -1045,17 +923,11 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
     }
     // State, receipts, journals and logs, for the checkout and the home.
     assert_eq!(
-        files_holding(fixture.path(), &[HOST_SECRET, HOST_PASSPHRASE]),
+        files_holding(stand.path(), &[HOST_SECRET, HOST_PASSPHRASE]),
         Vec::<PathBuf>::new()
     );
     cleanup.checkouts.clear();
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &private_gateway,
-        scope,
-    );
+    stand.stop_gateway(scope);
 }
 
 /// With no access and no terminal nothing starts, for a session and for an
@@ -1063,22 +935,10 @@ run = "/usr/bin/env > '{quoted}/probe-env'; echo $$ > '{}'; exec sleep 120"
 /// alone does not open task secrets for `container up`.
 #[test]
 fn host_process_secrets_without_access_refuse_before_anything_starts() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let scope = "host process secrets without access";
-    let private_gateway = start_plain_environment_gateway(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        scope,
-    );
-    let plain =
-        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
-    let cleanup = plain.cleanup();
+    let mut stand = GatewayFixture::with_plain_gateway(scope);
+    let plain = PlainEnvironmentFixture::build(&stand);
+    let cleanup = plain.cleanup(&stand);
     for local_dev_key in [false, true] {
         if local_dev_key {
             fs::remove_file(plain.checkout.join(".effigy/secrets/local.vault")).unwrap();
@@ -1116,11 +976,5 @@ fn host_process_secrets_without_access_refuse_before_anything_starts() {
         }
     }
     drop(cleanup);
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &private_gateway,
-        scope,
-    );
+    stand.stop_gateway(scope);
 }
