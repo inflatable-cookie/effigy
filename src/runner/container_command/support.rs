@@ -3,7 +3,6 @@
 //! Each piece here is used by more than one command, and each lives in the
 //! module that owns its job:
 //!
-//! - `workspace_preparation`: which workspace preparation steps may run.
 //! - `repo_scope`: which checkout a container command acts on.
 //! - `container_readiness`: the declared health gate and its refusal.
 //! - `runtime_identity`: what the runtime says about this checkout's
@@ -30,7 +29,6 @@ mod shared_compose;
 mod shared_services;
 #[cfg(test)]
 mod tests;
-mod workspace_preparation;
 
 pub(super) use container_readiness::wait_for_container_ready;
 pub(super) use gateway_aliases::annotate_registered_gateway_routes;

@@ -192,139 +192,242 @@ mod tests {
             .systems
     }
 
-    #[test]
-    fn routes_host_when_no_default_system_target_resolves() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
+    /// What the running-container probe must see.
+    enum Probe {
+        /// Routing must decide without asking whether a container runs.
+        Never,
+        /// The probe may be asked about any container.
+        Any,
+        /// The probe is asked about exactly this container.
+        Container(&'static str),
+    }
 
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            None,
-            Some(&containers),
-            |_| panic!("running check should not be used without a default target"),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
+    struct Row {
+        /// The test this row replaced.
+        label: &'static str,
+        containers: Option<&'static str>,
+        systems: Option<&'static str>,
+        default_run_in: Option<ManifestTaskRunIn>,
+        task: ManifestTask,
+        probe: Probe,
+        /// The routed `(container, primary service)`, or `None` for the host.
+        target: Option<(&'static str, &'static str)>,
+    }
+
+    const WEB: &str =
+        "\n[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"app\"\n";
+    const WEB_AND_JOBS: &str = "\n[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"app\"\n\n[containers.jobs]\nprimary_service = \"worker\"\n";
+    const DEV: &str = "\n[systems]\ndefault = \"dev\"\n\n[systems.dev]\n";
+    const DEV_WEB_APP: &str = "\n[systems]\ndefault = \"dev\"\n\n[systems.dev]\ndefault_workspace = \"app\"\n\n[systems.dev.workspaces.app]\ncontainer = \"web\"\n";
+
+    fn row(
+        label: &'static str,
+        containers: Option<&'static str>,
+        systems: Option<&'static str>,
+        probe: Probe,
+        target: Option<(&'static str, &'static str)>,
+    ) -> Row {
+        Row {
+            label,
+            containers,
+            systems,
+            default_run_in: None,
+            task: manifest_task(),
+            probe,
+            target,
+        }
     }
 
     #[test]
-    fn unrelated_non_default_system_container_does_not_capture_plain_tasks() {
+    fn routing_decisions_by_declared_targets() {
         let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers.release]
-primary_service = "builder"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems.release.workspaces.linux]
-container = "release"
-"#,
-        );
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            Some(&systems),
-            Some(&containers),
-            |_| panic!("running check should not be used without a default target"),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
-    }
-
-    #[test]
-    fn routes_to_default_system_workspace_container_without_context_marker() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = "web"
-"#,
-        );
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            Some(&systems),
-            Some(&containers),
-            |name| {
-                assert_eq!(name, "web");
-                Ok(true)
+        let rows = [
+            row(
+                "routes_host_when_no_default_system_target_resolves",
+                Some(WEB),
+                None,
+                Probe::Never,
+                None,
+            ),
+            row(
+                "unrelated_non_default_system_container_does_not_capture_plain_tasks",
+                Some("\n[containers.release]\nprimary_service = \"builder\"\n"),
+                Some("\n[systems.release.workspaces.linux]\ncontainer = \"release\"\n"),
+                Probe::Never,
+                None,
+            ),
+            row(
+                "routes_to_default_system_workspace_container_without_context_marker",
+                Some(WEB),
+                Some(DEV_WEB_APP),
+                Probe::Container("web"),
+                Some(("web", "app")),
+            ),
+            Row {
+                task: ManifestTask {
+                    run_in: Some(ManifestTaskRunIn::Either),
+                    ..Default::default()
+                },
+                ..row(
+                    "explicit_either_runs_on_host_without_checking_default_container",
+                    Some(WEB),
+                    Some(DEV_WEB_APP),
+                    Probe::Never,
+                    None,
+                )
             },
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("web", "app"))
-        );
-    }
-
-    #[test]
-    fn explicit_either_runs_on_host_without_checking_default_container() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = "web"
-"#,
-        );
-        let task = ManifestTask {
-            run_in: Some(ManifestTaskRunIn::Either),
-            ..Default::default()
-        };
-
-        let routed = route_standard_task_execution(
-            "deploy",
-            None,
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |_| panic!("explicit either must not probe or touch the container"),
-        )
-        .expect("route");
-
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
+            row(
+                "routes_to_default_container_when_running",
+                Some(WEB),
+                Some(DEV),
+                Probe::Container("web"),
+                Some(("web", "app")),
+            ),
+            Row {
+                task: ManifestTask {
+                    run_in: Some(ManifestTaskRunIn::Host),
+                    ..Default::default()
+                },
+                ..row(
+                    "host_override_beats_default_execution_container",
+                    Some(WEB),
+                    Some(DEV),
+                    Probe::Any,
+                    None,
+                )
+            },
+            Row {
+                task: ManifestTask {
+                    run_in: Some(ManifestTaskRunIn::Container),
+                    system: Some("seed".to_owned()),
+                    workspace: Some("app".to_owned()),
+                    ..Default::default()
+                },
+                ..row(
+                    "bootstrap_container_seed_with_explicit_workspace_routes_to_its_container",
+                    Some("\n[containers.web]\nprimary_service = \"app\"\n"),
+                    Some("\n[systems.seed]\ndefault_workspace = \"app\"\n\n[systems.seed.workspaces.app]\ncontainer = \"web\"\n"),
+                    Probe::Any,
+                    Some(("web", "app")),
+                )
+            },
+            Row {
+                default_run_in: Some(ManifestTaskRunIn::Host),
+                task: ManifestTask {
+                    container_lifecycle: Some(true),
+                    ..Default::default()
+                },
+                ..row(
+                    "container_lifecycle_beats_manifest_default_host_run_in",
+                    Some(WEB),
+                    Some(DEV),
+                    Probe::Any,
+                    Some(("web", "app")),
+                )
+            },
+            Row {
+                default_run_in: Some(ManifestTaskRunIn::Either),
+                task: ManifestTask {
+                    container_lifecycle: Some(true),
+                    run_in: Some(ManifestTaskRunIn::Host),
+                    ..Default::default()
+                },
+                ..row(
+                    "explicit_host_run_in_still_beats_container_lifecycle",
+                    Some(WEB),
+                    Some(DEV),
+                    Probe::Any,
+                    None,
+                )
+            },
+            row(
+                "multiple_containers_without_default_system_do_not_capture_plain_tasks",
+                Some(WEB_AND_JOBS),
+                None,
+                Probe::Any,
+                None,
+            ),
+            Row {
+                task: ManifestTask {
+                    workspace: Some("jobs".to_owned()),
+                    ..Default::default()
+                },
+                ..row(
+                    "explicit_workspace_container_uses_target_primary_service",
+                    Some(WEB_AND_JOBS),
+                    Some("\n[systems]\ndefault = \"dev\"\n\n[systems.dev]\ndefault_workspace = \"jobs\"\n\n[systems.dev.workspaces.jobs]\ncontainer = \"jobs\"\n"),
+                    Probe::Container("jobs"),
+                    Some(("jobs", "worker")),
+                )
+            },
+            Row {
+                default_run_in: Some(ManifestTaskRunIn::Host),
+                ..row(
+                    "manifest_default_run_in_host_beats_default_execution_container",
+                    Some(WEB),
+                    Some(DEV),
+                    Probe::Any,
+                    None,
+                )
+            },
+            Row {
+                task: ManifestTask {
+                    workspace: Some("app".to_owned()),
+                    ..Default::default()
+                },
+                ..row(
+                    "workspace_binding_uses_named_container_for_routing",
+                    Some(WEB_AND_JOBS),
+                    Some("\n[systems]\ndefault = \"dev\"\n\n[systems.dev]\ndefault_workspace = \"app\"\n\n[systems.dev.workspaces.app]\ncontainer = \"jobs\"\n"),
+                    Probe::Container("jobs"),
+                    Some(("jobs", "worker")),
+                )
+            },
+            row(
+                "implied_default_workspace_uses_default_container_for_routing",
+                Some("\n[containers]\ndefault = \"app\"\n\n[containers.app]\nprimary_service = \"workspace\"\n"),
+                Some(DEV),
+                Probe::Container("app"),
+                Some(("app", "workspace")),
+            ),
+        ];
+        for Row {
+            label,
+            containers,
+            systems,
+            default_run_in,
+            task,
+            probe,
+            target,
+        } in rows
+        {
+            let containers = containers.map(containers_toml);
+            let systems = systems.map(systems_toml);
+            let routed = route_standard_task_execution(
+                "build",
+                default_run_in,
+                &task,
+                systems.as_ref(),
+                containers.as_ref(),
+                |name| match probe {
+                    Probe::Never => panic!("{label}: the running probe must not be asked"),
+                    Probe::Any => Ok(true),
+                    Probe::Container(expected) => {
+                        assert_eq!(name, expected, "{label}");
+                        Ok(true)
+                    }
+                },
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(routed_container_target(&routed.decision), target, "{label}");
+            if target.is_none() {
+                assert!(
+                    matches!(routed.decision.target, ExecTarget::Host),
+                    "{label}: {:?}",
+                    routed.decision.target
+                );
+            }
+        }
     }
 
     #[test]
@@ -390,118 +493,6 @@ default = "dev"
     }
 
     #[test]
-    fn routes_to_default_container_when_running() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            Some(&systems),
-            Some(&containers),
-            |name| {
-                assert_eq!(name, "web");
-                Ok(true)
-            },
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("web", "app"))
-        );
-    }
-
-    #[test]
-    fn host_override_beats_default_execution_container() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let mut task = manifest_task();
-        task.run_in = Some(ManifestTaskRunIn::Host);
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
-    }
-
-    #[test]
-    fn bootstrap_container_seed_with_explicit_workspace_routes_to_its_container() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems.seed]
-default_workspace = "app"
-
-[systems.seed.workspaces.app]
-container = "web"
-"#,
-        );
-        let task = ManifestTask {
-            run_in: Some(ManifestTaskRunIn::Container),
-            system: Some("seed".to_owned()),
-            workspace: Some("app".to_owned()),
-            ..Default::default()
-        };
-        let routed = route_standard_task_execution(
-            "seed:fail",
-            None,
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route bound bootstrap seed task");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("web", "app"))
-        );
-    }
-
-    #[test]
     fn container_override_requires_container_target() {
         let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
         let mut task = manifest_task();
@@ -512,189 +503,6 @@ container = "web"
         assert!(error
             .to_string()
             .contains("declares `run_in = \"container\"`, but no container target is defined"));
-    }
-
-    #[test]
-    fn container_lifecycle_beats_manifest_default_host_run_in() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let mut task = manifest_task();
-        task.container_lifecycle = Some(true);
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "dev",
-            Some(ManifestTaskRunIn::Host),
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("web", "app"))
-        );
-    }
-
-    #[test]
-    fn explicit_host_run_in_still_beats_container_lifecycle() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let mut task = manifest_task();
-        task.container_lifecycle = Some(true);
-        task.run_in = Some(ManifestTaskRunIn::Host);
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "dev",
-            Some(ManifestTaskRunIn::Either),
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
-    }
-
-    #[test]
-    fn multiple_containers_without_default_system_do_not_capture_plain_tasks() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-
-[containers.jobs]
-primary_service = "worker"
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            None,
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
-    }
-
-    #[test]
-    fn explicit_workspace_container_uses_target_primary_service() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-
-[containers.jobs]
-primary_service = "worker"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "jobs"
-
-[systems.dev.workspaces.jobs]
-container = "jobs"
-"#,
-        );
-        let mut task = manifest_task();
-        task.workspace = Some("jobs".to_owned());
-
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |name| {
-                assert_eq!(name, "jobs");
-                Ok(true)
-            },
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("jobs", "worker"))
-        );
-    }
-
-    #[test]
-    fn manifest_default_run_in_host_beats_default_execution_container() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-"#,
-        );
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "build",
-            Some(ManifestTaskRunIn::Host),
-            &manifest_task(),
-            Some(&systems),
-            Some(&containers),
-            |_| Ok(true),
-        )
-        .expect("route");
-        assert!(matches!(routed.decision.target, ExecTarget::Host));
     }
 
     #[test]
@@ -722,92 +530,5 @@ default_workspace = "app"
         assert!(error
             .to_string()
             .contains("requires that workspace to declare a backing container"));
-    }
-
-    #[test]
-    fn workspace_binding_uses_named_container_for_routing() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = "jobs"
-"#,
-        );
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "web"
-
-[containers.web]
-primary_service = "app"
-
-[containers.jobs]
-primary_service = "worker"
-"#,
-        );
-        let mut task = manifest_task();
-        task.workspace = Some("app".to_owned());
-
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &task,
-            Some(&systems),
-            Some(&containers),
-            |name| {
-                assert_eq!(name, "jobs");
-                Ok(true)
-            },
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("jobs", "worker"))
-        );
-    }
-
-    #[test]
-    fn implied_default_workspace_uses_default_container_for_routing() {
-        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
-        let systems = systems_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-"#,
-        );
-        let containers = containers_toml(
-            r#"
-[containers]
-default = "app"
-
-[containers.app]
-primary_service = "workspace"
-"#,
-        );
-
-        let routed = route_standard_task_execution(
-            "build",
-            None,
-            &manifest_task(),
-            Some(&systems),
-            Some(&containers),
-            |name| {
-                assert_eq!(name, "app");
-                Ok(true)
-            },
-        )
-        .expect("route");
-        assert_eq!(
-            routed_container_target(&routed.decision),
-            Some(("app", "workspace"))
-        );
     }
 }

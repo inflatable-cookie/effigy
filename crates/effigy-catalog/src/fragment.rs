@@ -365,31 +365,6 @@ impl CatalogResolver {
         infos
     }
 
-    /// Build a fragment from its `service.toml` and compose template text,
-    /// exactly as a directory holding those two files would load.
-    pub fn fragment_from_sources(
-        name: &str,
-        service_toml: &str,
-        compose_template: &str,
-        source: FragmentSource,
-    ) -> Result<CatalogFragment, CatalogError> {
-        FragmentRequirements::parse(service_toml, name)?.check(
-            name,
-            source.handle(),
-            &current_effigy_version(),
-        )?;
-        Ok(CatalogFragment {
-            name: name.to_string(),
-            schema: ServiceSchema::parse(service_toml, name)?,
-            compose_template: compose_template.to_string(),
-            dockerfile: None,
-            config_variants: HashMap::new(),
-            config_variant_filenames: HashMap::new(),
-            param_variants: HashMap::new(),
-            source,
-        })
-    }
-
     /// Load a fragment from a filesystem directory.
     fn load_from_dir(
         &self,
@@ -1070,31 +1045,6 @@ mod tests {
         let resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
         let error = resolver.resolve("project/svc").unwrap_err();
         assert!(matches!(error, CatalogError::Io(_)), "{error:?}");
-    }
-
-    #[test]
-    fn fragment_from_sources_enforces_requirements() {
-        let unmet = "[service]\nname = \"svc\"\n\n[requires]\neffigy = \">=999\"\nschema = 2\n";
-        let error = CatalogResolver::fragment_from_sources(
-            "svc",
-            unmet,
-            "services: {}\n",
-            FragmentSource::Baseline,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, CatalogError::UnsupportedFragment { .. }),
-            "{error:?}"
-        );
-
-        let met = "[service]\nname = \"svc\"\n\n[requires]\neffigy = \">=0.1\"\nschema = 1\ncapabilities = [\"loopback-alias\"]\n";
-        assert!(CatalogResolver::fragment_from_sources(
-            "svc",
-            met,
-            "services: {}\n",
-            FragmentSource::Baseline,
-        )
-        .is_ok());
     }
 
     #[test]

@@ -142,7 +142,6 @@ impl DockerCommand {
     }
 }
 
-const VOLUME_USAGE_PROGRAM: &str = "__effigy_volume_usage";
 const VOLUME_USAGE_BATCH_PROGRAM: &str = "__effigy_volume_usage_batch";
 
 /// Build the command to list Docker volumes matching a project prefix.
@@ -173,30 +172,10 @@ pub fn list_all_volumes_command() -> DockerCommand {
     )
 }
 
-/// Build the command to inspect a Docker volume (for size and metadata).
-pub fn inspect_volume_command(volume_name: &str) -> DockerCommand {
-    DockerCommand::docker(
-        vec![
-            "volume".to_string(),
-            "inspect".to_string(),
-            volume_name.to_string(),
-        ],
-        format!("Inspect volume '{volume_name}'"),
-    )
-}
-
 pub fn inspect_volumes_command(volume_names: &[String]) -> DockerCommand {
     let mut args = vec!["volume".to_string(), "inspect".to_string()];
     args.extend(volume_names.iter().cloned());
     DockerCommand::docker(args, format!("Inspect {} volume(s)", volume_names.len()))
-}
-
-pub fn volume_usage_command(mount_point: &str) -> DockerCommand {
-    DockerCommand {
-        program: VOLUME_USAGE_PROGRAM.to_owned(),
-        args: vec![mount_point.to_owned()],
-        description: format!("Measure volume usage under '{mount_point}'"),
-    }
 }
 
 pub fn volume_usage_batch_command(mount_points: &[String]) -> DockerCommand {
@@ -308,12 +287,6 @@ pub fn parse_listed_resource_names(output: &str) -> Result<Vec<String>, String> 
     Ok(parse_listed_volume_names(output))
 }
 
-pub fn parse_inspect_volume_metadata(output: &str) -> Option<RuntimeVolumeMetadata> {
-    parse_inspect_volume_metadata_list(output)
-        .into_iter()
-        .next()
-}
-
 pub fn parse_inspect_volume_metadata_list(output: &str) -> Vec<RuntimeVolumeMetadata> {
     let Ok(parsed) = serde_json::from_str::<JsonValue>(output) else {
         return Vec::new();
@@ -394,12 +367,6 @@ fn parse_inspect_volume_entry(entry: &JsonValue) -> Option<RuntimeVolumeMetadata
             })
             .unwrap_or_default(),
     })
-}
-
-pub fn parse_volume_usage_bytes(output: &str) -> Option<u64> {
-    let raw = output.lines().next()?.split_whitespace().next()?;
-    let kibibytes = raw.parse::<u64>().ok()?;
-    Some(kibibytes.saturating_mul(1024))
 }
 
 pub fn parse_volume_usage_bytes_map(output: &str) -> BTreeMap<String, u64> {

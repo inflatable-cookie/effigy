@@ -25,19 +25,9 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::test_env_lock()
 }
 
-/// Which resolver a row asks, and therefore which of its environment inputs
-/// the row sets up.
-#[derive(Clone, Copy)]
-enum Resolves {
-    /// `resolve_compose_backend`, from the environment and user config only.
-    Environment,
-    /// `resolve_compose_backend_for_policy`, which also sees the declared
-    /// driver and the host CLI on `PATH`.
-    Policy,
-}
-
 /// An explicit backend override, a declared Colima driver and a user-global
-/// `containerd` preference each select the backend they name.
+/// preference each select the backend they name, with a Docker CLI on `PATH`
+/// that detection alone would have picked.
 #[test]
 fn compose_backend_resolution_cases() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -46,50 +36,51 @@ fn compose_backend_resolution_cases() {
     std::fs::write(bin.join("docker"), "#!/bin/sh\n").expect("write docker");
     let home = temp.path().join(".effigy-home");
     std::fs::create_dir_all(&home).expect("mkdir home");
+    let repo = temp.path().join("checkout");
+    std::fs::create_dir_all(&repo).expect("mkdir checkout");
+    let policy = test_policy(EffectiveComposeSource::Direct);
 
-    type Row = (
-        &'static str,
-        Option<&'static str>,
-        Option<&'static str>,
-        Resolves,
-        ComposeBackend,
-    );
-    let cases: [Row; 4] = [
+    let cases: [(&str, Option<&str>, Option<&str>, ComposeBackend); 5] = [
         (
             "EFFIGY_COMPOSE_BACKEND=containerd",
             Some("containerd"),
             None,
-            Resolves::Environment,
             ComposeBackend::ColimaNerdctl,
         ),
         (
             "EFFIGY_COMPOSE_BACKEND=docker",
             Some("docker"),
             None,
-            Resolves::Environment,
             ComposeBackend::Docker,
         ),
         (
             "the policy declares the Colima driver",
             None,
             None,
-            Resolves::Policy,
             ComposeBackend::ColimaNerdctl,
         ),
         (
             "the user config prefers containerd",
             None,
             Some("[containers]\nbackend = \"containerd\"\n"),
-            Resolves::Environment,
             ComposeBackend::ColimaNerdctl,
         ),
+        (
+            "the user config prefers docker over the Colima driver",
+            None,
+            Some("[containers]\nbackend = \"docker\"\n"),
+            ComposeBackend::Docker,
+        ),
     ];
-    for (label, backend_env, user_config, resolves, expected) in cases {
+    for (label, backend_env, user_config, expected) in cases {
         let _lock = env_lock();
         let previous_path = std::env::var_os("PATH");
         let previous_backend = std::env::var_os("EFFIGY_COMPOSE_BACKEND");
-        if let Some(config) = user_config {
-            std::fs::write(home.join("config.toml"), config).expect("write config");
+        match user_config {
+            Some(config) => std::fs::write(home.join("config.toml"), config).expect("write config"),
+            None => {
+                let _ = std::fs::remove_file(home.join("config.toml"));
+            }
         }
         unsafe {
             std::env::set_var("PATH", bin.display().to_string());
@@ -98,18 +89,8 @@ fn compose_backend_resolution_cases() {
                 None => std::env::remove_var("EFFIGY_COMPOSE_BACKEND"),
             }
         }
-        let backend = match resolves {
-            Resolves::Environment => {
-                if user_config.is_some() {
-                    with_test_user_config_home(&home, resolve_compose_backend)
-                } else {
-                    resolve_compose_backend()
-                }
-            }
-            Resolves::Policy => {
-                resolve_compose_backend_for_policy(&test_policy(EffectiveComposeSource::Direct))
-            }
-        };
+        let backend =
+            with_test_user_config_home(&home, || resolve_compose_backend_for_repo(&repo, &policy));
         unsafe {
             match previous_path {
                 Some(value) => std::env::set_var("PATH", value),

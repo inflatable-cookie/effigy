@@ -3,10 +3,6 @@
 //!
 //! Each case keeps the intent it had when these pieces lived in one file.
 
-use super::workspace_preparation::{
-    workspace_prepare_mounts, workspace_prepare_sources, workspace_prepare_unavailable,
-    workspace_prepare_validation, WorkspacePreparationStep,
-};
 use super::{
     declared_health_refusal, declared_health_refusal_with_evidence, declared_health_tail,
     declared_health_tail_progress, ensure_shared_services_running,
@@ -24,48 +20,6 @@ use effigy_core::shell::shell_quote;
 use effigy_ui::steps::{ProgressFrame, ProgressSource};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-
-#[test]
-fn workspace_preparation_adapter_refuses_before_helper_effects() {
-    use WorkspacePreparationStep as Step;
-    let fixture = tempfile::tempdir().unwrap();
-    let sentinel = fixture.path().join("sentinel");
-    std::fs::write(&sentinel, "unchanged").unwrap();
-    let policy = test_policy();
-    for step in [
-        Step::Validation,
-        Step::Mounts,
-        Step::Policy,
-        Step::SecretResolution,
-        Step::Runtime,
-        Step::SharedServices,
-    ] {
-        let error = workspace_prepare_unavailable(step).unwrap_err();
-        assert!(error.to_string().contains("status=unsupported"));
-    }
-    for error in [
-        workspace_prepare_validation(fixture.path(), &policy).unwrap_err(),
-        workspace_prepare_mounts(&policy).unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("status=unsupported"));
-    }
-    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "unchanged");
-    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
-}
-
-#[test]
-fn workspace_source_preparation_refuses_before_reading_or_effects() {
-    let fixture = tempfile::tempdir().unwrap();
-    let manifest = fixture.path().join("effigy.toml");
-    std::fs::create_dir(&manifest).unwrap();
-    let error = workspace_prepare_sources(fixture.path()).unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("step=sources status=unsupported"));
-    assert!(manifest.is_dir(), "manifest must not be replaced");
-    assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
-    assert_eq!(std::fs::read_dir(manifest).unwrap().count(), 0);
-}
 
 #[test]
 fn shared_compose_receives_its_immutable_generation_root() {

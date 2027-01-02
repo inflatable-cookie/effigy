@@ -210,9 +210,6 @@ fn capture_volume_command(
     command: &DockerCommand,
     backend: BackendId,
 ) -> Result<Output, RunnerError> {
-    if command.program == "__effigy_volume_usage" {
-        return run_runtime_volume_usage_capture(repo_root, profile, command, backend);
-    }
     if command.program == "__effigy_volume_usage_batch" {
         return run_runtime_volume_usage_batch_capture(repo_root, profile, command, backend);
     }
@@ -246,41 +243,6 @@ fn runtime_volume_plan(
             },
         )
         .map_err(|error| RunnerError::task_invocation(error.to_string()))
-}
-
-fn run_runtime_volume_usage_capture(
-    repo_root: &Path,
-    profile: &str,
-    command: &DockerCommand,
-    backend: BackendId,
-) -> Result<Output, RunnerError> {
-    let Some(mount_point) = command.args.first() else {
-        return Err(RunnerError::task_invocation(
-            "runtime volume usage command requires one mount-point argument",
-        ));
-    };
-    let (program, args) = if backend == BackendId::docker_compose() {
-        (
-            OsString::from("du"),
-            vec![OsString::from("-sk"), OsString::from(mount_point)],
-        )
-    } else {
-        (
-            effigy_containers::compose::resolve_host_cli_program("colima"),
-            vec![
-                OsString::from("ssh"),
-                OsString::from("--profile"),
-                OsString::from(profile),
-                OsString::from("--"),
-                OsString::from("sudo"),
-                OsString::from("du"),
-                OsString::from("-sk"),
-                OsString::from(mount_point),
-            ],
-        )
-    };
-
-    capture_runtime(repo_root, &command.description, &program, &args)
 }
 
 fn run_runtime_volume_usage_batch_capture(

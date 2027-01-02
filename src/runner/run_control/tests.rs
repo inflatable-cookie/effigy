@@ -48,6 +48,23 @@ fn target(root: &Path, task: &str) -> TaskTarget {
     }
 }
 
+/// A plain foreground request for `target`: no lock wait, scratch, managed
+/// token, arguments, key, admission hook or working directory. Call sites set
+/// `custody` themselves, and `key` when they name one.
+fn run_request(target: &TaskTarget) -> TaskRunRequest<'_> {
+    TaskRunRequest {
+        target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    }
+}
+
 /// A unique key per test: the library tests share one state home.
 fn key(root: &Path, name: &str) -> RunKey {
     let unique = root
@@ -80,15 +97,9 @@ fn start(root: &Path, task: &str, key: &RunKey, command: &str) -> std::thread::J
     std::thread::spawn(move || {
         let target = target(&root, &task);
         let mut run = TaskRun::begin(TaskRunRequest {
-            target: &target,
-            lock_wait_ms: 0,
             custody: true,
-            scratch: false,
-            managed_run_token: None,
-            args: &[],
             key: Some(&key),
-            admission: None,
-            cwd: None,
+            ..run_request(&target)
         })
         .expect("keyed run admitted");
         let exit = run_plain(
@@ -141,15 +152,8 @@ fn unreadable_history_does_not_hide_verified_foreground_custody() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "live");
     let request = || TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     };
     let durable = TaskRun::begin(request()).expect("initialize durable layout");
     assert!(durable
@@ -458,28 +462,16 @@ fn keyed_contender_observes_the_run_published_after_its_lookup() {
             released.recv().expect("release contender");
         });
         TaskRun::begin(TaskRunRequest {
-            target: &target(&contender_root, "build"),
-            lock_wait_ms: 0,
             custody: false,
-            scratch: false,
-            managed_run_token: None,
-            args: &[],
             key: Some(&contender_key),
-            admission: None,
-            cwd: None,
+            ..run_request(&target(&contender_root, "build"))
         })
     });
     observed.recv().expect("contender looked up absent key");
     let winner = TaskRun::begin(TaskRunRequest {
-        target: &target(root.path(), "build"),
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target(root.path(), "build"))
     })
     .expect("winner publishes while holding its gate");
     assert_eq!(winner.id(), key.id());
@@ -510,28 +502,16 @@ fn different_task_contender_refuses_the_key_published_after_its_lookup() {
             released.recv().expect("release contender");
         });
         TaskRun::begin(TaskRunRequest {
-            target: &target(&contender_root, "deploy"),
-            lock_wait_ms: 0,
             custody: false,
-            scratch: false,
-            managed_run_token: None,
-            args: &[],
             key: Some(&contender_key),
-            admission: None,
-            cwd: None,
+            ..run_request(&target(&contender_root, "deploy"))
         })
     });
     observed.recv().expect("contender looked up absent key");
     let winner = TaskRun::begin(TaskRunRequest {
-        target: &target(root.path(), "build"),
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target(root.path(), "build"))
     })
     .expect("winner publishes while holding its gate");
     release.send(()).expect("release contender");
@@ -562,15 +542,9 @@ fn keyed_contention_before_publication_refuses_without_attaching() {
     let owner = target.owner(checkout).expect("owner");
     let gate = Gate::acquire(&cx, state, &[owner], Wait::FailFast).expect("hold task gate");
     let result = TaskRun::begin(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     });
     assert!(
         matches!(result, Err(ref error) if !matches!(error, RunnerError::RunKeyExists { .. })),
@@ -600,15 +574,9 @@ fn unreadable_key_journal_refuses_without_attaching() {
         .expect("write corrupt journal");
     drop(file);
     let result = TaskRun::begin(TaskRunRequest {
-        target: &target(root.path(), "build"),
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target(root.path(), "build"))
     });
     let error = result.expect_err("unreadable journal refuses");
     assert!(error.to_string().contains("cannot be checked"), "{error}");
@@ -626,15 +594,9 @@ fn a_run_key_names_one_run_under_racing_invocations_and_repeats() {
                 let target = target(&root, "build");
                 barrier.wait();
                 TaskRun::begin(TaskRunRequest {
-                    target: &target,
-                    lock_wait_ms: 0,
                     custody: false,
-                    scratch: false,
-                    managed_run_token: None,
-                    args: &[],
                     key: Some(&key),
-                    admission: None,
-                    cwd: None,
+                    ..run_request(&target)
                 })
             })
         })
@@ -656,30 +618,18 @@ fn a_run_key_names_one_run_under_racing_invocations_and_repeats() {
         }
     }
     let repeat = TaskRun::begin(TaskRunRequest {
-        target: &target(root.path(), "build"),
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target(root.path(), "build"))
     });
     assert!(
         matches!(repeat, Err(RunnerError::RunKeyExists { .. })),
         "a repeat after settle reports the run, never a second one"
     );
     let other = TaskRun::begin(TaskRunRequest {
-        target: &target(root.path(), "deploy"),
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
         key: Some(&key),
-        admission: None,
-        cwd: None,
+        ..run_request(&target(root.path(), "deploy"))
     })
     .expect_err("a key never binds a second task");
     assert!(other.to_string().contains("already names run"), "{other}");
@@ -1224,15 +1174,8 @@ fn a_foreground_run_whose_owner_is_gone_offers_its_supported_settlement() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "owner-gone");
     let request = || TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     };
     let memory = TaskRun::begin_foreground(request()).expect("foreground admitted");
     let id = memory.id();
@@ -1289,29 +1232,15 @@ fn a_held_foreground_run_with_a_gone_owner_is_not_reported_as_running() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "owner-gone-admission");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
     rewrite_holder_as_gone(directory.path(), id);
     let error = TaskRun::begin(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: true,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect_err("a held gate refuses the second invocation");
     let crate::runner::error::RunnerError::TaskLockConflict(details) = &error else {
@@ -1543,15 +1472,8 @@ fn run_stop_names_a_parked_holder_when_custody_stays() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "parked-stop");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -1585,15 +1507,8 @@ fn run_stop_names_a_parked_holder_when_the_owner_is_unverified() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "parked-unknown");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -1634,15 +1549,8 @@ fn run_status_names_a_parked_holder() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "parked-status");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -1670,30 +1578,16 @@ fn a_parked_foreground_holder_names_the_stop_command() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "parked-lock");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
     rewrite_holder_as_gone(directory.path(), id);
     write_parked_snapshot(directory.path(), &id.to_string(), "parked-lock", Vec::new());
     let error = TaskRun::begin(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: true,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect_err("held gate");
     let crate::runner::error::RunnerError::TaskLockConflict(details) = &error else {
@@ -1737,15 +1631,8 @@ fn run_stop_refuses_live_pid_then_clears_residue_and_reports_json_and_text() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "ack-control");
     let request = || TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: true,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     };
     let run = TaskRun::begin(request()).expect("initial run admitted");
     let id = run.id();
@@ -1861,15 +1748,8 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
     let stage_pending_run = |task_name: &str| {
         let tgt = target(directory.path(), task_name);
         let run = TaskRun::begin(TaskRunRequest {
-            target: &tgt,
-            lock_wait_ms: 0,
             custody: true,
-            scratch: false,
-            managed_run_token: None,
-            args: &[],
-            key: None,
-            admission: None,
-            cwd: None,
+            ..run_request(&tgt)
         })
         .expect("run admitted");
         let id = run.id();
@@ -1944,15 +1824,8 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
     // Foreground terminal marker without a parked snapshot refuses `run stop`.
     let fg_target = target(directory.path(), "ack-fg-vs-terminal");
     let fg = TaskRun::begin_foreground(TaskRunRequest {
-        target: &fg_target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&fg_target)
     })
     .expect("foreground admitted");
     let fg_id = fg.id();
@@ -2023,15 +1896,8 @@ fn signalled_foreground_pending_custody_names_the_signal_and_the_status_recheck(
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "signalled-pending");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2116,15 +1982,8 @@ fn signalled_foreground_pending_custody_names_a_parked_holder() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "signalled-parked");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2204,15 +2063,8 @@ fn unsignalled_unknown_paths_keep_their_existing_wording() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "unsignalled-parked");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2245,15 +2097,8 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "retained-custody");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2404,15 +2249,8 @@ fn unreadable_parked_snapshot_is_not_reported_as_absent() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "retained-unreadable");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2488,15 +2326,8 @@ fn retained_custody_owner_child() {
     );
     let target = target(&root, "retained-real-owner");
     let mut run = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     std::fs::write(root.join("retained-run-id"), run.id().to_string()).expect("publish the run id");
@@ -2757,15 +2588,8 @@ fn stale_record_owner_state_is_refreshed_in_the_diagnostic() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "retained-stale");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -2823,15 +2647,8 @@ fn unrefreshable_record_is_reported_with_owner_unverified() {
     let directory = tempfile::tempdir().expect("checkout");
     let target = target(directory.path(), "retained-unrefreshable");
     let memory = TaskRun::begin_foreground(TaskRunRequest {
-        target: &target,
-        lock_wait_ms: 0,
         custody: false,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&target)
     })
     .expect("foreground admitted");
     let id = memory.id();
@@ -3178,15 +2995,8 @@ fn run_stop_handles_recycled_pid_in_parked_sentinel_and_residue_without_signalli
     // 2. Closed + incomplete residue whose recorded sentinel PID was recycled.
     let tgt = target(directory.path(), "recycled-residue");
     let run = TaskRun::begin(TaskRunRequest {
-        target: &tgt,
-        lock_wait_ms: 0,
         custody: true,
-        scratch: false,
-        managed_run_token: None,
-        args: &[],
-        key: None,
-        admission: None,
-        cwd: None,
+        ..run_request(&tgt)
     })
     .expect("run admitted");
     let id = run.id();
