@@ -403,7 +403,7 @@ impl ExposureFixture {
             &repo,
             "e2e-app",
             &format!(
-                "image: example:one\nrestart: \"no\"\nports:\n  - \"127.0.0.1:{container_host_port}:80\"\n"
+                "image: example:one\nrestart: \"no\"\nports:\n  - \"{container_host_port}:80\"\n"
             ),
         )
         .expect("fixture service");
