@@ -1,5 +1,5 @@
 use super::*;
-use crate::support::parse_stdout_json;
+use crate::support::{parse_stdout_json, private_effigy_home};
 
 #[test]
 fn cli_json_mode_wraps_core_command_payloads() {
@@ -29,6 +29,7 @@ fn cli_json_mode_wraps_core_command_payloads() {
         let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
             .args(args)
             .env("NO_COLOR", "1")
+            .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
             .output_owned()
             .expect("run effigy");
         assert!(output.status.success(), "{command}: {output:?}");

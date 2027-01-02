@@ -15,6 +15,12 @@ mod core_output_tests;
 #[cfg(unix)]
 #[path = "cli_output_tests/down_project_tests.rs"]
 mod down_project_tests;
+#[cfg(unix)]
+#[path = "support/fake_containers.rs"]
+mod fake_containers;
+#[cfg(unix)]
+#[path = "support/fake_volumes.rs"]
+mod fake_volumes;
 #[path = "cli_output_tests/flat_command_execution_tests.rs"]
 mod flat_command_execution_tests;
 #[cfg(unix)]
@@ -57,6 +63,9 @@ mod visibility_tests;
 #[cfg(unix)]
 #[path = "cli_output_tests/volume_inventory_tests.rs"]
 mod volume_inventory_tests;
+#[cfg(unix)]
+#[path = "cli_output_tests/volume_prune_ownership.rs"]
+mod volume_prune_ownership;
 #[path = "cli_output_tests/wave1_papercuts_tests.rs"]
 mod wave1_papercuts_tests;
 

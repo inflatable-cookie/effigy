@@ -1067,19 +1067,6 @@ def failed(kind,value,traceback):
  sys.__excepthook__(kind,value,traceback)
 sys.excepthook=failed
 sfile=cwd/'state.json'; state=json.load(open(sfile)); mode=state['mode']
-if args==['ps'] and mode in ['probe-manifest-drift','probe-compose-drift'] and not (cwd/'probe-drift.json').exists():
- import hashlib
- if mode=='probe-manifest-drift': path=cwd/'effigy.toml'
- else:
-  # Q-010 keeps the immutable admitted generation in the checkout journal.
-  generation_roots=[cwd/'.effigy/state/objects',root/'home/.effigy/state/objects']
-  candidates=[p for base in generation_roots if base.is_dir() for p in base.rglob('web.generated.compose.yml') if str(cwd) in p.read_text()]
-  assert candidates, 'admitted immutable Compose is required for the corruption control'
-  path=max(candidates,key=lambda p:p.stat().st_mtime_ns)
-  path.chmod(0o600)
- before=path.read_bytes();(cwd/'probe-original-input').write_bytes(before);after=before+b'\n# original input changed during owned runtime probe\n';path.write_bytes(after)
- if mode=='probe-compose-drift': path.chmod(0o400)
- (cwd/'probe-drift.json').write_text(json.dumps({'command':'ps','path':str(path),'before_sha256':hashlib.sha256(before).hexdigest(),'after_sha256':hashlib.sha256(after).hexdigest()}))
 def save():
  payload=json.dumps(state)
  pending=cwd/('state.'+str(os.getpid())+'.pending')
@@ -1114,7 +1101,6 @@ if args and args[0]=='exec':
   elif args[i].startswith('-'): sys.exit(19)
   else: break
  if i>=len(args) or args[i]!=state['id']: sys.exit(23)
- if mode=='exec-fail': sys.exit(18)
  script=next((arg for arg in args if 'patch_alias() {' in arg),None)
  if script is not None:
   import re
@@ -1135,15 +1121,11 @@ if args and args[0]=='compose':
    while not (root/'stack0/state-publish-ready').exists():
     if time.monotonic()>deadline: raise TimeoutError('private sibling publication control')
     time.sleep(.01)
-  if mode=='marker-write-fail':
-   parent=root/'home/.effigy/runtime';parent.mkdir(parents=True,exist_ok=True)
-   (parent/'host-container-leases').write_text('exclusive admission write fault')
   if mode=='up-fail': sys.exit(17)
   if mode=='interrupt':
    import signal
    os.kill(os.getppid(),signal.SIGTERM)
  elif sub=='exec':
-  if mode=='exec-fail': sys.exit(18)
   with socket.create_connection(('127.0.0.1',state['port']),timeout=1) as c:
    c.sendall(b'production-exec\n');assert c.makefile('rb').readline()==(state['identity']+':production-exec\n').encode()
  elif sub in ['restart','down']: sys.exit(91)
@@ -1161,22 +1143,11 @@ if args and args[0]=='ps':
    print(s['project']+'-db-1\t'+s['project']+'\t'+str(s['checkout'])+'\t\t'+(r['token'] if r else ''))
   elif '{{.Names}}' in args: print(s['project']+'-db-1')
   elif '--format' in args: print(s['project']+'-db-1\tUp 1 minute\t127.0.0.1:'+str(s['port'])+'->'+str(s['container_port'])+'/tcp\t'+s['project']+'\t'+s['checkout']+'\t'+('undeclared' if s['mode']=='orphan' else 'db')+'\tfalse')
- if mode=='foreign-stopped-sibling' and '--format' in args:
-  # A stopped declared sibling of this same project, owned by another
-  # checkout. A project-wide Compose up would start or recreate it.
-  print(state['project']+'-db-2\tExited (0) 5 minutes ago\t\t'+state['project']+'\t'+str(root/'stack1')+'\tdb\tfalse')
  sys.exit(0)
 if args and args[0]=='inspect':
- requested=args[args.index('inspect')+1]
- if mode=='foreign-stopped-sibling' and requested.endswith('-db-2'):
-  print(json.dumps([{'Id':'b'*64,'Name':'/'+state['project']+'-db-2','State':{'Status':'exited','Running':False},'Config':{'Labels':{'com.docker.compose.project':state['project'],'com.docker.compose.service':'db','com.docker.compose.oneoff':'false','com.docker.compose.project.working_dir':str(root/'stack1')}},'Mounts':[],'NetworkSettings':{'Ports':{}}}]))
-  sys.exit(0)
  labels={'com.docker.compose.project':state['project'],'com.docker.compose.service':'db','com.docker.compose.oneoff':'false','com.docker.compose.project.working_dir':str(cwd)}
  r=record(state)
  if r: labels['com.effigy.scope']=r['token']
- if mode=='scope-unexpected': labels['com.effigy.scope']='foreign-scope'
- if mode=='scope-null': labels['com.effigy.scope']=None
- if mode=='scope-empty': labels['com.effigy.scope']=''
  if mode=='shared': labels['com.effigy.scope']='foreign-scope'
  if mode=='orphan': labels['com.docker.compose.service']='undeclared'
  if mode=='foreign': labels['com.docker.compose.project']='foreign-project'

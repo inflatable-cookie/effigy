@@ -4,11 +4,12 @@
 
 use effigy_test_support::process::FixtureCommandExt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
+
+use crate::fake_containers::{effigy, install, path_with, Backend};
 
 const MANIFEST: &str = "[tasks]\nbuild = \"true\"\n";
 
@@ -17,7 +18,7 @@ pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) home: PathBuf,
     pub(super) state: PathBuf,
-    pub(super) path: String,
+    bin: PathBuf,
 }
 
 impl Fixture {
@@ -31,15 +32,13 @@ impl Fixture {
         let state = root.join("runtime");
         fs::create_dir_all(&bin).expect("bin dir");
         fs::create_dir_all(&state).expect("state dir");
-        write_executable(&bin.join("docker"), &fake_runtime_script("docker"));
-        write_executable(&bin.join("colima"), &fake_runtime_script("colima"));
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+        install(&bin, include_str!("../support/fake_resource_ledger.sh"));
         Self {
             owned,
             root,
             home,
             state,
-            path,
+            bin,
         }
     }
 
@@ -137,55 +136,31 @@ impl Fixture {
             .collect()
     }
 
+    /// An `effigy` command against this fixture's runtime.
+    pub(super) fn effigy(&self, backend: Backend) -> Command {
+        effigy(&self.home, &self.bin, backend)
+    }
+
     pub(super) fn run(&self, args: &[&str]) -> Output {
         self.run_in(&self.root, args)
     }
 
     /// A `--json` run against `repo`, which need not be the fixture's root.
     pub(super) fn run_in(&self, repo: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--json")
-            .arg("--repo")
-            .arg(repo)
-            .args(args)
-            .env("NO_COLOR", "1")
-            .env("HOME", &self.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env("EFFIGY_TEST_RUNTIME_STATE", &self.state)
-            .env("PATH", &self.path)
-            .output_owned()
-            .expect("run effigy")
-    }
-
-    pub(super) fn run_without_repo(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .args(args)
-            .current_dir(cwd)
-            .env("NO_COLOR", "1")
-            .env("HOME", &self.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env("EFFIGY_TEST_RUNTIME_STATE", &self.state)
-            .env("PATH", &self.path)
-            .output_owned()
-            .expect("run effigy outside a repository")
+        self.run_json(Backend::Docker, repo, args)
     }
 
     pub(super) fn run_with_colima(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--json")
-            .arg("--repo")
-            .arg(&self.root)
+        self.run_json(Backend::DetectedColima, &self.root, args)
+    }
+
+    fn run_json(&self, backend: Backend, repo: &Path, args: &[&str]) -> Output {
+        self.effigy(backend)
+            .args(["--json", "--repo"])
+            .arg(repo)
             .args(args)
-            .env("NO_COLOR", "1")
-            .env("HOME", &self.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
-            .env_remove("EFFIGY_COMPOSE_BACKEND")
-            .env("EFFIGY_TEST_RUNTIME_STATE", &self.state)
-            .env("PATH", &self.path)
             .output_owned()
-            .expect("run effigy with scripted Colima")
+            .expect("run effigy")
     }
 
     pub(super) fn retire(&self, args: &[&str]) -> (bool, Value) {
@@ -194,16 +169,10 @@ impl Fixture {
 
     /// A run without `--json`: the command's own human text on stdout.
     pub(super) fn run_human(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_effigy"))
+        self.effigy(Backend::Docker)
             .arg("--repo")
             .arg(&self.root)
             .args(args)
-            .env("NO_COLOR", "1")
-            .env("HOME", &self.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env("EFFIGY_TEST_RUNTIME_STATE", &self.state)
-            .env("PATH", &self.path)
             .output_owned()
             .expect("run effigy without --json")
     }
@@ -243,184 +212,6 @@ pub(super) fn append(path: &Path, line: &str) {
         .open(path)
         .expect("open state file");
     writeln!(file, "{line}").expect("write state line");
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("write executable");
-    let mut perms = fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
-}
-
-/// A scripted backend. It answers the three listings retirement reads, records
-/// every call, and refuses to delete a name that is marked in use.
-fn fake_runtime_script(program: &str) -> String {
-    format!(
-        r#"#!/bin/sh
-set -u
-state="$EFFIGY_TEST_RUNTIME_STATE"
-printf '%s %s\n' "{program}" "$*" >> "$state/calls.log"
-case "{program}" in
-  colima)
-    case "${{1:-}}" in
-      list) if [ -f "$state/colima" ]; then cat "$state/colima"; fi ;;
-      status) printf 'Running\n' ;;
-      ssh) printf 'worker:containerd\n' ;;
-      nerdctl)
-        shift
-        profile=effigy
-        while [ "$#" -gt 0 ]; do
-          case "$1" in
-            --profile) profile="$2"; shift 2 ;;
-            --) shift; break ;;
-            *) shift ;;
-          esac
-        done
-        EFFIGY_TEST_RUNTIME_PROFILE="$profile" docker "$@"
-        exit $?
-        ;;
-    esac
-    exit 0
-    ;;
-esac
-contains() {{ printf '%s' "$1" | grep -q -- "$2"; }}
-case "$*" in
-  "ps -a "*)
-    if [ -f "$state/fail-ps" ]; then
-      printf 'daemon unreachable\n' >&2
-      exit 1
-    fi
-    awk -F'|' -v profile="${{EFFIGY_TEST_RUNTIME_PROFILE:-}}" 'NF && ($9 == profile) {{ print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 }}' "$state/containers" 2>/dev/null
-    ;;
-  "ps --all"*|"ps -a"|"version"*|"info"*)
-    if [ -f "$state/fail-ps" ]; then
-      printf 'daemon unreachable\n' >&2
-      exit 1
-    fi
-    exit 0
-    ;;
-  "volume ls"*)
-    if [ -f "$state/fail-volume-ls" ]; then
-      printf 'volume listing failed\n' >&2
-      exit 1
-    fi
-    cut -d'|' -f1 "$state/volumes" 2>/dev/null
-    ;;
-  "volume inspect "*)
-    shift
-    first=1
-    printf '['
-    for name in "$@"; do
-      line=$(grep "^$name|" "$state/volumes" 2>/dev/null | head -1)
-      [ -n "$line" ] || continue
-      project=$(printf '%s' "$line" | cut -d'|' -f2)
-      checkout=$(printf '%s' "$line" | cut -d'|' -f3)
-      repo=$(printf '%s' "$line" | cut -d'|' -f4)
-      scope=$(printf '%s' "$line" | cut -d'|' -f5)
-      persist=$(printf '%s' "$line" | cut -d'|' -f6)
-      labels=""
-      if [ -n "$project" ]; then
-        labels="$labels,\"com.docker.compose.project\":\"$project\""
-        if [ -n "$checkout$repo" ]; then
-          labels="$labels,\"com.effigy.project\":\"$project\""
-        fi
-      fi
-      [ -n "$checkout" ] && labels="$labels,\"com.effigy.checkout\":\"$checkout\""
-      [ -n "$repo" ] && labels="$labels,\"com.effigy.repo-root\":\"$repo\""
-      [ -n "$scope" ] && labels="$labels,\"com.effigy.scope\":\"$scope\""
-      [ -n "$persist" ] && labels="$labels,\"com.effigy.persist\":\"$persist\""
-      [ $first -eq 0 ] && printf ','
-      first=0
-      printf '{{"Name":"%s","Labels":{{%s}}}}' "$name" "$(printf '%s' "$labels" | sed 's/^,//')"
-    done
-    printf ']\n'
-    ;;
-  "network ls"*)
-    project=""
-    for arg in "$@"; do
-      case "$arg" in
-        label=com.docker.compose.project=*) project="${{arg#label=com.docker.compose.project=}}" ;;
-      esac
-    done
-    if [ -z "$project" ]; then
-      cut -d'|' -f1 "$state/networks" 2>/dev/null
-    else
-      sed -n "s/^\([^|]*\)|$project\$/\1/p" "$state/networks" 2>/dev/null
-    fi
-    ;;
-  "stop "*)
-    # `stop [-t <seconds>] <name>...`: every named container stops.
-    shift
-    if [ "${{1:-}}" = "-t" ]; then shift 2; fi
-    for name in "$@"; do
-      grep -vx "$name" "$state/running" > "$state/running.tmp" 2>/dev/null || true
-      mv "$state/running.tmp" "$state/running" 2>/dev/null || true
-    done
-    ;;
-  "rm -f "*)
-    # `rm -f [-v] <name>...`: each name is removed or refused on its own, and a
-    # refusal fails the command after the others have gone, as the runtime does.
-    # `-v` also drops anonymous volumes associated with the removed containers.
-    shift 2
-    remove_anon=0
-    if [ "${{1:-}}" = "-v" ]; then
-      remove_anon=1
-      shift
-    fi
-    status=0
-    for name in "$@"; do
-      # A kill of a running `restart: unless-stopped` container is an exit the
-      # runtime undoes: the container comes back under the same name.
-      if grep -qx "$name" "$state/running" 2>/dev/null && grep -qx "$name" "$state/unless-stopped" 2>/dev/null; then
-        printf '%s\n' "$name" >> "$state/restarts"
-        continue
-      fi
-      if grep -qx "$name" "$state/locked" 2>/dev/null; then
-        printf 'container removal failed\n' >&2
-        status=1
-        continue
-      fi
-      grep -v "^$name|" "$state/containers" > "$state/containers.tmp" 2>/dev/null || true
-      mv "$state/containers.tmp" "$state/containers" 2>/dev/null || true
-      if [ "$remove_anon" -eq 1 ] && [ -f "$state/anon_volumes" ]; then
-        grep -v "^$name|" "$state/anon_volumes" > "$state/anon_volumes.tmp" 2>/dev/null || true
-        mv "$state/anon_volumes.tmp" "$state/anon_volumes" 2>/dev/null || true
-      fi
-    done
-    exit $status
-    ;;
-  "volume rm "*)
-    shift 2
-    status=0
-    for name in "$@"; do
-      if grep -qx "$name" "$state/locked" 2>/dev/null; then
-        printf 'Error response from daemon: remove %s: volume is in use\n' "$name" >&2
-        status=1
-        continue
-      fi
-      grep -v "^$name|" "$state/volumes" > "$state/volumes.tmp" 2>/dev/null || true
-      mv "$state/volumes.tmp" "$state/volumes" 2>/dev/null || true
-    done
-    exit $status
-    ;;
-  "network rm "*)
-    shift 2
-    status=0
-    for name in "$@"; do
-      if grep -qx "$name" "$state/locked" 2>/dev/null; then
-        printf 'network removal failed\n' >&2
-        status=1
-        continue
-      fi
-      grep -v "^$name|" "$state/networks" > "$state/networks.tmp" 2>/dev/null || true
-      mv "$state/networks.tmp" "$state/networks" 2>/dev/null || true
-    done
-    exit $status
-    ;;
-esac
-exit 0
-"#
-    )
 }
 
 pub(super) fn names(values: &Value) -> Vec<String> {
@@ -764,8 +555,12 @@ fn dead_retire_works_outside_a_repository_without_a_manifest() {
     fs::create_dir(&cwd).expect("outside-repo cwd");
     assert!(!cwd.join("effigy.toml").exists());
 
-    let output =
-        fixture.run_without_repo(&cwd, &["container", "retire", "--dead", "--yes", "--json"]);
+    let output = fixture
+        .effigy(Backend::Docker)
+        .args(["container", "retire", "--dead", "--yes", "--json"])
+        .current_dir(&cwd)
+        .output_owned()
+        .expect("run effigy outside a repository");
     let (ok, report) = report(&output);
     assert!(ok, "{report} ({output:?})");
     assert_eq!(report["schema"], "effigy.container.retire-dead.v1");
@@ -960,8 +755,7 @@ fn the_scripted_runtime_restarts_a_killed_unless_stopped_container() {
     fixture.running_unless_stopped("web-1");
     let output = Command::new("docker")
         .args(["rm", "-f", "web-1"])
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
+        .env("PATH", path_with(&fixture.bin))
         .output_owned()
         .expect("scripted docker");
     assert!(output.status.success(), "{output:?}");
@@ -1590,17 +1384,12 @@ fn endpoint_listing_failure_is_never_treated_as_empty() {
         fs::write(wt.join("effigy.toml"), MANIFEST).expect("manifest");
 
         let run_case = |repo: &Path, args: &[&str]| {
-            let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            let output = fixture
+                .effigy(Backend::Docker)
                 .args(["--json", "--repo"])
                 .arg(repo)
                 .args(args)
-                .env("NO_COLOR", "1")
-                .env("HOME", &fixture.home)
-                .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-                .env("EFFIGY_COMPOSE_BACKEND", "docker")
                 .env("DOCKER_HOST", "tcp://127.0.0.1:2375")
-                .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-                .env("PATH", &fixture.path)
                 .output_owned()
                 .expect("run retire with failing endpoint");
             report(&output)

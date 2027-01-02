@@ -42,6 +42,14 @@ pub(super) fn temp_workspace(name: &str) -> PathBuf {
     root
 }
 
+/// The doctor reports files it finds in the Effigy home, so a doctor test must
+/// never look in the operator's real one.
+pub(super) fn with_private_effigy_home<T>(run: impl FnOnce() -> T) -> T {
+    let home = effigy_test_support::Fixture::new("effigy-private-home-")
+        .expect("create private Effigy home");
+    effigy_containers::with_test_effigy_home(home.path(), run)
+}
+
 pub(super) fn with_cwd<F, T>(cwd: &Path, f: F) -> T
 where
     F: FnOnce() -> T,

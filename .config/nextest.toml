@@ -47,7 +47,7 @@ filter = 'test(container_up_exposure_tests::)'
 test-group = "cold-start"
 
 [[profile.default.overrides]]
-filter = 'test(/^command_behavior_tests::(cli_deep_doctor_timeout_terminates_(git_identity|health_process)_tree|cli_fast_doctor_timeout_terminates_cargo_metadata_tree|doctor_git_cli_(serial_observer_counterexample|deliberately_late_descendant))$/)'
+filter = 'test(/^command_behavior_tests::(cli_deep_doctor_timeout_terminates_health_process_tree|cli_fast_doctor_timeout_terminates_cargo_metadata_tree)$/)'
 test-group = "cold-start"
 
 [[profile.default.overrides]]

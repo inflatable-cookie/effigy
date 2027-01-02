@@ -935,7 +935,9 @@ mod tests {
             state: "parked".into(),
         };
         effigy_kernel::supervise::park::write_snapshot(&state, &holder).expect("snapshot");
-        let diagnostics = super::collect_runtime_diagnostics(&root, None).expect("doctor");
+        let diagnostics = crate::contract_test_support::with_private_effigy_home(|| {
+            super::collect_runtime_diagnostics(&root, None).expect("doctor")
+        });
         let finding = diagnostics
             .findings
             .iter()

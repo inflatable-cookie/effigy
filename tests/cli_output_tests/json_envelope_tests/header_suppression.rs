@@ -7,6 +7,7 @@
 //! marker from a host-process supervisor (effigy#330).
 
 use super::temp_workspace;
+use crate::support::private_effigy_home;
 use effigy_test_support::process::FixtureCommandExt;
 use serde_json::Value;
 use std::fs;
@@ -27,6 +28,7 @@ fn effigy_command(root: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("NO_COLOR", "1")
         .env(MARKER, "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .stdin(std::process::Stdio::null());
     command
 }

@@ -26,6 +26,13 @@ pub(super) fn temp_workspace(name: &str) -> PathBuf {
     root
 }
 
+/// An empty Effigy home for a command that would otherwise read the operator's
+/// real one. Pass it as `EFFIGY_TEST_CONTAINERS_HOME`.
+pub(super) fn private_effigy_home() -> PathBuf {
+    effigy_test_support::Fixture::thread_lifetime("effigy-private-home-")
+        .expect("owned private Effigy home")
+}
+
 // Use only when the real binary's invocation cwd enters task execution.
 // Discovery and explicit --repo fixtures retain their separate OS-temp roots.
 pub(super) fn temp_execution_workspace(name: &str) -> PathBuf {
@@ -48,25 +55,6 @@ pub(super) fn wait_for_path_exists(path: &Path, timeout: Duration, label: &str) 
         assert!(
             started.elapsed() < timeout,
             "{label} was not created in time: {}",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-pub(super) fn wait_for_positive_pid(path: &Path, timeout: Duration, label: &str) -> u32 {
-    let started = Instant::now();
-    loop {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(pid) = contents.trim().parse::<u32>() {
-                if pid > 0 {
-                    return pid;
-                }
-            }
-        }
-        assert!(
-            started.elapsed() < timeout,
-            "{label} did not contain a pid in time: {}",
             path.display()
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -146,6 +134,7 @@ pub(super) fn run_json_cli_command(root: &Path, args: &[&str]) -> Output {
     }
     command
         .env("NO_COLOR", "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("run effigy")
 }
@@ -158,6 +147,7 @@ pub(super) fn run_cli_command(root: &Path, args: &[&str]) -> Output {
     }
     command
         .env("NO_COLOR", "1")
+        .env("EFFIGY_TEST_CONTAINERS_HOME", private_effigy_home())
         .output_owned()
         .expect("run effigy")
 }

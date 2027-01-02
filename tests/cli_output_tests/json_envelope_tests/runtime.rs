@@ -1,416 +1,55 @@
-use super::super::support::parse_stdout_json;
-use super::super::support::{FixtureCommandExt, OwnedCliChild};
+use super::super::support::{
+    parse_stdout_json, write_manifest_task, FixtureCommandExt, OwnedCliChild,
+};
 use super::*;
 use std::path::Path;
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
-use crate::sentinel::Sentinels;
-
-const LOCK_HOLDER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
-
-struct HeldCliTask {
-    child: Option<OwnedCliChild>,
-    task_pid_path: std::path::PathBuf,
-    ready_path: std::path::PathBuf,
-    release_path: std::path::PathBuf,
-    task_pid: Option<u32>,
-    cli_group_pid: u32,
+/// A `dev` run that holds its checkout until the test releases it. The holding
+/// task waits for a file, not a clock, so a loaded host cannot end it early.
+struct HeldDev {
+    root: std::path::PathBuf,
+    owner: OwnedCliChild,
 }
 
-impl HeldCliTask {
-    fn spawn(
-        root: &Path,
-        args: &[&str],
-        task_pid_path: std::path::PathBuf,
-        ready_path: std::path::PathBuf,
-        release_path: std::path::PathBuf,
-    ) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        command
+impl HeldDev {
+    fn start(root_name: &str) -> Self {
+        let root = temp_workspace(root_name);
+        write_manifest_task(&root, "dev", "while [ ! -f release ]; do sleep 0.05; done");
+        let owner = Command::new(env!("CARGO_BIN_EXE_effigy"))
             .arg("--repo")
-            .arg(root)
-            .args(args)
+            .arg(&root)
+            .arg("dev")
             .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Own a fresh group rooted at the exact CLI child so cleanup can safely
-        // stop the shell and any helper process it starts.
-        let child = command.spawn_owned().expect("spawn lock holder");
-        let cli_group_pid = child.id();
-        Self {
-            child: Some(child),
-            task_pid_path,
-            ready_path,
-            release_path,
-            task_pid: None,
-            cli_group_pid,
+            .stderr(Stdio::piped())
+            .spawn_owned()
+            .expect("spawn holding command");
+        let held = Self { root, owner };
+        // The owner holds the gate once its run reads `running`.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while held.status()["result"]["state"] != "running" {
+            assert!(Instant::now() < deadline, "owner never held `dev`");
+            std::thread::sleep(Duration::from_millis(50));
         }
+        held
     }
 
-    /// The holder is ready once its task wrote the readiness marker and still
-    /// lives: a running task holds its gate for exactly that long (K2).
-    fn wait_until_ready(&mut self, timeout: Duration) -> Result<u32, String> {
-        let startup_deadline = self.child.as_ref().expect("holder child").deadline();
-        let mut task_started = None;
-        loop {
-            self.refresh_task_pid();
-            if let Some(status) = self.try_wait()? {
-                let output = self.take_output()?;
-                return Err(format!(
-                    "lock holder exited before readiness (ready={}): {}",
-                    self.ready_path.display(),
-                    describe_output(&output, status)
-                ));
-            }
-
-            if let Some(task_pid) = self.task_pid {
-                task_started.get_or_insert_with(Instant::now);
-                if self.ready_path.exists() && process_is_live(task_pid)? {
-                    return Ok(task_pid);
-                }
-            }
-
-            // The unchanged readiness budget belongs to the started task.
-            // Cold CLI/metadata/admission entry has its existing absolute
-            // fixture deadline; neither phase can reset that outer deadline.
-            let readiness_expired =
-                task_started.is_some_and(|started: Instant| started.elapsed() >= timeout);
-            if readiness_expired || Instant::now() >= startup_deadline {
-                let readiness = fs::read_to_string(&self.ready_path)
-                    .unwrap_or_else(|error| format!("unavailable ({error})"));
-                let child_result = self.release_and_reap();
-                let child_diagnostic = match child_result {
-                    Ok(output) => describe_output(&output, output.status),
-                    Err(error) => error,
-                };
-                let phase = if readiness_expired {
-                    "task_readiness"
-                } else {
-                    "cli_startup"
-                };
-                return Err(format!(
-                    "lock holder did not reach readiness (phase={phase}) within {timeout:?} (ready={} contents={readiness:?}); {child_diagnostic}",
-                    self.ready_path.display(),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn status(&self) -> Value {
+        parse_stdout_json(&run_json_cli_command(
+            &self.root,
+            &["tasks", "status", "dev"],
+        ))
     }
 
-    fn assert_holding(&mut self, task_pid: u32) -> Result<(), String> {
-        self.refresh_task_pid();
-        if !self.ready_path.exists() {
-            return Err(format!(
-                "holder readiness disappeared: {}",
-                self.ready_path.display()
-            ));
-        }
-        if self.task_pid != Some(task_pid) || !process_is_live(task_pid)? {
-            return Err(format!("task owner process {task_pid} is no longer alive"));
-        }
-        if let Some(status) = self.try_wait()? {
-            let output = self.take_output()?;
-            return Err(format!(
-                "CLI holder exited while lock was expected live: {}",
-                describe_output(&output, status)
-            ));
-        }
-        Ok(())
+    /// End the run normally and wait for its process group to go.
+    fn release(mut self) -> std::path::PathBuf {
+        fs::write(self.root.join("release"), b"released").expect("release the owner");
+        assert!(self.owner.wait().expect("owner exit").success());
+        assert!(self.owner.group_closed(), "the owner left a process behind");
+        self.root
     }
-
-    fn release_and_reap(&mut self) -> Result<Output, String> {
-        if let Err(error) = self.signal_release() {
-            self.force_cleanup();
-            return Err(error);
-        }
-
-        let deadline = Instant::now() + LOCK_HOLDER_EXIT_TIMEOUT;
-        loop {
-            match self.try_wait() {
-                Ok(Some(status)) => {
-                    let output = self.take_output()?;
-                    if let Some(task_pid) = self.task_pid {
-                        if !wait_for_process_gone(task_pid, Duration::from_millis(300)) {
-                            self.force_cleanup();
-                            return Err(format!(
-                                "task process {task_pid} remained after CLI exit: {}",
-                                describe_output(&output, status)
-                            ));
-                        }
-                    }
-                    if !wait_for_process_group_gone(self.cli_group_pid, Duration::from_millis(300))
-                    {
-                        self.force_cleanup();
-                        return Err(format!(
-                            "owned CLI process group {} remained after holder exit: {}",
-                            self.cli_group_pid,
-                            describe_output(&output, status)
-                        ));
-                    }
-                    return Ok(output);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.force_cleanup();
-                    return Err(error);
-                }
-            }
-
-            if Instant::now() >= deadline {
-                self.force_cleanup();
-                let output = self.take_output();
-                return Err(format!(
-                    "lock holder did not exit after release within {LOCK_HOLDER_EXIT_TIMEOUT:?}; {}",
-                    output
-                        .map(|output| format!(
-                            "status={} stdout={:?} stderr={:?}",
-                            output.status,
-                            String::from_utf8_lossy(&output.stdout),
-                            String::from_utf8_lossy(&output.stderr)
-                        ))
-                        .unwrap_or_else(|error| error)
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn signal_release(&mut self) -> Result<(), String> {
-        fs::write(&self.release_path, b"release\n").map_err(|error| {
-            format!(
-                "could not release task through its private file {}: {error}",
-                self.release_path.display()
-            )
-        })
-    }
-
-    fn refresh_task_pid(&mut self) {
-        if let Ok(contents) = fs::read_to_string(&self.task_pid_path) {
-            if let Ok(pid) = contents.trim().parse::<u32>() {
-                if pid > 0 {
-                    self.task_pid = Some(pid);
-                }
-            }
-        }
-    }
-
-    fn try_wait(&mut self) -> Result<Option<ExitStatus>, String> {
-        self.child
-            .as_mut()
-            .map(OwnedCliChild::try_wait)
-            .transpose()
-            .map_err(|error| format!("could not inspect lock holder child: {error}"))
-            .map(Option::flatten)
-    }
-
-    fn take_output(&mut self) -> Result<Output, String> {
-        self.child
-            .take()
-            .ok_or_else(|| "lock holder output was already collected".to_owned())?
-            .wait_with_output()
-            .map_err(|error| format!("could not collect lock holder output: {error}"))
-    }
-
-    fn force_cleanup(&mut self) {
-        // The private release file is cooperative task cleanup; a reaped CLI
-        // or stale PID file never authorizes a process-group signal.
-        let _ = self.signal_release();
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.terminate_and_wait();
-        }
-        if let Some(task_pid) = self.task_pid {
-            let _ = wait_for_process_gone(task_pid, Duration::from_secs(2));
-        }
-    }
-}
-
-impl Drop for HeldCliTask {
-    fn drop(&mut self) {
-        if self.child.is_none() {
-            return;
-        }
-        let _ = self.signal_release();
-        if self.release_and_reap().is_err() {
-            self.force_cleanup();
-        }
-    }
-}
-
-fn write_held_task_manifest(root: &Path, task: &str, run: &str) {
-    fs::write(
-        root.join("effigy.toml"),
-        format!("[tasks.{task}]\nrun = {run:?}\n"),
-    )
-    .expect("write lock-holder manifest");
-}
-
-fn held_task_command(task_pid_path: &Path, ready_path: &Path, release_path: &Path) -> String {
-    format!(
-        "printf '%s\\n' \"$$\" > {}; printf 'ready\\n' > {}; while [ ! -f {} ]; do sleep 0.01; done",
-        shell_quote(task_pid_path),
-        shell_quote(ready_path),
-        shell_quote(release_path),
-    )
-}
-
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
-
-fn describe_output(output: &Output, status: ExitStatus) -> String {
-    format!(
-        "status={status} stdout={:?} stderr={:?}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-fn process_is_live(pid: u32) -> Result<bool, String> {
-    #[cfg(unix)]
-    {
-        use nix::errno::Errno;
-        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
-            Ok(()) | Err(Errno::EPERM) => Ok(true),
-            Err(Errno::ESRCH) => Ok(false),
-            Err(error) => Err(format!("could not inspect owned process {pid}: {error}")),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        Ok(true)
-    }
-}
-
-fn process_group_is_live(pid: u32) -> Result<bool, String> {
-    #[cfg(unix)]
-    {
-        use nix::errno::Errno;
-        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-(pid as i32)), None) {
-            Ok(()) | Err(Errno::EPERM) => Ok(true),
-            Err(Errno::ESRCH) => Ok(false),
-            Err(error) => Err(format!(
-                "could not inspect owned process group {pid}: {error}"
-            )),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        Ok(true)
-    }
-}
-
-fn wait_for_process_group_gone(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !process_group_is_live(pid).unwrap_or(true) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn wait_for_process_gone(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !process_is_live(pid).unwrap_or(true) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn held_task_paths(
-    root: &Path,
-    suffix: &str,
-) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-    (
-        root.join(format!("{suffix}-task-pid")),
-        root.join(format!("{suffix}-ready")),
-        root.join(format!("{suffix}-release")),
-    )
-}
-
-fn assert_json_lock_conflict_is_held(
-    root_name: &str,
-    manifest_task: &str,
-    owner_args: &[&str],
-    contender_args: &[&str],
-    command_name: &str,
-    message_fragments: &[&str],
-) {
-    let root = temp_workspace(root_name);
-    let (task_pid_path, ready_path, release_path) = held_task_paths(&root, "holder");
-    write_held_task_manifest(
-        &root,
-        manifest_task,
-        &held_task_command(&task_pid_path, &ready_path, &release_path),
-    );
-
-    let mut holder = HeldCliTask::spawn(&root, owner_args, task_pid_path, ready_path, release_path);
-    let task_pid = holder
-        .wait_until_ready(Duration::from_secs(5))
-        .unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
-    holder
-        .assert_holding(task_pid)
-        .unwrap_or_else(|diagnostic| panic!("holder was not ready: {diagnostic}"));
-
-    let output = run_json_cli_command(&root, contender_args);
-    holder
-        .assert_holding(task_pid)
-        .unwrap_or_else(|diagnostic| {
-            panic!("holder ended before contender assertion: {diagnostic}")
-        });
-
-    assert!(!output.status.success());
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["schema"], "effigy.command.v1");
-    assert_eq!(parsed["ok"], false);
-    assert_eq!(parsed["command"]["kind"], "task");
-    assert_eq!(parsed["command"]["name"], command_name);
-    assert_eq!(parsed["error"]["kind"], "refused");
-    let message = parsed["error"]["message"]
-        .as_str()
-        .expect("lock conflict error message");
-    for fragment in message_fragments {
-        assert!(
-            message.contains(fragment),
-            "lock conflict message missed {fragment:?}: {message}"
-        );
-    }
-
-    holder
-        .assert_holding(task_pid)
-        .unwrap_or_else(|diagnostic| {
-            panic!("holder did not stay alive through assertion: {diagnostic}")
-        });
-    let holder_output = holder
-        .release_and_reap()
-        .unwrap_or_else(|diagnostic| panic!("could not release/reap holder: {diagnostic}"));
-    assert!(
-        holder_output.status.success(),
-        "released holder failed: {}",
-        describe_output(&holder_output, holder_output.status)
-    );
-
-    let released = run_json_cli_command(&root, contender_args);
-    assert!(
-        released.status.success(),
-        "released lock still conflicted: {}",
-        String::from_utf8_lossy(&released.stdout)
-    );
-    let released_json = parse_stdout_json(&released);
-    assert_eq!(released_json["schema"], "effigy.command.v1");
-    assert_eq!(released_json["ok"], true);
-    assert_eq!(released_json["command"]["name"], command_name);
 }
 
 #[test]
@@ -427,75 +66,45 @@ fn cli_json_mode_task_wraps_task_run_payload() {
 
 #[test]
 fn cli_json_mode_lock_conflict_wraps_runner_failure() {
-    assert_json_lock_conflict_is_held(
-        "cli-json-lock-conflict",
-        "dev",
-        &["dev"],
-        &["dev"],
-        "dev",
-        // The refusal names the holding run and only commands the CLI
-        // accepts (`effigy tasks status` does not resolve a managed profile).
-        &[
-            "`dev` is already running",
-            "`effigy run status ",
-            "`effigy run stop ",
-            "`effigy runs`",
-        ],
-    );
+    let held = HeldDev::start("cli-json-lock-conflict");
+
+    let output = run_json_cli_command(&held.root, &["dev"]);
+    assert!(!output.status.success());
+    let parsed = parse_stdout_json(&output);
+    assert_eq!(parsed["schema"], "effigy.command.v1");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["command"]["kind"], "task");
+    assert_eq!(parsed["command"]["name"], "dev");
+    assert_eq!(parsed["error"]["kind"], "refused");
+    let message = parsed["error"]["message"]
+        .as_str()
+        .expect("lock conflict error message");
+    // The refusal names the holding run and only commands the CLI accepts
+    // (`effigy tasks status` does not resolve a managed profile).
+    for fragment in [
+        "`dev` is already running",
+        "`effigy run status ",
+        "`effigy run stop ",
+        "`effigy runs`",
+    ] {
+        assert!(message.contains(fragment), "missed {fragment:?}: {message}");
+    }
+    assert_eq!(held.status()["result"]["state"], "running");
+
+    let root = held.release();
+    let released = run_json_cli_command(&root, &["dev"]);
+    assert!(released.status.success(), "still conflicted: {released:?}");
+    let released = parse_stdout_json(&released);
+    assert_eq!(released["schema"], "effigy.command.v1");
+    assert_eq!(released["ok"], true);
+    assert_eq!(released["command"]["name"], "dev");
 }
 
 #[test]
 fn cli_lock_wait_timeout_keeps_owner_on_status_and_omits_json_from_text_stdout() {
-    let root = temp_workspace("cli-lock-wait-timeout-status");
-    // The owner holds the checkout until this test releases it. A wall clock
-    // here would let a loaded host spend the run the waiters are proved
-    // against, so the holding task waits for an event the test controls.
-    fs::write(
-        root.join("effigy.toml"),
-        "[tasks.dev]\nrun = \"while [ ! -f release ]; do sleep 0.05; done\"\n",
-    )
-    .expect("write manifest");
+    let held = HeldDev::start("cli-lock-wait-timeout-status");
 
-    let mut owner = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("dev")
-        .env("NO_COLOR", "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn_owned()
-        .expect("spawn holding command");
-
-    // The owner holds the gate once its run reads `running`.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let probe = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .arg("--json")
-            .arg("--repo")
-            .arg(&root)
-            .args(["tasks", "status", "dev"])
-            .env("NO_COLOR", "1")
-            .output_owned()
-            .expect("probe owner status");
-        let state = serde_json::from_slice::<Value>(&probe.stdout)
-            .ok()
-            .and_then(|parsed| parsed["result"]["state"].as_str().map(str::to_owned));
-        if state.as_deref() == Some("running") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "owner never held `dev`");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    let text = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("--lock-wait-ms")
-        .arg("150")
-        .arg("dev")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run timed-out waiter");
+    let text = run_cli_command(&held.root, &["--lock-wait-ms", "150", "dev"]);
     assert!(!text.status.success());
     let stdout = String::from_utf8(text.stdout).expect("utf8 stdout");
     let stderr = String::from_utf8(text.stderr).expect("utf8 stderr");
@@ -512,19 +121,9 @@ fn cli_lock_wait_timeout_keeps_owner_on_status_and_omits_json_from_text_stdout()
     assert!(!stderr.contains("effigy tasks status"), "{stderr}");
     assert_eq!(text.status.code(), Some(75), "a lock conflict exits 75");
 
-    let json = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--repo")
-        .arg(&root)
-        .arg("--json")
-        .arg("--lock-wait-ms")
-        .arg("150")
-        .arg("dev")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run json timed-out waiter");
+    let json = run_json_cli_command(&held.root, &["--lock-wait-ms", "150", "dev"]);
     assert!(!json.status.success());
-    let parsed: Value =
-        serde_json::from_str(&String::from_utf8(json.stdout).expect("utf8 json")).expect("json");
+    let parsed = parse_stdout_json(&json);
     assert_eq!(parsed["error"]["details"]["schema"], "effigy.lock-wait.v2");
     assert_eq!(parsed["error"]["details"]["wait_timeout_ms"], 150);
     assert!(parsed["error"]["details"]["holder"]["pid"].is_u64());
@@ -535,35 +134,16 @@ fn cli_lock_wait_timeout_keeps_owner_on_status_and_omits_json_from_text_stdout()
         "status_command must be a command the CLI accepts: {parsed}"
     );
 
-    let status = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json")
-        .arg("tasks")
-        .arg("status")
-        .arg("dev")
-        .arg("--repo")
-        .arg(&root)
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run tasks status");
     // The waiters never started a run of their own: the owner's run stays
     // current.
-    assert!(status.status.success(), "status failed: {status:?}");
-    let status_parsed: Value =
-        serde_json::from_str(&String::from_utf8(status.stdout).expect("utf8 status"))
-            .expect("json");
-    assert_eq!(status_parsed["result"]["state"], "running");
+    let status = held.status();
+    assert_eq!(status["result"]["state"], "running");
     assert!(
-        status_parsed["result"]["current"].is_object(),
-        "live owner missing: {status_parsed}"
+        status["result"]["current"].is_object(),
+        "live owner missing: {status}"
     );
-    assert_ne!(status_parsed["result"]["current"]["pid"], Value::Null);
-
-    let _sentinels = Sentinels::for_owner(owner.id(), Duration::from_secs(10));
-    // Release the owner now that every assertion above has read the run it
-    // held, rather than letting a timer end the run first.
-    fs::write(root.join("release"), b"released").expect("release the owner");
-    let _ = owner.kill();
-    let _ = owner.wait();
+    assert_ne!(status["result"]["current"]["pid"], Value::Null);
+    held.release();
 }
 
 fn write_failing_rhai_fixture(root: &Path, script: &str) {
