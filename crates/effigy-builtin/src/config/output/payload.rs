@@ -4,7 +4,6 @@ use serde_json::json;
 
 use crate::config::output::inspect::ConfigInspect;
 use crate::config::output::user;
-use crate::config::request::{ConfigSchemaTarget, ConfigTestRunner};
 use crate::response::render_optional_text_with_schema_text_fields_lazy;
 use crate::BuiltinError;
 use effigy_manifest::UserConfig;
@@ -43,11 +42,11 @@ pub(super) fn render_config_payload(
 ) -> Result<Option<String>, BuiltinError> {
     let mode = payload.mode.as_str();
     let minimal = payload.minimal;
-    let target = payload.target.map(ConfigSchemaTarget::as_str);
+    let target = payload.target;
     let bundle = payload.bundle;
     let bundle_inputs = payload.bundle_inputs;
     let bundle_git = payload.bundle_git;
-    let runner = payload.runner.map(ConfigTestRunner::as_str);
+    let runner = payload.runner;
     let manifest_path = payload.manifest_path;
     let evaluation_order = payload.evaluation_order;
     let include_graph = payload.include_graph;
@@ -97,13 +96,13 @@ pub(super) fn render_config_payload(
 pub(super) struct ConfigPayload {
     mode: ConfigPayloadMode,
     minimal: bool,
-    target: Option<ConfigSchemaTarget>,
+    target: Option<String>,
     bundle: Option<String>,
     /// Inspect mode only: the active bundle, its declared inputs and where
     /// each effective value came from.
     bundle_inputs: Option<serde_json::Value>,
     bundle_git: Option<effigy_manifest::BundleGitProvenance>,
-    runner: Option<ConfigTestRunner>,
+    runner: Option<String>,
     manifest_path: Option<String>,
     evaluation_order: Option<Vec<String>>,
     include_graph: Option<Vec<serde_json::Value>>,
@@ -151,19 +150,8 @@ impl ConfigPayload {
         Self::new(ConfigPayloadMode::Reference, text)
     }
 
-    pub(super) fn schema(
-        minimal: bool,
-        target: Option<ConfigSchemaTarget>,
-        bundle: Option<String>,
-        runner: Option<ConfigTestRunner>,
-        text: String,
-    ) -> Self {
-        let mut payload = Self::new(ConfigPayloadMode::Schema, text);
-        payload.minimal = minimal;
-        payload.target = target;
-        payload.bundle = bundle;
-        payload.runner = runner;
-        payload
+    pub(super) fn schema(text: String) -> Self {
+        Self::new(ConfigPayloadMode::Schema, text)
     }
 
     pub(super) fn inspect(inspect: ConfigInspect) -> Self {

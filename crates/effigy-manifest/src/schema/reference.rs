@@ -24,7 +24,7 @@ Rules that span keys are enforced by the loader. `<name>` stands for a key you
 choose and `[]` for a list item.
 ";
 
-pub(super) fn render_reference(schema: &Value) -> String {
+pub fn render_reference(schema: &Value) -> String {
     Renderer::new(schema).render()
 }
 

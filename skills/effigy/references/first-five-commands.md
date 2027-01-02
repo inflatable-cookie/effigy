@@ -66,16 +66,20 @@ run it.
 
 ## 4. `effigy config`
 
-Show resolved config — merged `effigy.toml` + `config/tasks.toml` +
-catalog imports + defaults. This is what Effigy actually sees, after
-inheritance.
+Show every `effigy.toml` setting with its type and description, grouped by
+section. The reference is generated from the manifest model and embedded in the
+binary, so it works offline and outside Effigy's repository.
 
-Expected: TOML or JSON dump. Useful when a task isn't behaving as expected —
-the merged view shows whether an override is in place.
+- `effigy config --schema` prints only the full JSON Schema for the manifest.
+- `effigy config --inspect` shows the effective merged config — `effigy.toml` +
+  includes + bundle defaults + catalog imports — and `--inspect --path <path>`
+  focuses one effective value and its source.
+- `effigy config path|get|set|unset` manages user-global machine settings.
 
-For machine parsing: `effigy --json config`.
+For machine parsing: `effigy --json config` or `effigy --json config --inspect`.
 
-Use this when merged config is the thing you need to inspect.
+Use bare `effigy config` to look up a setting or its accepted type; use
+`--inspect` when the effective merged config is what you need to check.
 
 ## 5. `effigy --json tasks`
 

@@ -6,16 +6,21 @@ use std::collections::BTreeMap;
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ManifestBundleBase {
     Path {
+        /// Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.
         dir: String,
     },
     Git {
+        /// Git URL of the bundle repository.
         url: String,
+        /// Branch, tag, or ref name to select; defaults to the bundle repository's default branch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r#ref: Option<String>,
+        /// Exact commit revision to pin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rev: Option<String>,
     },
     Oci {
+        /// OCI artifact reference of the bundle.
         url: String,
     },
 }
@@ -130,27 +135,35 @@ enum ManifestBundleBaseRepr {
 #[schemars(rename = "ManifestBundleBase")]
 enum ManifestBundleBaseTable {
     Path {
+        /// Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.
         dir: String,
     },
     Git {
+        /// Git URL of the bundle repository.
         url: String,
+        /// Branch, tag, or ref name to select; defaults to the bundle repository's default branch.
         #[serde(default)]
         r#ref: Option<String>,
+        /// Exact commit revision to pin.
         #[serde(default)]
         rev: Option<String>,
     },
     Oci {
+        /// OCI artifact reference of the bundle.
         url: String,
     },
 }
 
+/// Optional top-level bundle resolver for repo-local, git-hosted, or OCI-hosted manifest presets;
+/// bundle-defined inputs depend on the selected preset.
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[schemars(transform = crate::schema::reject_legacy_bundle_keys)]
 struct ManifestBundleConfigRepr {
-    /// Where the bundle comes from.
+    /// Where the bundle comes from: a path, git, or oci base.
     #[serde(default)]
     #[schemars(with = "Option<ManifestBundleBaseTable>")]
     base: Option<ManifestBundleBaseRepr>,
+    /// How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual.
     #[serde(default)]
     update: Option<ManifestSourceUpdate>,
     #[serde(default)]

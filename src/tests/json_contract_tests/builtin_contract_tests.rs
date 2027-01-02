@@ -24,7 +24,7 @@ fn builtin_config_json_contract_has_versioned_shape() {
     assert_eq!(parsed["mode"], "reference");
     assert!(parsed["text"]
         .as_str()
-        .is_some_and(|text| text.contains("effigy.toml Reference")));
+        .is_some_and(|text| text.contains("# 086 - Manifest Key Reference")));
 }
 
 #[test]

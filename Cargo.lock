@@ -995,6 +995,7 @@ dependencies = [
  "effigy-cli",
  "effigy-core",
  "effigy-env",
+ "effigy-json-schema",
  "effigy-kernel",
  "effigy-managed",
  "effigy-manifest",

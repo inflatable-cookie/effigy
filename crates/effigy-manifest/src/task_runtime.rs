@@ -4,59 +4,76 @@ use std::num::NonZeroUsize;
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTask {
+    /// Discovery only: public tasks appear in human inventory and completion; internal tasks still run by name.
     #[serde(default)]
     pub visibility: Option<ManifestTaskVisibility>,
+    /// Optional task group shown in inventory and help.
     #[serde(default)]
     pub group: Option<String>,
-    /// One line of human context for a public selector, shown by
-    /// `effigy tasks` and `effigy <task> --help`.
+    /// One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help` (200 characters, one line).
     #[serde(default)]
     pub description: Option<String>,
+    /// Shell command string, ordered run sequence with optional step ids, or single step table.
     #[serde(default)]
     pub run: Option<ManifestManagedRun>,
+    /// Optional task execution routing: host, container, or either (default).
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
     /// Platform constraint for Oxide placement.
     #[serde(default, deserialize_with = "crate::deserialize_platform")]
     pub platform: Option<String>,
+    /// Execution admission class; `heavy` requires the admission hook.
     #[serde(default)]
     pub admission: Option<ManifestTaskAdmission>,
-    /// Declare opaque script/adapter descendants which need retained Effigy
-    /// authority. The whole declared tree is admitted durably before go.
+    /// Declare opaque script descendants that open journals or launch retained Effigy work before workload start. The whole declared tree is admitted durably before go.
     #[serde(default)]
     pub durable: bool,
+    /// Optional system name for workspace and container resolution.
     #[serde(default)]
     pub system: Option<String>,
+    /// Optional workspace name; a repo-owned task alias for an attached named workspace shell.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Keep this task in its managed shell session.
     #[serde(default)]
     pub stay_in_shell: Option<bool>,
+    /// Optional shared lock name when multiple tasks should serialize together.
     #[serde(default)]
     pub lock: Option<String>,
+    /// Task-local environment variables with `{project}`/`{repo}` path substitution.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional dotenv fallback override for this task.
     #[serde(default)]
     pub env_file: Option<ManifestEnvFileDirective>,
+    /// Managed dev task mode, such as `tui`. Run without a terminal UI with `effigy dev --headless` or `EFFIGY_MANAGED_HEADLESS=1`; inspect the supervisor from another shell with `effigy dev status|logs|stop`.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Fail the task when a step exits non-zero.
     #[serde(default)]
     pub fail_on_non_zero: Option<bool>,
+    /// First bounded dev-front-door contract: let one managed task own container lifecycle.
     #[serde(default)]
     pub container_lifecycle: Option<bool>,
+    /// Set `"required"` to inject this manifest's required tasks secrets into the task.
     #[serde(default)]
     pub secrets: Option<ManifestTaskSecretsMode>,
+    /// Optional: auto-start the shipped gateway when the task-owned container session declares DNS.
     #[serde(default)]
     pub gateway: Option<bool>,
+    /// Optional: wait only on container-owned routes started by the lifecycle entry before showing ready.
     #[serde(default)]
     pub health_wait: Option<bool>,
+    /// Optional: readiness deadline in seconds (default 60).
     #[serde(default)]
     pub health_wait_timeout_secs: Option<u64>,
+    /// Optional: project one manifest-owned ready message through the managed runtime.
     #[serde(default)]
     pub ready_message: Option<String>,
+    /// Concurrent launch plan with explicit start and tab ordering.
     #[serde(default)]
     pub concurrent: Vec<ManifestManagedConcurrentEntry>,
-    /// Alphabetical regardless of TOML declaration order (`preserve_order` is
-    /// enabled for `[release.gates]`).
+    /// Optional profile-specific concurrent overrides.
     #[serde(default)]
     pub profiles: BTreeMap<String, ManifestManagedProfile>,
     /// `false` keeps this task out of the configured per-run scratch
@@ -208,16 +225,22 @@ impl ManifestTaskOrReferenceDefinition {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedConcurrentEntry {
+    /// Process name shown in the managed session.
     #[serde(default)]
     pub name: Option<String>,
+    /// Human label for this entry.
     #[serde(default)]
     pub label: Option<String>,
+    /// Entry role, such as `lifecycle` or `shell`.
     #[serde(default)]
     pub role: Option<String>,
+    /// Catalog service this entry runs.
     #[serde(default)]
     pub service: Option<String>,
+    /// Task selector this entry runs.
     #[serde(default)]
     pub task: Option<String>,
+    /// Shell command this entry runs.
     #[serde(default)]
     pub run: Option<String>,
     /// Per-entry execution context override. When the parent task
@@ -228,10 +251,13 @@ pub struct ManifestManagedConcurrentEntry {
     /// meaning the entry inherits the parent task's execution context.
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
+    /// Steps that run before this entry starts.
     #[serde(default)]
     pub setup: Vec<ManifestManagedRunStep>,
+    /// Explicit start order.
     #[serde(default)]
     pub start: Option<usize>,
+    /// Presentation tab order.
     #[serde(default)]
     pub tab: Option<usize>,
     /// What this entry must wait for before it starts. `environment` names
@@ -241,6 +267,7 @@ pub struct ManifestManagedConcurrentEntry {
     /// host processes is `depends_on` on the container's declaration.
     #[serde(default)]
     pub after: Vec<String>,
+    /// Stop the whole managed stack when this specific process exits.
     #[serde(default)]
     pub shutdown_on_exit: Option<bool>,
 }
@@ -313,8 +340,10 @@ pub struct ManifestParallelStep {
     /// Environment for every member and for the steps after the group.
     #[serde(default)]
     pub env: Option<ManifestRunStepEnv>,
+    /// Dotenv directive for every member and for the steps after the group.
     #[serde(default)]
     pub env_file: Option<ManifestEnvFileDirective>,
+    /// Stable identifier for the group in reports.
     #[serde(default)]
     pub id: Option<String>,
     /// A time limit for the whole group.
@@ -417,18 +446,25 @@ impl ManifestManagedRunStep {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedRunStepTable {
+    /// Shell command for this step.
     #[serde(default)]
     pub run: Option<String>,
+    /// Task selector this step invokes.
     #[serde(default)]
     pub task: Option<String>,
+    /// Rhai script path this step runs.
     #[serde(default)]
     pub rhai: Option<String>,
+    /// Environment directive for this step and later steps.
     #[serde(default)]
     pub env: Option<ManifestRunStepEnv>,
+    /// Dotenv directive for this step and later steps.
     #[serde(default)]
     pub env_file: Option<ManifestEnvFileDirective>,
+    /// Stable step id for reports and references.
     #[serde(default)]
     pub id: Option<String>,
+    /// Per-step timeout in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -457,6 +493,7 @@ pub enum ManifestEnvEntry {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedProfile {
+    /// Profile-specific concurrent overrides.
     #[serde(default)]
     pub concurrent: Vec<ManifestManagedConcurrentEntry>,
 }
@@ -464,14 +501,19 @@ pub struct ManifestManagedProfile {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestInlineTaskDefinition {
+    /// Shell command for the inline task.
     #[serde(default)]
     pub run: Option<String>,
+    /// Task selector the inline task invokes.
     #[serde(default)]
     pub task: Option<String>,
+    /// Rhai script path the inline task runs.
     #[serde(default)]
     pub rhai: Option<String>,
+    /// Optional task execution routing: host, container, or either (default).
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
+    /// Optional one-line task description.
     #[serde(default)]
     pub description: Option<String>,
 }

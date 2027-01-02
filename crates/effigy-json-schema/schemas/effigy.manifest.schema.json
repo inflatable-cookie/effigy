@@ -37,6 +37,7 @@
           "additionalProperties": false,
           "properties": {
             "dir": {
+              "description": "Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.",
               "type": "string"
             },
             "type": {
@@ -54,9 +55,11 @@
           "additionalProperties": false,
           "properties": {
             "ref": {
+              "description": "Branch, tag, or ref name to select; defaults to the bundle repository's default branch.",
               "type": "string"
             },
             "rev": {
+              "description": "Exact commit revision to pin.",
               "type": "string"
             },
             "type": {
@@ -64,6 +67,7 @@
               "type": "string"
             },
             "url": {
+              "description": "Git URL of the bundle repository.",
               "type": "string"
             }
           },
@@ -81,6 +85,7 @@
               "type": "string"
             },
             "url": {
+              "description": "OCI artifact reference of the bundle.",
               "type": "string"
             }
           },
@@ -94,15 +99,17 @@
     },
     "ManifestBundleConfig": {
       "additionalProperties": true,
+      "description": "Optional top-level bundle resolver for repo-local, git-hosted, or OCI-hosted manifest presets;\nbundle-defined inputs depend on the selected preset.",
       "properties": {
         "base": {
           "$ref": "#/$defs/ManifestBundleBase",
-          "description": "Where the bundle comes from."
+          "description": "Where the bundle comes from: a path, git, or oci base."
         },
         "base_path": false,
         "name": false,
         "update": {
-          "$ref": "#/$defs/ManifestSourceUpdate"
+          "$ref": "#/$defs/ManifestSourceUpdate",
+          "description": "How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual."
         }
       },
       "type": "object"
@@ -119,6 +126,7 @@
       "additionalProperties": false,
       "properties": {
         "alias": {
+          "description": "Catalog alias used as the selector prefix for this catalog.",
           "type": "string"
         },
         "graph": {
@@ -130,6 +138,7 @@
             "type": "string"
           },
           "default": {},
+          "description": "Child catalogs included as workspace members.",
           "type": "object"
         },
         "sources": {
@@ -137,6 +146,7 @@
             "$ref": "#/$defs/ManifestCatalogSourceConfig"
           },
           "default": {},
+          "description": "External catalog sources acquired beside this checkout.",
           "type": "object"
         }
       },
@@ -148,6 +158,7 @@
           "additionalProperties": false,
           "properties": {
             "dir": {
+              "description": "Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.",
               "type": "string"
             },
             "type": {
@@ -168,9 +179,11 @@
           "additionalProperties": false,
           "properties": {
             "ref": {
+              "description": "Branch, tag, or ref name to select; defaults to the bundle repository's default branch.",
               "type": "string"
             },
             "rev": {
+              "description": "Exact commit revision to pin.",
               "type": "string"
             },
             "type": {
@@ -181,6 +194,7 @@
               "$ref": "#/$defs/ManifestSourceUpdate"
             },
             "url": {
+              "description": "Git URL of the bundle repository.",
               "type": "string"
             }
           },
@@ -201,6 +215,7 @@
               "$ref": "#/$defs/ManifestSourceUpdate"
             },
             "url": {
+              "description": "OCI artifact reference of the bundle.",
               "type": "string"
             }
           },
@@ -224,7 +239,7 @@
           "type": "array"
         },
         "include": {
-          "description": "Fragment files composed into this manifest.",
+          "description": "Ordered partial-manifest fragments resolved relative to the including file.",
           "items": {
             "$ref": "#/$defs/ManifestIncludeEntry"
           },
@@ -235,7 +250,7 @@
           "type": "string"
         },
         "minimum_effigy_version": {
-          "description": "Oldest Effigy version that may load this manifest.",
+          "description": "Optional binary floor for this manifest fragment and anything that includes it.",
           "type": "string"
         }
       },
@@ -248,6 +263,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestContainerExecAliasConfig"
           },
+          "description": "Named exec aliases for this container environment.",
           "type": "object"
         },
         "checkout_scoped_identity": {
@@ -256,26 +272,32 @@
           "type": "boolean"
         },
         "compose_file": {
+          "description": "Compose file for a direct Compose environment, relative to the repository root.",
           "type": "string"
         },
         "data": {
-          "$ref": "#/$defs/ManifestContainerDataConfig"
+          "$ref": "#/$defs/ManifestContainerDataConfig",
+          "description": "Data service media and production pull configuration."
         },
         "data_from": {
           "description": "Borrow this environment's service data volumes from another\nenvironment: services present in both environments with the same\ncatalog entry mount the target environment's named volumes, so the\ntwo environments see one database per checkout. Validated at manifest\nload; see `TaskManifest::validate`.",
           "type": "string"
         },
         "dns": {
-          "$ref": "#/$defs/ManifestContainerDnsConfig"
+          "$ref": "#/$defs/ManifestContainerDnsConfig",
+          "description": "DNS routes published for this environment."
         },
         "driver": {
-          "$ref": "#/$defs/ManifestContainerDriver"
+          "$ref": "#/$defs/ManifestContainerDriver",
+          "description": "Container runtime driver; Colima is the supported driver."
         },
         "health": {
-          "$ref": "#/$defs/ManifestContainerHealthConfig"
+          "$ref": "#/$defs/ManifestContainerHealthConfig",
+          "description": "Container health check configuration."
         },
         "host": {
-          "$ref": "#/$defs/ManifestContainerHostConfig"
+          "$ref": "#/$defs/ManifestContainerHostConfig",
+          "description": "Host port publishing and bind mount configuration."
         },
         "host_processes": {
           "description": "Host-side processes that follow this container's lifecycle.\nEach entry is started after `compose up` succeeds and stopped\nbefore `compose down`. Useful for sidecars that the containerised\napp depends on but that must run on the developer's host\n(e.g. an `autossh` SSH tunnel that needs the host's ssh_config).\nCrashes are restarted per the entry's `restart` policy. Output\nstreams to `.effigy/runtime/host-processes/<container>/<name>.log`.",
@@ -285,24 +307,30 @@
           "type": "array"
         },
         "lifecycle": {
-          "$ref": "#/$defs/ManifestContainerLifecycleConfig"
+          "$ref": "#/$defs/ManifestContainerLifecycleConfig",
+          "description": "Container lifecycle policy tied to task execution."
         },
         "primary_service": {
+          "description": "Primary Compose service used as the workspace container target.",
           "type": "string"
         },
         "profile": {
+          "description": "Colima profile name used for this environment.",
           "type": "string"
         },
         "project_name": {
+          "description": "Compose project name; defaults to a derived name.",
           "type": "string"
         },
         "secrets": {
-          "$ref": "#/$defs/ManifestContainerSecretsConfig"
+          "$ref": "#/$defs/ManifestContainerSecretsConfig",
+          "description": "Secret delivery into this container environment."
         },
         "services": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestContainerServiceConfig"
           },
+          "description": "Catalog-backed services for this environment.",
           "type": "object"
         },
         "share_runtime_identity": {
@@ -311,9 +339,11 @@
           "type": "boolean"
         },
         "startup": {
-          "$ref": "#/$defs/ManifestContainerStartup"
+          "$ref": "#/$defs/ManifestContainerStartup",
+          "description": "Start the container attached in the foreground or detached in the background."
         },
         "working_dir": {
+          "description": "Working directory inside the workspace container.",
           "type": "string"
         },
         "workspace_source": {
@@ -328,12 +358,14 @@
       "properties": {
         "media": {
           "default": [],
+          "description": "Data media kinds this environment can seed or dump.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "pull_production": {
+          "description": "Production source used to pull data into this environment.",
           "type": "string"
         }
       },
@@ -359,6 +391,7 @@
           "type": "array"
         },
         "routes": {
+          "description": "Literal DNS routes published by the gateway.",
           "items": {
             "$ref": "#/$defs/ManifestContainerDnsRouteConfig"
           },
@@ -371,12 +404,14 @@
       "additionalProperties": false,
       "properties": {
         "port": {
+          "description": "Target container port for expanded routes.",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
         },
         "service": {
+          "description": "Compose service that receives expanded routes.",
           "type": "string"
         },
         "target_host": {
@@ -384,6 +419,7 @@
           "type": "string"
         },
         "tls": {
+          "description": "Serve routes over TLS.",
           "type": "boolean"
         }
       },
@@ -393,15 +429,18 @@
       "additionalProperties": false,
       "properties": {
         "domain": {
+          "description": "Domain name published by the gateway.",
           "type": "string"
         },
         "port": {
+          "description": "Target container port.",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
         },
         "service": {
+          "description": "Compose service that receives this route.",
           "type": "string"
         },
         "target_host": {
@@ -409,6 +448,7 @@
           "type": "string"
         },
         "tls": {
+          "description": "Serve this route over TLS.",
           "type": "boolean"
         }
       },
@@ -437,9 +477,11 @@
       "additionalProperties": false,
       "properties": {
         "command": {
+          "description": "Command run inside the service; defaults to the alias name.",
           "type": "string"
         },
         "service": {
+          "description": "Target Compose service for the alias.",
           "type": "string"
         }
       },
@@ -515,9 +557,11 @@
       "additionalProperties": false,
       "properties": {
         "check": {
+          "description": "HTTP URL or command used to probe container health.",
           "type": "string"
         },
         "timeout_secs": {
+          "description": "Health check timeout in seconds.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -533,6 +577,7 @@
           "description": "Scoped host-to-guest file-event relay for this environment's bind\nmounts. Shorthand `fs_events = \"auto\"` or the table form."
         },
         "mounts": {
+          "description": "Host bind mounts into the workspace.",
           "items": {
             "$ref": "#/$defs/ManifestContainerHostMount"
           },
@@ -540,6 +585,7 @@
         },
         "ports": {
           "default": [],
+          "description": "Host port mappings.",
           "items": {
             "type": "string"
           },
@@ -680,15 +726,18 @@
       "additionalProperties": false,
       "properties": {
         "detach_timeout_secs": {
+          "description": "Seconds to wait during shutdown before detaching or forcing.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "on_task_exit": {
-          "$ref": "#/$defs/ManifestContainerOnTaskExit"
+          "$ref": "#/$defs/ManifestContainerOnTaskExit",
+          "description": "What happens to the container when its owning task exits."
         },
         "shutdown": {
-          "$ref": "#/$defs/ManifestContainerShutdownMode"
+          "$ref": "#/$defs/ManifestContainerShutdownMode",
+          "description": "How the container shuts down: graceful or immediate."
         }
       },
       "type": "object"
@@ -711,12 +760,15 @@
       "additionalProperties": false,
       "properties": {
         "delivery": {
-          "$ref": "#/$defs/ManifestContainerSecretDelivery"
+          "$ref": "#/$defs/ManifestContainerSecretDelivery",
+          "description": "How secrets reach the container: compose environment or runtime files."
         },
         "runtime_dir": {
+          "description": "Directory for runtime-file secret delivery.",
           "type": "string"
         },
         "source_for_deferrals": {
+          "description": "Allow declared secret values as a source for deferred requests.",
           "type": "boolean"
         }
       },
@@ -726,12 +778,15 @@
       "additionalProperties": true,
       "properties": {
         "catalog": {
+          "description": "Catalog entry this service instantiates.",
           "type": "string"
         },
         "config": {
+          "description": "Optional named service configuration.",
           "type": "string"
         },
         "shared": {
+          "description": "Share this service across environments instead of creating a per-environment instance.",
           "type": "boolean"
         },
         "shm_size": {
@@ -739,6 +794,7 @@
           "type": "string"
         },
         "variant": {
+          "description": "Optional catalog variant name.",
           "type": "string"
         }
       },
@@ -765,8 +821,10 @@
       "additionalProperties": {
         "$ref": "#/$defs/ManifestContainerConfig"
       },
+      "description": "Optional named container environments for Colima-backed web/dev stacks.",
       "properties": {
         "default": {
+          "description": "Default container environment name.",
           "type": "string"
         }
       },
@@ -802,9 +860,11 @@
       "additionalProperties": false,
       "properties": {
         "database": {
+          "description": "Database name inside the service.",
           "type": "string"
         },
         "service": {
+          "description": "Compose service that hosts this database.",
           "type": "string"
         }
       },
@@ -819,16 +879,19 @@
       "properties": {
         "builtins": {
           "default": [],
+          "description": "Optional built-in command families that should bypass Effigy's built-in implementation.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "run": {
+          "description": "Fallback command for unresolved task requests.",
           "type": "string"
         },
         "run_in": {
-          "$ref": "#/$defs/ManifestTaskRunIn"
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Optional task execution routing: host, container, or either (default)."
         }
       },
       "required": [
@@ -848,12 +911,14 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestDocsPolicyIndexConfig"
           },
+          "description": "Repository-owned docs indexes an agent reads first.",
           "type": "object"
         },
         "next_actions": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestDocsPolicyNextActionConfig"
           },
+          "description": "Next-action policy tables.",
           "type": "object"
         },
         "sources": {
@@ -867,16 +932,19 @@
       "additionalProperties": false,
       "properties": {
         "dir": {
+          "description": "Directory the index routes over.",
           "type": "string"
         },
         "exclude": {
           "default": [],
+          "description": "Optional repository-relative paths excluded from the index.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "file": {
+          "description": "Repository-owned docs index an agent reads first.",
           "type": "string"
         },
         "section": {
@@ -893,12 +961,15 @@
       "additionalProperties": false,
       "properties": {
         "allowlist_file": {
+          "description": "File listing allowed next-action targets.",
           "type": "string"
         },
         "heading": {
+          "description": "Heading under which next actions are listed.",
           "type": "string"
         },
         "index": {
+          "description": "Docs index validated by this next-action policy.",
           "type": "string"
         }
       },
@@ -911,41 +982,49 @@
     },
     "ManifestDuplicateBlocksConfig": {
       "additionalProperties": false,
+      "description": "Duplicate-block scanner thresholds use normalized code-only line spans.",
       "properties": {
         "critical": {
+          "description": "Critical threshold in normalized code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "doctor": {
+          "description": "Keep this opt-in for `effigy doctor` until runtime/noise is validated.",
           "type": "boolean"
         },
         "exclude": {
           "default": [],
+          "description": "Optional glob overrides for excluded paths.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "fail_on_findings": {
+          "description": "Fail the scan when findings are present.",
           "type": "boolean"
         },
         "format": {
           "$ref": "#/$defs/ManifestScanOutputFormat"
         },
         "high": {
+          "description": "High-severity threshold in normalized code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "include": {
           "default": [],
+          "description": "Optional glob overrides for included paths.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "min_occurrences": {
+          "description": "Minimum repeated occurrences before a block is reported.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -954,9 +1033,11 @@
           "type": "string"
         },
         "respect_gitignore": {
+          "description": "Respect `.gitignore` when collecting files.",
           "type": "boolean"
         },
         "warn": {
+          "description": "Warning threshold in normalized code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1012,35 +1093,42 @@
     },
     "ManifestGodFilesConfig": {
       "additionalProperties": false,
+      "description": "Oversized code-file scanner thresholds use code-only lines. Without explicit\nthresholds each file uses its language defaults: typescript/javascript/vue/\nsvelte/python/ruby/php: 800/1400/2400; rust/c/c++/c#/go/java/kotlin/scala/\nswift: 1000/1800/3000; sql/css/html: 1200/2000/3200; shell/lua: 500/900/1500.",
       "properties": {
         "critical": {
+          "description": "Critical threshold in code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "doctor": {
+          "description": "Include this scanner in `effigy doctor` by default.",
           "type": "boolean"
         },
         "exclude": {
           "default": [],
+          "description": "Optional glob overrides for excluded paths.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "fail_on_findings": {
+          "description": "Fail the scan when findings are present.",
           "type": "boolean"
         },
         "format": {
           "$ref": "#/$defs/ManifestScanOutputFormat"
         },
         "high": {
+          "description": "High-severity threshold in code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "include": {
           "default": [],
+          "description": "Optional glob overrides for included paths.",
           "items": {
             "type": "string"
           },
@@ -1050,9 +1138,11 @@
           "type": "string"
         },
         "respect_gitignore": {
+          "description": "Respect `.gitignore` when collecting files.",
           "type": "boolean"
         },
         "warn": {
+          "description": "Warning threshold in code-only lines.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1064,6 +1154,7 @@
       "additionalProperties": false,
       "properties": {
         "path": {
+          "description": "Path to a partial manifest fragment, relative to the including file.",
           "type": "string"
         }
       },
@@ -1086,18 +1177,23 @@
       "additionalProperties": false,
       "properties": {
         "description": {
+          "description": "Optional one-line task description.",
           "type": "string"
         },
         "rhai": {
+          "description": "Rhai script path the inline task runs.",
           "type": "string"
         },
         "run": {
+          "description": "Shell command for the inline task.",
           "type": "string"
         },
         "run_in": {
-          "$ref": "#/$defs/ManifestTaskRunIn"
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Optional task execution routing: host, container, or either (default)."
         },
         "task": {
+          "description": "Task selector the inline task invokes.",
           "type": "string"
         }
       },
@@ -1107,14 +1203,16 @@
       "additionalProperties": false,
       "properties": {
         "description": {
+          "description": "Optional one-line task description.",
           "type": "string"
         },
         "durable": {
           "default": false,
-          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "description": "Declare opaque script descendants that open journals or launch retained Effigy work before workload start. The whole declared tree is admitted durably before go.",
           "type": "boolean"
         },
         "group": {
+          "description": "Optional task group shown in inventory and help.",
           "type": "string"
         },
         "platform": {
@@ -1122,19 +1220,24 @@
           "type": "string"
         },
         "rhai": {
+          "description": "Rhai script path the inline task runs.",
           "type": "string"
         },
         "run": {
+          "description": "Shell command for the inline task.",
           "type": "string"
         },
         "run_in": {
-          "$ref": "#/$defs/ManifestTaskRunIn"
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Optional task execution routing: host, container, or either (default)."
         },
         "task": {
+          "description": "Task selector the inline task invokes.",
           "type": "string"
         },
         "visibility": {
-          "$ref": "#/$defs/ManifestTaskVisibility"
+          "$ref": "#/$defs/ManifestTaskVisibility",
+          "description": "Discovery only: public tasks appear in human inventory and completion; internal tasks still run by name."
         }
       },
       "type": "object"
@@ -1168,6 +1271,7 @@
       "properties": {
         "paths": {
           "default": [],
+          "description": "Paths kept separate for each isolated workspace.",
           "items": {
             "type": "string"
           },
@@ -1197,15 +1301,19 @@
           "type": "array"
         },
         "label": {
+          "description": "Human label for this entry.",
           "type": "string"
         },
         "name": {
+          "description": "Process name shown in the managed session.",
           "type": "string"
         },
         "role": {
+          "description": "Entry role, such as `lifecycle` or `shell`.",
           "type": "string"
         },
         "run": {
+          "description": "Shell command this entry runs.",
           "type": "string"
         },
         "run_in": {
@@ -1213,28 +1321,34 @@
           "description": "Per-entry execution context override. When the parent task\nbinds to a container/workspace, individual concurrent entries\ncan opt out of that wrap with `run_in = \"host\"` — useful for\nhost-only sidecars (e.g. an `autossh` tunnel that depends on\nthe developer's local ssh_config). Defaults to `Either`,\nmeaning the entry inherits the parent task's execution context."
         },
         "service": {
+          "description": "Catalog service this entry runs.",
           "type": "string"
         },
         "setup": {
+          "description": "Steps that run before this entry starts.",
           "items": {
             "$ref": "#/$defs/ManifestManagedRunStep"
           },
           "type": "array"
         },
         "shutdown_on_exit": {
+          "description": "Stop the whole managed stack when this specific process exits.",
           "type": "boolean"
         },
         "start": {
+          "description": "Explicit start order.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "tab": {
+          "description": "Presentation tab order.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "task": {
+          "description": "Task selector this entry runs.",
           "type": "string"
         }
       },
@@ -1306,6 +1420,7 @@
       "additionalProperties": false,
       "properties": {
         "concurrent": {
+          "description": "Profile-specific concurrent overrides.",
           "items": {
             "$ref": "#/$defs/ManifestManagedConcurrentEntry"
           },
@@ -1350,24 +1465,31 @@
       "additionalProperties": false,
       "properties": {
         "env": {
-          "$ref": "#/$defs/ManifestRunStepEnv"
+          "$ref": "#/$defs/ManifestRunStepEnv",
+          "description": "Environment directive for this step and later steps."
         },
         "env_file": {
-          "$ref": "#/$defs/ManifestEnvFileDirective"
+          "$ref": "#/$defs/ManifestEnvFileDirective",
+          "description": "Dotenv directive for this step and later steps."
         },
         "id": {
+          "description": "Stable step id for reports and references.",
           "type": "string"
         },
         "rhai": {
+          "description": "Rhai script path this step runs.",
           "type": "string"
         },
         "run": {
+          "description": "Shell command for this step.",
           "type": "string"
         },
         "task": {
+          "description": "Task selector this step invokes.",
           "type": "string"
         },
         "timeout_ms": {
+          "description": "Per-step timeout in milliseconds.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1379,24 +1501,28 @@
       "additionalProperties": false,
       "properties": {
         "description": {
-          "description": "One line of human context for a public selector, shown by\n`effigy tasks` and `effigy <task> --help`.",
+          "description": "One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help` (200 characters, one line).",
           "type": "string"
         },
         "durable": {
           "default": false,
-          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "description": "Declare opaque script descendants that open journals or launch retained Effigy work before workload start. The whole declared tree is admitted durably before go.",
           "type": "boolean"
         },
         "env": {
-          "$ref": "#/$defs/ManifestRunStepEnv"
+          "$ref": "#/$defs/ManifestRunStepEnv",
+          "description": "Environment directive for this step and later steps."
         },
         "env_file": {
-          "$ref": "#/$defs/ManifestEnvFileDirective"
+          "$ref": "#/$defs/ManifestEnvFileDirective",
+          "description": "Dotenv directive for this step and later steps."
         },
         "group": {
+          "description": "Optional task group shown in inventory and help.",
           "type": "string"
         },
         "id": {
+          "description": "Stable step id for reports and references.",
           "type": "string"
         },
         "platform": {
@@ -1404,21 +1530,26 @@
           "type": "string"
         },
         "rhai": {
+          "description": "Rhai script path this step runs.",
           "type": "string"
         },
         "run": {
+          "description": "Shell command for this step.",
           "type": "string"
         },
         "task": {
+          "description": "Task selector this step invokes.",
           "type": "string"
         },
         "timeout_ms": {
+          "description": "Per-step timeout in milliseconds.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "visibility": {
-          "$ref": "#/$defs/ManifestTaskVisibility"
+          "$ref": "#/$defs/ManifestTaskVisibility",
+          "description": "Discovery only: public tasks appear in human inventory and completion; internal tasks still run by name."
         }
       },
       "type": "object"
@@ -1427,7 +1558,8 @@
       "additionalProperties": false,
       "properties": {
         "js": {
-          "$ref": "#/$defs/ManifestJsPackageManager"
+          "$ref": "#/$defs/ManifestJsPackageManager",
+          "description": "Preferred JS/TS package manager for built-in test runners."
         }
       },
       "type": "object"
@@ -1447,7 +1579,8 @@
           "description": "Environment for every member and for the steps after the group."
         },
         "env_file": {
-          "$ref": "#/$defs/ManifestEnvFileDirective"
+          "$ref": "#/$defs/ManifestEnvFileDirective",
+          "description": "Dotenv directive for every member and for the steps after the group."
         },
         "fail_fast": {
           "default": false,
@@ -1455,6 +1588,7 @@
           "type": "boolean"
         },
         "id": {
+          "description": "Stable identifier for the group in reports.",
           "type": "string"
         },
         "parallel": {
@@ -1954,7 +2088,8 @@
           "description": "`[scan.dead_code]` is ignored; the graph-backed scanner is gone and has no replacement"
         },
         "duplicate_blocks": {
-          "$ref": "#/$defs/ManifestDuplicateBlocksConfig"
+          "$ref": "#/$defs/ManifestDuplicateBlocksConfig",
+          "description": "Duplicate-block scanner thresholds use normalized code-only line spans."
         },
         "generated_assets": {
           "deprecated": true,
@@ -1965,7 +2100,8 @@
           "description": "`[scan.generated_in_src]` is ignored; keep generated output outside source trees"
         },
         "god_files": {
-          "$ref": "#/$defs/ManifestGodFilesConfig"
+          "$ref": "#/$defs/ManifestGodFilesConfig",
+          "description": "Oversized code-file scanner thresholds use code-only lines."
         },
         "stale_suppressions": {
           "deprecated": true,
@@ -1989,13 +2125,16 @@
       "additionalProperties": false,
       "properties": {
         "description": {
+          "description": "Human description of the secret's purpose.",
           "type": "string"
         },
         "required": {
           "default": false,
+          "description": "Whether task/consumer startup requires this secret.",
           "type": "boolean"
         },
         "targets": {
+          "description": "Consumers that may read this secret: tasks, containers, rhai, deploy, or artifacts.",
           "items": {
             "$ref": "#/$defs/ManifestSecretTarget"
           },
@@ -2023,21 +2162,26 @@
     },
     "ManifestSecretsConfig": {
       "additionalProperties": false,
+      "description": "Secret declarations with consumer targets (tasks, containers, rhai, deploy, state, artifacts).",
       "properties": {
         "backend": {
-          "$ref": "#/$defs/ManifestSecretsBackend"
+          "$ref": "#/$defs/ManifestSecretsBackend",
+          "description": "Declared secrets backend; `effigy-vault` is the default local backend."
         },
         "external": {
-          "$ref": "#/$defs/ManifestSecretsExternalConfig"
+          "$ref": "#/$defs/ManifestSecretsExternalConfig",
+          "description": "External secret backend adapter configuration."
         },
         "keys": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestSecretKeyConfig"
           },
+          "description": "Named secret declarations and their consumer targets.",
           "type": "object"
         },
         "vault": {
-          "$ref": "#/$defs/ManifestSecretsVaultConfig"
+          "$ref": "#/$defs/ManifestSecretsVaultConfig",
+          "description": "Local encrypted Effigy vault configuration."
         }
       },
       "type": "object"
@@ -2046,6 +2190,7 @@
       "additionalProperties": false,
       "properties": {
         "adapter": {
+          "description": "External adapter name.",
           "type": "string"
         }
       },
@@ -2053,11 +2198,14 @@
     },
     "ManifestSecretsVaultConfig": {
       "additionalProperties": false,
+      "description": "Local encrypted Effigy vault configuration. The vault uses a passphrase by default; `effigy dev` uses a separate ignored local-dev key after vault setup.",
       "properties": {
         "generate": {
-          "$ref": "#/$defs/ManifestInlineTaskDefinition"
+          "$ref": "#/$defs/ManifestInlineTaskDefinition",
+          "description": "Optional local/dev bootstrap hook used by `effigy secrets init` and required-secret task startup."
         },
         "path": {
+          "description": "Local encrypted vault file path.",
           "type": "string"
         }
       },
@@ -2075,36 +2223,44 @@
       "additionalProperties": false,
       "properties": {
         "container": {
-          "$ref": "#/$defs/ManifestWorkspaceContainerRef"
+          "$ref": "#/$defs/ManifestWorkspaceContainerRef",
+          "description": "Default container environment or inline container definition for this system."
         },
         "default_workspace": {
+          "description": "Default workspace name under this system.",
           "type": "string"
         },
         "home": {
+          "description": "Optional container home directory override.",
           "type": "string"
         },
         "isolation": {
+          "description": "Isolated workspace adoption declarations.",
           "items": {
             "$ref": "#/$defs/ManifestIsolationAdoption"
           },
           "type": "array"
         },
         "mounts": {
+          "description": "Additional mounts for system workspaces.",
           "items": {
             "$ref": "#/$defs/ManifestSystemMount"
           },
           "type": "array"
         },
         "user": {
+          "description": "Optional container user override.",
           "type": "string"
         },
         "working_dir": {
+          "description": "Working directory inside the system container.",
           "type": "string"
         },
         "workspaces": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestWorkspaceConfig"
           },
+          "description": "Named workspaces under this system.",
           "type": "object"
         }
       },
@@ -2157,6 +2313,7 @@
       },
       "properties": {
         "default": {
+          "description": "Default system name.",
           "type": "string"
         }
       },
@@ -2166,24 +2323,27 @@
       "additionalProperties": false,
       "properties": {
         "admission": {
-          "$ref": "#/$defs/ManifestTaskAdmission"
+          "$ref": "#/$defs/ManifestTaskAdmission",
+          "description": "Execution admission class; `heavy` requires the admission hook."
         },
         "concurrent": {
+          "description": "Concurrent launch plan with explicit start and tab ordering.",
           "items": {
             "$ref": "#/$defs/ManifestManagedConcurrentEntry"
           },
           "type": "array"
         },
         "container_lifecycle": {
+          "description": "First bounded dev-front-door contract: let one managed task own container lifecycle.",
           "type": "boolean"
         },
         "description": {
-          "description": "One line of human context for a public selector, shown by\n`effigy tasks` and `effigy <task> --help`.",
+          "description": "One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help` (200 characters, one line).",
           "type": "string"
         },
         "durable": {
           "default": false,
-          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "description": "Declare opaque script descendants that open journals or launch retained Effigy work before workload start. The whole declared tree is admitted durably before go.",
           "type": "boolean"
         },
         "env": {
@@ -2191,32 +2351,41 @@
             "type": "string"
           },
           "default": {},
+          "description": "Task-local environment variables with `{project}`/`{repo}` path substitution.",
           "type": "object"
         },
         "env_file": {
-          "$ref": "#/$defs/ManifestEnvFileDirective"
+          "$ref": "#/$defs/ManifestEnvFileDirective",
+          "description": "Optional dotenv fallback override for this task."
         },
         "fail_on_non_zero": {
+          "description": "Fail the task when a step exits non-zero.",
           "type": "boolean"
         },
         "gateway": {
+          "description": "Optional: auto-start the shipped gateway when the task-owned container session declares DNS.",
           "type": "boolean"
         },
         "group": {
+          "description": "Optional task group shown in inventory and help.",
           "type": "string"
         },
         "health_wait": {
+          "description": "Optional: wait only on container-owned routes started by the lifecycle entry before showing ready.",
           "type": "boolean"
         },
         "health_wait_timeout_secs": {
+          "description": "Optional: readiness deadline in seconds (default 60).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "lock": {
+          "description": "Optional shared lock name when multiple tasks should serialize together.",
           "type": "string"
         },
         "mode": {
+          "description": "Managed dev task mode, such as `tui`. Run without a terminal UI with `effigy dev --headless` or `EFFIGY_MANAGED_HEADLESS=1`; inspect the supervisor from another shell with `effigy dev status|logs|stop`.",
           "type": "string"
         },
         "platform": {
@@ -2227,35 +2396,43 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestManagedProfile"
           },
-          "description": "Alphabetical regardless of TOML declaration order (`preserve_order` is\nenabled for `[release.gates]`).",
+          "description": "Optional profile-specific concurrent overrides.",
           "type": "object"
         },
         "ready_message": {
+          "description": "Optional: project one manifest-owned ready message through the managed runtime.",
           "type": "string"
         },
         "run": {
-          "$ref": "#/$defs/ManifestManagedRun"
+          "$ref": "#/$defs/ManifestManagedRun",
+          "description": "Shell command string, ordered run sequence with optional step ids, or single step table."
         },
         "run_in": {
-          "$ref": "#/$defs/ManifestTaskRunIn"
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Optional task execution routing: host, container, or either (default)."
         },
         "scratch": {
           "description": "`false` keeps this task out of the configured per-run scratch\ndirectory (user config `[scratch]`). Unset or `true` uses it.",
           "type": "boolean"
         },
         "secrets": {
-          "$ref": "#/$defs/ManifestTaskSecretsMode"
+          "$ref": "#/$defs/ManifestTaskSecretsMode",
+          "description": "Set `\"required\"` to inject this manifest's required tasks secrets into the task."
         },
         "stay_in_shell": {
+          "description": "Keep this task in its managed shell session.",
           "type": "boolean"
         },
         "system": {
+          "description": "Optional system name for workspace and container resolution.",
           "type": "string"
         },
         "visibility": {
-          "$ref": "#/$defs/ManifestTaskVisibility"
+          "$ref": "#/$defs/ManifestTaskVisibility",
+          "description": "Discovery only: public tasks appear in human inventory and completion; internal tasks still run by name."
         },
         "workspace": {
+          "description": "Optional workspace name; a repo-owned task alias for an attached named workspace shell.",
           "type": "string"
         }
       },
@@ -2269,13 +2446,15 @@
     },
     "ManifestTaskDefaultsConfig": {
       "additionalProperties": false,
+      "description": "Optional defaults applied to tasks defined in this manifest only.",
       "properties": {
         "platform": {
           "description": "Platform constraint for Oxide placement.",
           "type": "string"
         },
         "run_in": {
-          "$ref": "#/$defs/ManifestTaskRunIn"
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Optional task execution routing: host, container, or either (default)."
         }
       },
       "type": "object"
@@ -2326,12 +2505,15 @@
     },
     "ManifestTestConfig": {
       "additionalProperties": false,
+      "description": "Built-in test fanout and execution behavior.",
       "properties": {
         "cargo_env_match": {
-          "$ref": "#/$defs/ManifestCargoEnvMatchMode"
+          "$ref": "#/$defs/ManifestCargoEnvMatchMode",
+          "description": "Cargo env auto-apply matcher: executable-only, prefix-aware, or shell-aware."
         },
         "exclude_catalogs": {
           "default": [],
+          "description": "Catalog aliases omitted from root test fanout; direct alias/test still works.",
           "items": {
             "type": "string"
           },
@@ -2339,6 +2521,7 @@
           "uniqueItems": true
         },
         "max_parallel": {
+          "description": "Maximum number of test targets to run in parallel.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -2347,12 +2530,14 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestTestRunnerOverride"
           },
+          "description": "Per-runner command overrides for built-in detection.",
           "type": "object"
         },
         "suites": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestTestSuite"
           },
+          "description": "Optional named suite commands used as the source of truth.",
           "type": "object"
         }
       },
@@ -2370,8 +2555,10 @@
     },
     "ManifestTestRunnerOverrideTable": {
       "additionalProperties": false,
+      "description": "Optional nested override for a single test runner.",
       "properties": {
         "command": {
+          "description": "Shell command for this runner override.",
           "type": "string"
         }
       },
@@ -2389,38 +2576,46 @@
     },
     "ManifestTestSuiteTable": {
       "additionalProperties": false,
+      "description": "Optional lifecycle-aware suite for managed test environments.",
       "properties": {
         "default": {
           "default": true,
+          "description": "Set false for a focused suite that only runs when named explicitly.",
           "type": "boolean"
         },
         "env": {
-          "$ref": "#/$defs/ManifestRunStepEnv"
+          "$ref": "#/$defs/ManifestRunStepEnv",
+          "description": "Suite environment values or named profile."
         },
         "env_file": {
-          "$ref": "#/$defs/ManifestEnvFileDirective"
+          "$ref": "#/$defs/ManifestEnvFileDirective",
+          "description": "Dotenv files loaded for this suite."
         },
         "platform": {
           "description": "Platform constraint for Oxide placement.",
           "type": "string"
         },
         "run": {
-          "$ref": "#/$defs/ManifestManagedRun"
+          "$ref": "#/$defs/ManifestManagedRun",
+          "description": "Command or managed run sequence for this suite."
         },
         "setup": {
+          "description": "Steps that run before the suite.",
           "items": {
             "$ref": "#/$defs/ManifestManagedRunStep"
           },
           "type": "array"
         },
         "teardown": {
+          "description": "Steps that run after the suite.",
           "items": {
             "$ref": "#/$defs/ManifestManagedRunStep"
           },
           "type": "array"
         },
         "teardown_policy": {
-          "$ref": "#/$defs/ManifestTestSuiteTeardownPolicy"
+          "$ref": "#/$defs/ManifestTestSuiteTeardownPolicy",
+          "description": "Whether teardown runs always or only on success."
         }
       },
       "required": [
@@ -2439,21 +2634,26 @@
       "additionalProperties": false,
       "properties": {
         "container": {
-          "$ref": "#/$defs/ManifestWorkspaceContainerRef"
+          "$ref": "#/$defs/ManifestWorkspaceContainerRef",
+          "description": "Container environment name or inline container definition for this workspace."
         },
         "home": {
+          "description": "Optional container home directory override.",
           "type": "string"
         },
         "mounts": {
+          "description": "Additional mounts for this workspace.",
           "items": {
             "$ref": "#/$defs/ManifestSystemMount"
           },
           "type": "array"
         },
         "user": {
+          "description": "Optional container user override.",
           "type": "string"
         },
         "working_dir": {
+          "description": "Working directory inside the workspace container.",
           "type": "string"
         }
       },
@@ -2523,7 +2723,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/ManifestEnvEntry"
       },
-      "description": "Environment values and named environment profiles.",
+      "description": "Reusable env entries for run-array directives (`{ env = \"<name>\" }` or `{ env = \"<catalog-path>/<name>\" }`). Missing named entries fall back to process env, then `<catalog-root>/.env`.",
       "type": "object"
     },
     "env_schema": {
@@ -2575,13 +2775,13 @@
     },
     "task_defaults": {
       "$ref": "#/$defs/ManifestTaskDefaultsConfig",
-      "description": "Defaults applied to every task."
+      "description": "Optional defaults applied to tasks defined in this manifest only."
     },
     "tasks": {
       "additionalProperties": {
         "$ref": "#/$defs/ManifestTaskDefinition"
       },
-      "description": "Tasks by selector name.",
+      "description": "Compact task command mappings: tasks by selector name.",
       "type": "object"
     },
     "test": {

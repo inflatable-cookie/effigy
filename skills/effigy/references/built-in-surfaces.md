@@ -35,7 +35,7 @@ also supports `--headless` / `EFFIGY_MANAGED_HEADLESS=1` plus task-local
 | `test` | Built-in test orchestration (`--plan`) |
 | `defer` | Run `[defer]` fallback explicitly |
 | `scan` | Repo scanners (`god-files`, `duplicate-blocks`) |
-| `config` | Inspect merged manifest; schema snippets; `config get/set` |
+| `config` | Generated settings reference or full JSON Schema (`--schema`); inspect merged manifest (`--inspect`); `config get/set` |
 | `config completion` | Shell completion + selector candidates |
 | `deps` | Inspect, link, and unlink full Cargo/Bun local dependency closures |
 

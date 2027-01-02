@@ -4,12 +4,10 @@ use super::command_spec::run_builtin_command;
 use super::completion;
 use crate::BuiltinError;
 
-mod docs;
+mod generated;
 mod output;
-mod reference;
 #[path = "config/request.rs"]
 mod request;
-mod schema;
 #[path = "config/test_support.rs"]
 pub(crate) mod test_support;
 
