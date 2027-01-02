@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use super::bulk_chown_argv;
+use super::{WORKSPACE_PERMISSIONS_MARKER, WORKSPACE_PERMISSIONS_SCRIPT};
 
 const GNU_ACCEPT_IMAGE: &str = "soundcheck-linux-arm-builder:local";
 const GNU_ACCEPT_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
@@ -148,6 +148,10 @@ fn bulk_gnu_container_full_acceptance() {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
+    let image = std::env::var("EFFIGY_GNU_ACCEPT_IMAGE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| GNU_ACCEPT_IMAGE.to_owned());
     let (ok, _, err, _) = nerd(&[
         "run",
         "-d",
@@ -155,7 +159,7 @@ fn bulk_gnu_container_full_acceptance() {
         "none",
         "--name",
         &name,
-        GNU_ACCEPT_IMAGE,
+        &image,
         "sleep",
         "3000",
     ]);
@@ -226,30 +230,37 @@ fn bulk_gnu_container_full_acceptance() {
     println!("owners before:\n{mixed}");
     assert!(mixed.contains("0:0") && mixed.contains("1000:1000") && mixed.contains("501:20"));
 
-    // --- pass A: repair to 501:20, production argv, one exec per volume.
-    let run_bulk = |uid: u32, gid: u32| {
+    // --- pass A: repair to 501:20 with the single production permission script.
+    let run_script = |uid: u32, gid: u32, targets: &[&str]| {
         reset_calls();
-        let mut elapsed = std::time::Duration::ZERO;
-        let mut execs = 0usize;
-        for vol in &vols {
-            let argv = bulk_chown_argv(vol.0, uid, gid);
-            let mut full = vec!["exec", name.as_str()];
-            full.extend(argv.iter().map(String::as_str));
-            let (ok, out, err, took) = nerd(&full);
-            assert!(ok, "bulk find failed on {}: {err}\n{out}", vol.0);
-            elapsed += took;
-            execs += 1;
+        let user_spec = format!("{uid}:{gid}");
+        let mut argv = vec![
+            "exec",
+            name.as_str(),
+            "sh",
+            "-c",
+            WORKSPACE_PERMISSIONS_SCRIPT,
+            WORKSPACE_PERMISSIONS_MARKER,
+            "--user",
+            user_spec.as_str(),
+        ];
+        for target in targets {
+            argv.push("--owned-recursive");
+            argv.push(target);
         }
-        (execs, elapsed, calls())
+        let (ok, out, err, took) = nerd(&argv);
+        (ok, out, err, took, calls())
     };
-    let (execs_a, took_a, chowns_a) = run_bulk(501, 20);
+    let vol_roots: Vec<&str> = vols.iter().map(|v| v.0).collect();
+    let (ok, out, err, took_a, chowns_a) = run_script(501, 20, &vol_roots);
+    assert!(ok, "permission script failed: {err}\n{out}");
+    assert!(out.ends_with("OK\0"), "expected OK sentinel, got {out:?}");
     println!(
-        "bulk 501:20: runtime execs={execs_a} chown invocations={chowns_a} real elapsed={took_a:?} \
+        "one-script 501:20: runtime execs=1 chown invocations={chowns_a} real elapsed={took_a:?} \
          (legacy model: {} execs ~{}ms @25ms/exec)",
         2 * total_entries,
         2 * total_entries as u64 * 25
     );
-    assert_eq!(execs_a, 3);
     assert!(chowns_a < total_entries / 50, "GNU batching: {chowns_a}");
     for (vol, b) in vols.iter().zip(&before) {
         let after = snap(vol.0, 501, 20);
@@ -294,12 +305,14 @@ fn bulk_gnu_container_full_acceptance() {
     assert_eq!(secret, "0:12\nsecret", "symlink escape target untouched");
 
     // --- idempotence: second run does no chown work at all.
-    let (_, _, chowns_idem) = run_bulk(501, 20);
+    let (ok, _, err, _, chowns_idem) = run_script(501, 20, &vol_roots);
+    assert!(ok, "idempotent run failed: {err}");
     assert_eq!(chowns_idem, 0, "idempotent run must not invoke chown");
 
     // --- second numeric identity 1000:1000, mixed starting owners.
-    let (_, took_b, chowns_b) = run_bulk(1000, 1000);
-    println!("bulk 1000:1000: chown invocations={chowns_b} real elapsed={took_b:?}");
+    let (ok, _, err, took_b, chowns_b) = run_script(1000, 1000, &vol_roots);
+    assert!(ok, "1000:1000 run failed: {err}");
+    println!("one-script 1000:1000: chown invocations={chowns_b} real elapsed={took_b:?}");
     for (vol, b) in vols.iter().zip(&before) {
         let after = snap(vol.0, 1000, 1000);
         assert_eq!((after.0, &after.1, after.2), (b.0, &b.1, 0));
@@ -313,12 +326,13 @@ fn bulk_gnu_container_full_acceptance() {
     sh("/usr/bin/chown -R 0:0 /tmp/fx/cargo_git", &[]);
     let git_before = snap("/tmp/fx/cargo_git", 501, 20);
     sh(": > /tmp/ctl/fail", &[]);
-    let argv = bulk_chown_argv("/tmp/fx/cargo_git", 501, 20);
-    let mut full = vec!["exec", name.as_str()];
-    full.extend(argv.iter().map(String::as_str));
-    let (ok, _, err, _) = nerd(&full);
-    assert!(!ok, "deep chown failure must fail the bulk exec");
-    assert!(err.contains("let-lambda-and-callables.mdx"), "{err}");
+    let (ok, out, err, _, _) = run_script(501, 20, &["/tmp/fx/cargo_git"]);
+    assert!(!ok, "deep chown failure must fail the script");
+    assert!(
+        out.contains("let-lambda-and-callables.mdx")
+            || err.contains("let-lambda-and-callables.mdx"),
+        "out={out:?} err={err:?}"
+    );
     let git_partial = snap("/tmp/fx/cargo_git", 501, 20);
     assert!(
         git_partial.2 > 0,
@@ -333,21 +347,46 @@ fn bulk_gnu_container_full_acceptance() {
         (git_before.0, &git_before.1)
     );
     sh("rm -f /tmp/ctl/fail", &[]);
-    let (ok, _, err, _) = nerd(&full);
+    let (ok, _, err, _, _) = run_script(501, 20, &["/tmp/fx/cargo_git"]);
     assert!(ok, "retry after the failure clears: {err}");
     assert_eq!(snap("/tmp/fx/cargo_git", 501, 20).2, 0);
 
-    // --- intermediate directory swap: production argv vs legacy -exec.
-    let race = |argv: &[String]| -> String {
+    // --- intermediate directory swap: production script (-execdir) vs legacy -exec.
+    let race = |use_script: bool| -> String {
         sh(
             "rm -rf /tmp/race /tmp/ctl/swapped; mkdir -p /tmp/race/vol/a /tmp/race/outside; \
              printf inside > /tmp/race/vol/a/f; printf outside > /tmp/race/outside/f; \
              /usr/bin/chown 0:12 /tmp/race/outside/f; : > /tmp/ctl/swap",
             &[],
         );
-        let mut full = vec!["exec", name.as_str()];
-        full.extend(argv.iter().map(String::as_str));
-        let _ = nerd(&full);
+        if use_script {
+            let _ = run_script(501, 20, &["/tmp/race/vol"]);
+        } else {
+            let _ = exec(&[
+                "find",
+                "-P",
+                "/tmp/race/vol",
+                "-xdev",
+                "!",
+                "-type",
+                "l",
+                "!",
+                "(",
+                "-user",
+                "501",
+                "-a",
+                "-group",
+                "20",
+                ")",
+                "-exec",
+                "chown",
+                "-h",
+                "501:20",
+                "--",
+                "{}",
+                "+",
+            ]);
+        }
         sh("rm -f /tmp/ctl/swap", &[]);
         sh(
             "stat -c '%u:%g' /tmp/race/outside/f; cat /tmp/race/outside/f",
@@ -355,18 +394,12 @@ fn bulk_gnu_container_full_acceptance() {
         )
         .0
     };
-    let safe = race(&bulk_chown_argv("/tmp/race/vol", 501, 20));
+    let safe = race(true);
     assert_eq!(
         safe, "0:12\noutside",
-        "execdir must leave outside file untouched"
+        "production script (-execdir) must leave outside file untouched"
     );
-    let mut legacy = bulk_chown_argv("/tmp/race/vol", 501, 20);
-    for part in legacy.iter_mut() {
-        if part == "-execdir" {
-            *part = "-exec".to_owned();
-        }
-    }
-    let escaped = race(&legacy);
+    let escaped = race(false);
     assert_eq!(
         escaped, "501:20\noutside",
         "negative control must reproduce the escape"

@@ -485,8 +485,7 @@
 # for owned Rust volumes, deadline/identity/protected-scope failures. Private
 # in-memory numeric-user backend only; no live VM/container/chown.
 "test:workspace:rust-ownership:bulk" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(runner::workspace_command::permissions::tests::bulk)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(runner::workspace_command::permissions::tests::compose_bulk)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
+  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(runner::workspace_command::permissions::tests::)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
   # Full-size GNU findutils + native chown + numeric-user proof in a private
   # disposable container (already-running effigy Colima profile, already-local
   # image, no host mounts or network). Fails, never skips, if unavailable.

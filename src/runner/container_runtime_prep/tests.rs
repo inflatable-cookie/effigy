@@ -1440,26 +1440,8 @@ case "$subcmd" in
   exec)
     for arg in "$@"; do
       case "$arg" in
-        *effigy-workspace-identity*)
-          printf '501\n20\n'
-          exit 0
-          ;;
-        *effigy-named-volume-mounts*)
-          printf '1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n2 0 0:2 / /workspace/.effigy/secrets rw - ext4 /dev/b rw\n3 0 0:3 / /workspace/node_modules rw - ext4 /dev/c rw\n4 0 0:4 / /app/.effigy/state rw - ext4 /dev/d rw\n5 0 0:5 / /app/.effigy/secrets rw - ext4 /dev/e rw\n6 0 0:6 / /app/node_modules rw - ext4 /dev/f rw\n7 0 0:7 / /home/dev/.local/share/pnpm/store rw - ext4 /dev/g rw\n'
-          exit 0
-          ;;
-        *effigy-perm-inspect-batch*|*effigy-perm-find-batch*|*effigy-perm-access-batch*)
-          marker=""
-          for item in "$@"; do
-            case "$item" in
-              effigy-perm-inspect-batch|effigy-perm-find-batch|effigy-perm-access-batch) marker="$item"; continue ;;
-            esac
-            case "$marker:$item" in
-              effigy-perm-inspect-batch:/*) printf 'dir 501 20 755\n' ;;
-              effigy-perm-find-batch:/*) printf 'clean\n' ;;
-              effigy-perm-access-batch:/*) printf 'ready\n' ;;
-            esac
-          done
+        effigy-workspace-permissions)
+          printf 'IDENTITY\000501\00020\000OK\000'
           exit 0
           ;;
       esac

@@ -36,12 +36,11 @@ pub(super) fn ensure_workspace_permissions_ready(
     progress.update(|_| {
         ProgressFrame::new(progress_label).count(Some((0, perm_plan.targets.len() as u64)))
     });
-    let mut backend = permissions::compose_backend(workspace_repo_root, policy);
-    match permissions::ensure_workspace_permissions_ready_with(
+    match permissions::ensure_workspace_permissions_ready(
+        workspace_repo_root,
         policy,
         container_name,
         allow_repair,
-        &mut backend,
     ) {
         Ok(()) => {
             progress.finish_clear();
