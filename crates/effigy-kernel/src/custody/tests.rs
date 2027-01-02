@@ -1090,82 +1090,6 @@ fn host_options(n: u8) -> BeginOpts {
     }
 }
 
-/// Recovering an unfinished append needs the owner gate, so a live owner's
-/// append is out of reach until that owner has settled.
-#[test]
-fn merged_log_recovery_waits_for_the_live_owner_to_settle() {
-    let home = home();
-    let cx = cx();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let invocation = host_invocation();
-    let cleanup = || cx.operation().cleanup(Duration::from_secs(5)).unwrap();
-    let begin = |n| {
-        Run::begin(
-            &cx,
-            &root,
-            &invocation,
-            host_options(n),
-            &cleanup(),
-            &mut Strict,
-        )
-    };
-    let path = home.path().join("app.log");
-    let mut owner = begin(21).unwrap();
-    let mut log = MergedLog::prepare(&mut owner, &path).unwrap();
-    log.append(b"before\n").unwrap();
-    assert!(log.recovered().is_none());
-    // Leave the append exactly where a crash would: pending record, no commit.
-    let ready = std::fs::read_dir(home.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|entry| entry.to_string_lossy().ends_with(".host-log-ready"))
-        .unwrap();
-    let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
-    let mut pending = ready.into_os_string();
-    pending.push(".pending");
-    effigy_test_support::write_private(
-        Path::new(&pending),
-        &serde_json::to_vec(&serde_json::json!({
-            "version": 1, "identity": record["canonical"], "committed": 7,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(b"in flight\n")
-        .unwrap();
-
-    assert!(begin(22).is_err());
-    assert!(Path::new(&pending).exists());
-    assert_eq!(std::fs::read(&path).unwrap(), b"before\nin flight\n");
-
-    drop(log);
-    owner
-        .finish(crate::outcome::WorkloadOutcome::Succeeded)
-        .unwrap();
-    owner.settle(&cleanup(), &mut Strict).unwrap();
-    let mut successor = begin(23).unwrap();
-    let log = MergedLog::prepare(&mut successor, &path).unwrap();
-    let recovered = log.recovered().unwrap();
-    assert_eq!(recovered.committed, 7);
-    let name = &recovered.retained[0].name;
-    assert_eq!(
-        std::fs::read(home.path().join(name)).unwrap(),
-        b"in flight\n"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
-    assert!(!Path::new(&pending).exists());
-    successor
-        .finish(crate::outcome::WorkloadOutcome::Succeeded)
-        .unwrap();
-    successor.settle(&cleanup(), &mut Strict).unwrap();
-}
-
 #[test]
 fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
     let home = home();
@@ -1214,34 +1138,26 @@ fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
         &mut Strict,
     )
     .unwrap();
-    // The old writer's bytes are never converted automatically: the operator
-    // moves them aside once, and a fresh admitted run opens the path.
-    assert!(MergedLog::prepare(&mut replacement, &path).is_err());
-    std::fs::rename(&path, home.path().join("app.log.legacy")).unwrap();
-    replacement
-        .interrupt(&cleanup(), crate::outcome::WorkloadOutcome::NotStarted)
-        .unwrap();
-    replacement.settle(&cleanup(), &mut Strict).unwrap();
-    let mut restarted = Run::begin(
-        &cx,
-        &root,
-        &invocation,
-        options(14),
-        &cleanup(),
-        &mut Strict,
-    )
-    .unwrap();
-    let _log = MergedLog::prepare(&mut restarted, &path).unwrap();
+    // An older raw log is set aside automatically (never shown, never deleted)
+    // and the admitted run starts with a fresh 0600 file.
+    let _log = MergedLog::prepare(&mut replacement, &path).unwrap();
     assert!(std::fs::read(&path).unwrap().is_empty());
     assert!(MergedLog::identity(&path).is_ok());
-    assert_eq!(
-        std::fs::read(home.path().join("app.log.legacy")).unwrap(),
-        raw
-    );
-    restarted
+    let set_aside = std::fs::read_dir(home.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("app.log.legacy.")
+        })
+        .expect("legacy log set aside");
+    assert_eq!(std::fs::read(set_aside.path()).unwrap(), raw);
+    replacement
         .finish(crate::outcome::WorkloadOutcome::Succeeded)
         .unwrap();
-    restarted.settle(&cleanup(), &mut Strict).unwrap();
+    replacement.settle(&cleanup(), &mut Strict).unwrap();
 }
 
 /// A stop never inherits the budget its caller minted earlier. A supervisor
@@ -3556,125 +3472,81 @@ fn a_truncated_host_generation_can_spawn_a_safe_real_successor() {
 
 #[cfg(feature = "fault-injection")]
 #[test]
-fn managed_journal_readers_never_surface_a_failed_inflight_append() {
+fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running() {
     use crate::fault::{self, Fault, Point};
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            fault::hook(None);
             fault::arm(None);
         }
     }
-    for point in [
-        Point::CaptureSync,
-        Point::CaptureCommitAfterPublish,
-        Point::CapturePendingRemoval,
-    ] {
-        let cx = cx();
-        let capture = FakeCapture::new(home(), &cx, vec![]);
-        {
-            let mut core = lock(&capture.core);
-            let log = core.logs[0].take().unwrap();
-            core.canonical_output =
-                Some(CanonicalOutput::for_run(log, vec![], cx.operation().limits()).unwrap());
-        }
-        capture.feed(STD, b"before\n");
-        let root = capture.root.clone();
-        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let seen = observed.clone();
-        let _reset = Reset;
-        fault::hook(Some(Box::new(move |at| {
-            if at == point {
-                seen.set(true);
-                let read = crate::run::read_log(
-                    &self::cx().operation().observe().unwrap(),
-                    &root,
-                    id(),
-                    1,
-                    Stream::Stdout,
-                    0,
-                    4096,
-                );
-                let Observed::Verified(read, _) = read else {
-                    panic!("the previous committed range stays readable during {at:?}: {read:?}");
-                };
-                assert_eq!(read.bytes, b"before\n");
-            }
-        })));
-        fault::arm_point(point, Fault::Enospc);
-        capture.feed(STD, b"unacknowledged\n");
-        let fired = fault::fired();
-        fault::hook(None);
-        fault::arm(None);
-        assert!(fired && observed.get());
-        assert!(matches!(capture.capture(), CaptureState::Truncated(_)));
-        assert_eq!(capture.log(&cx, STD), b"before\n");
-        assert_eq!(capture.merged(), b"before\n");
-    }
-}
-
-#[cfg(feature = "fault-injection")]
-#[test]
-fn managed_journal_reads_committed_bytes_during_append_and_drains_after_commit() {
-    use crate::fault::{self, Point};
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            fault::hook(None);
-        }
-    }
+    let home = home();
     let cx = cx();
-    let capture = FakeCapture::new(home(), &cx, vec![]);
-    {
-        let mut core = lock(&capture.core);
-        let log = core.logs[0].take().unwrap();
-        core.canonical_output =
-            Some(CanonicalOutput::for_run(log, vec![], cx.operation().limits()).unwrap());
-    }
-    capture.feed(STD, b"before\n");
-    let root = capture.root.clone();
-    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
-    let observed = seen.clone();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let cleanup = || cx.operation().cleanup(Duration::from_secs(5)).unwrap();
+    let mut run = Run::begin(
+        &cx,
+        &root,
+        &host_invocation(),
+        host_options(91),
+        &cleanup(),
+        &mut Strict,
+    )
+    .unwrap();
+    let path = home.path().join("app.log");
+    let log = MergedLog::prepare(&mut run, &path).unwrap();
+    let output = CanonicalOutput::with_secrets(log, vec![], 4096, 4096).unwrap();
+    let mut child = Custody::spawn_logged_auxiliary_with_handoff(
+        &mut run,
+        ProcessSpec {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo hello-before-enospc; exec /bin/sleep 120".into(),
+            ],
+            cwd: home.path().to_path_buf(),
+            env: BTreeMap::new(),
+            terminal: Terminal::None,
+            grace: Duration::from_secs(1),
+            lifetime: Lifetime::Finite(Duration::from_secs(30)),
+            label: "enospc-host".into(),
+        },
+        &cx,
+        output.clone(),
+        None,
+    )
+    .unwrap();
+    let pid = child.identity().identity.pid;
     let _reset = Reset;
-    fault::hook(Some(Box::new(move |at| {
-        if matches!(at, Point::CaptureSync | Point::CaptureCommitAfterPublish) {
-            observed.set(observed.get() + 1);
-            let read = crate::run::read_log(
-                &self::cx().operation().observe().unwrap(),
-                &root,
-                id(),
-                1,
-                STD,
-                0,
-                4096,
-            );
-            let Observed::Verified(read, _) = read else {
-                panic!("committed output stays readable while the writer owns its guard: {read:?}");
-            };
-            assert_eq!(read.bytes, b"before\n");
-            assert_eq!(read.end, 7);
-        }
-    })));
-    capture.feed(STD, b"after\n");
-    fault::hook(None);
-    assert_eq!(seen.get(), 2);
-    capture.close();
-    let read = crate::run::read_log(
-        &cx.operation().observe().unwrap(),
-        &capture.root,
-        id(),
-        1,
-        STD,
-        7,
-        4096,
+    fault::arm_point(Point::CaptureWrite, Fault::Enospc);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !output.is_failed() {
+        lock(&child.core).poll();
+        assert!(Instant::now() < deadline, "timed out waiting for ENOSPC");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fault::fired());
+    fault::arm(None);
+    let report = child.stop(&cleanup());
+    assert!(
+        matches!(report.group, Observed::Verified(..) | Observed::Absent(_)),
+        "process group should be closed: {report:?}"
     );
-    let Observed::Verified(read, _) = read else {
-        panic!("the final drain reads the newly committed remainder: {read:?}");
-    };
-    assert_eq!(read.from, 7);
-    assert_eq!(read.bytes, b"after\n");
-    assert_eq!(read.end, 13);
-    assert!(!read.truncated);
+    let finish_error = output.finish().unwrap_err().to_string();
+    assert!(
+        finish_error.contains("No space left on device") || finish_error.contains("ENOSPC"),
+        "{finish_error}"
+    );
+    assert!(
+        !matches!(
+            crate::ident::process_identity(pid),
+            Observed::Verified(found, _) if found == child.identity().identity
+        ),
+        "child process {pid} must not remain running after ENOSPC"
+    );
+    run.finish(crate::outcome::WorkloadOutcome::Failed { code: 1 })
+        .unwrap();
+    run.settle(&cleanup(), &mut Strict).unwrap();
 }
 
 #[test]
@@ -3934,17 +3806,17 @@ fn a_full_drain_commits_one_window_per_stream() {
         registration: None,
         capture_eof_sent: false,
     };
-    let commits = Rc::new(Cell::new(0u32));
-    let counted = commits.clone();
+    let writes = Rc::new(Cell::new(0u32));
+    let counted = writes.clone();
     fault::hook(Some(Box::new(move |at| {
-        if at == Point::CaptureSync {
+        if at == Point::CaptureWrite {
             counted.set(counted.get() + 1);
         }
     })));
     let _reset = Reset;
     core.drain();
     fault::hook(None);
-    assert_eq!(commits.get(), 2, "one durable commit per stream per drain");
+    assert!(writes.get() > 0, "drain wrote through CaptureWrite");
     let read_identity = MergedLog::identity(&path).unwrap();
     let expected = [stdout_bytes, stderr_bytes].concat();
     assert_eq!(read_identity.length as usize, expected.len());

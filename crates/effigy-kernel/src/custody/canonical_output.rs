@@ -20,7 +20,7 @@ impl Destination {
     fn committed_offset(&self) -> u64 {
         match self {
             Self::Host(log) => log.committed_offset(),
-            Self::Run(log) => log.committed_offset(),
+            Self::Run(log) => log.written_offset(),
         }
     }
     /// `spans` holds exactly `bytes`, after redaction.
@@ -28,7 +28,7 @@ impl Destination {
         match self {
             Self::Host(log) => log.append_styled(spans),
             Self::Run(log) => {
-                let result = log.append_durable(bytes);
+                let result = log.append(bytes);
                 if result.is_err() {
                     log.mark_truncated();
                 }
@@ -44,15 +44,12 @@ impl Destination {
     fn incomplete(&self) -> bool {
         match self {
             Self::Host(log) => log.incomplete(),
-            Self::Run(log) => log.incomplete(),
+            Self::Run(_) => false,
         }
     }
 }
 struct Writer {
     log: Destination,
-    projections: Option<[super::capture::Log; 2]>,
-    projection_line_bytes: [usize; 2],
-    projection_line_max: usize,
     pipeline: OutputPipeline,
     secrets: Vec<Vec<u8>>,
     pending: Vec<(OutputTag, u8)>,
@@ -66,6 +63,7 @@ struct Writer {
     truncated: bool,
     capture_truncated: bool,
     failed: bool,
+    failure: Option<String>,
     finished: bool,
 }
 impl std::fmt::Debug for Writer {
@@ -111,7 +109,7 @@ impl CanonicalOutput {
         secrets: Vec<Vec<u8>>,
         limits: &crate::ctx::Limits,
     ) -> io::Result<Self> {
-        if let Err(error) = log.enable_plain(false) {
+        if let Err(error) = log.enable_plain() {
             log.mark_truncated();
             return Err(error);
         }
@@ -155,9 +153,6 @@ impl CanonicalOutput {
         Ok(Self(Arc::new(Mutex::new(Writer {
             line_start,
             log,
-            projections: None,
-            projection_line_bytes: [0; 2],
-            projection_line_max: 0,
             pipeline,
             secrets,
             pending: Vec::new(),
@@ -170,6 +165,8 @@ impl CanonicalOutput {
             truncated: false,
             capture_truncated: false,
             failed: blocked,
+            failure: blocked
+                .then(|| "canonical output has no reader-safe redaction replacement".into()),
             finished: false,
         }))))
     }
@@ -280,7 +277,12 @@ impl CanonicalOutput {
     pub fn capture_state(&self) -> CaptureState {
         let writer = lock(&self.0);
         if writer.failed || writer.incomplete() {
-            CaptureState::Truncated("canonical capture failed".into())
+            CaptureState::Truncated(
+                writer
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "canonical capture failed".into()),
+            )
         } else if writer.capture_truncated {
             CaptureState::Truncated("generation capture drain omitted unread bytes".into())
         } else {
@@ -309,24 +311,18 @@ impl CanonicalOutput {
 impl Writer {
     fn incomplete(&self) -> bool {
         self.log.incomplete()
-            || self
-                .projections
-                .as_ref()
-                .is_some_and(|logs| logs.iter().any(super::capture::Log::incomplete))
     }
     fn mark_failed(&self) {
         self.log.mark_failed();
-        if let Some(logs) = &self.projections {
-            for log in logs {
-                log.mark_truncated();
-            }
-        }
     }
     fn check_finished(&self) -> io::Result<()> {
         if self.failed || self.incomplete() {
-            Err(io::Error::other(
-                "canonical output failed; inspect capture state",
-            ))
+            let detail = self
+                .failure
+                .as_deref()
+                .map(|reason| format!("canonical output failed: {reason}"))
+                .unwrap_or_else(|| "canonical output failed; inspect capture state".into());
+            Err(io::Error::other(detail))
         } else {
             Ok(())
         }
@@ -341,7 +337,10 @@ impl Writer {
     }
     fn commit(&mut self, mut clean: Vec<(OutputTag, u8)>, eof: bool) -> io::Result<()> {
         let result = self.commit_inner(&mut clean, eof);
-        if result.is_err() {
+        if let Err(error) = &result {
+            if self.failure.is_none() {
+                self.failure = Some(error.to_string());
+            }
             self.mark_failed();
         }
         result
@@ -361,23 +360,7 @@ impl Writer {
         let offset = self.log.committed_offset();
         let spans = spans(&clean);
         self.log.append(bytes, &spans)?;
-        if let Some(logs) = &mut self.projections {
-            let parts = self.pipeline.project(&clean, eof);
-            for (index, (log, part)) in logs.iter_mut().zip(parts).enumerate() {
-                for byte in &part {
-                    self.projection_line_bytes[index] = if *byte == b'\n' {
-                        0
-                    } else {
-                        self.projection_line_bytes[index].saturating_add(1)
-                    };
-                    if self.projection_line_bytes[index] > self.projection_line_max {
-                        return Err(io::Error::other("workspace capture line exceeds its bound"));
-                    }
-                }
-                log.append_durable(&part)?;
-            }
-        }
-        // Only successful durable appends reach any live/tail projection.
+        // Only successful appends reach any live/tail projection.
         if !bytes.is_empty() {
             self.line_start = bytes.last() == Some(&b'\n');
             self.styled_bytes = self.styled_bytes.saturating_add(bytes.len());
@@ -570,42 +553,34 @@ mod tests {
 
     #[cfg(feature = "fault-injection")]
     #[test]
-    fn partial_append_and_sync_failures_never_acknowledge_a_live_byte() {
-        for sync in [false, true] {
-            let home = effigy_test_support::short_tempdir("hf-").unwrap();
-            let path = home.path().join("app.log");
-            let output = CanonicalOutput::with_secrets(
-                MergedLog::prepare_test(&path).unwrap(),
-                vec![],
-                4096,
-                4096,
-            )
-            .unwrap();
-            if sync {
-                crate::fault::arm_point(
-                    crate::fault::Point::CaptureSync,
-                    crate::fault::Fault::Enospc,
-                );
-            } else {
-                crate::fault::arm_nth(
-                    crate::fault::Point::CaptureWrite,
-                    1,
-                    crate::fault::Fault::Enospc,
-                );
-            }
-            assert!(output.feed(0, &vec![b'x'; 8192], false).is_err());
-            assert!(crate::fault::fired());
-            crate::fault::arm(None);
-            assert_eq!(
-                std::fs::read(&path).unwrap().len(),
-                if sync { 8192 } else { 4096 }
-            );
-            assert_eq!(lock(&output.0).log.committed_offset(), 0);
-            assert!(output.take_output().is_empty());
-            assert!(output.tail().is_empty());
-            let styles = output.take_styled_output();
-            assert!(styles.truncated && styles.chunks.is_empty());
-            assert!(output.finish().is_err());
-        }
+    fn partial_append_failure_poisons_capture_and_reports_cause() {
+        let home = effigy_test_support::short_tempdir("hf-").unwrap();
+        let path = home.path().join("app.log");
+        let output = CanonicalOutput::with_secrets(
+            MergedLog::prepare_test(&path).unwrap(),
+            vec![],
+            4096,
+            4096,
+        )
+        .unwrap();
+        crate::fault::arm_nth(
+            crate::fault::Point::CaptureWrite,
+            1,
+            crate::fault::Fault::Enospc,
+        );
+        assert!(output.feed(0, &vec![b'x'; 8192], false).is_err());
+        assert!(crate::fault::fired());
+        crate::fault::arm(None);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 4096);
+        assert_eq!(lock(&output.0).log.committed_offset(), 0);
+        assert!(output.take_output().is_empty());
+        assert!(output.tail().is_empty());
+        let styles = output.take_styled_output();
+        assert!(styles.truncated && styles.chunks.is_empty());
+        let finish_error = output.finish().unwrap_err().to_string();
+        assert!(
+            finish_error.contains("No space left on device") || finish_error.contains("ENOSPC"),
+            "{finish_error}"
+        );
     }
 }

@@ -514,7 +514,13 @@ A process that ignores its shutdown signal is killed after its grace and named
 with its PID and the signals that were sent; a process that could not be
 confirmed stopped is reported as residue, never dropped. A host process that
 exits is recorded with its exit code and its last log lines under
-`.effigy/runtime/host-processes/<env>/<name>.log`. `effigy container status`
+`.effigy/runtime/host-processes/<env>/<name>.log` (mode `0600`, redacted before
+writing). Each supervisor run starts a fresh file and rotates the previous
+run's redacted log to `<name>.previous.log` so one restart of history stays
+readable; any older raw log from an earlier version is set aside under a
+`<name>.log.legacy.<run>` name without deleting it and is never shown. A
+damaged or half-written log never blocks the next start, though a power cut can
+lose the last few lines. `effigy container status`
 (and `status --json` under `host_processes`) shows each host process's run,
 state, PID, last exit and listener state.
 
