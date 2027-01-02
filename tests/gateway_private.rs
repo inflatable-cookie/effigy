@@ -15,8 +15,6 @@ mod adapterless_cleanup;
 mod adapterless_listener;
 #[path = "gateway_private/environment_switch.rs"]
 mod environment_switch;
-#[path = "gateway_private/fixture_sweep.rs"]
-mod fixture_sweep;
 #[path = "gateway_private/host_processes.rs"]
 mod host_processes;
 #[path = "gateway_private/lifecycle.rs"]

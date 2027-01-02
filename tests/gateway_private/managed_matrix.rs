@@ -278,6 +278,7 @@ impl<'a> Case<'a> {
             .env("TMPDIR", std::env::temp_dir())
             .env("TMP", std::env::temp_dir())
             .env("TEMP", std::env::temp_dir())
+            .envs(effigy_test_support::process::suite_identity())
             .args(args)
             .current_dir(&self.root)
             .env("HOME", &self.home)

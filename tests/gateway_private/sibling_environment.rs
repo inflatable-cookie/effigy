@@ -1,4 +1,6 @@
 use super::*;
+use effigy_kernel::{custody::ProcessReceipt, ident::ProcessIdentity};
+use effigy_test_support::process::still_running;
 use std::net::{Ipv4Addr, UdpSocket};
 
 #[test]
@@ -229,9 +231,9 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
     );
     assert_withdrawn("hybrid");
     assert!(table().lookup("broken.hybrid.test").is_none());
-    let recorded = fixture_sweep::snapshot_checkouts(std::slice::from_ref(&checkout));
+    let recorded = recorded_host_processes(&checkout);
     assert!(
-        !fixture_sweep::any_alive(&recorded),
+        !recorded.is_empty() && !recorded.iter().any(still_running),
         "fixture processes outlived the failed activation: {recorded:?}",
     );
     assert_served("test-db");
@@ -240,6 +242,18 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
     cleanup.checkouts.clear();
     stand.stop_gateway("sibling environments");
     assert!(fs::read(&stand.effects.log).unwrap_or_default().is_empty());
+}
+
+/// Every host process this checkout's runs recorded, running or not.
+fn recorded_host_processes(checkout: &Path) -> Vec<ProcessIdentity> {
+    host_lifecycle::runs(checkout)
+        .expect("host process journal")
+        .into_iter()
+        .flat_map(|(_, effects)| effects)
+        .filter(|effect| effect.spec.kind == "kernel:process")
+        .filter_map(|effect| serde_json::from_value::<ProcessReceipt>(effect.receipt?).ok())
+        .map(|receipt| receipt.identity)
+        .collect()
 }
 
 fn listener_manifest(checkout: &Path, name: &str, bind: SocketAddr, fails: bool) -> String {

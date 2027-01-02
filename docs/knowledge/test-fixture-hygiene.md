@@ -23,7 +23,8 @@ hard boundary: it fails the run even when the tests passed.
 macOS 26 no longer returns another process's environment (`ps -E`, and
 `KERN_PROCARGS2` for a PID other than the caller), so the marker descriptor is
 the discovery primitive there; the environment marker still reaches every
-descendant and is what Linux reads.
+descendant and is what Linux reads. `EFFIGY_TEST_SUITE_MARKER` names the marker
+file, which the guard removes when it ends.
 
 The guard clears the suite's own unit: negative controls live in
 `crates/effigy-test-support/tests/suite_guard.rs` — a `setsid` child that traps
@@ -292,35 +293,25 @@ journal's absence (effigy#550). The observation's own controls pin both
 halves: unreadable and untrusted journals are never accepted as settled, and
 a readable journal with no recorded helper settles without waiting.
 
-An adapterless listener proof starts plain servers through Effigy, so the
-child is a generation Effigy supervises, not the fixture's own. Its state file
-records the child's PID with its boot and start identity, and the private
-gateway's `gateway.identity` records the daemon the same way.
-`tests/gateway_private/fixture_sweep.rs` signals a recorded leader only while it
-still holds that identity. A background job in the leader's group is captured
-while the leader lives, by its own identity, so it is still stopped after the
-leader exits. A group member the sweep never captured is left alone once its
-leader is gone: nothing then proves it belongs to the record. A PID reused by
-the OS, or a changed boot, is never signalled.
+The gateway tests have no cleanup layer of their own behind the suite guard.
+A fixture's `Drop` runs `container down` and `gateway down`, which covers a
+failing or unwinding proof. A killed test runs no `Drop`, so the guard ends what
+it started. Two things make that enough on both systems:
 
-The fixture's `Drop` runs the sweep after the proof's own `container down`, so
-an unwinding or unsettled proof is covered. A killed process runs no `Drop`, so
-each `AdapterlessSetup` also starts a watchdog: it keeps capturing the fixture's
-generations and their group members into `sweep-ledger.json` under the fixture
-root while its owner lives, and stops them by identity once the owner is gone,
-publishing an exit receipt that names its owner's PID and its own boot/start
-identity as its final write. The normal cleanup reads that ledger too. A
-settled `down` clears the listener's record, so a member captured before the
-stop would otherwise be lost. The interrupted-parent proof
-(`managed_host_adapterless_cleanup_stops_survivors_after_an_interrupted_parent`)
-runs that path through the real adapterless fixture, and its root removal
-follows recorded-generation liveness with two positive waits: the watchdog's
-exit receipt, and the same kernel helper settlement `Fixture` removal uses
-(`close_root`). The owner's detached host-process supervisor may still owe
-its stop report and journal settlement after the watchdog killed the listener
-child; recorded liveness proves nothing about such writers, and QA
-918de4a0's DirectoryNotEmpty removal shows the gap without naming the racer
-(effigy#617).
+- A fixture command that clears its environment passes `suite_identity()` on,
+  so Linux finds the gateway, the supervisors and every child by
+  `EFFIGY_TEST_SUITE`.
+- Kernel custody closes inherited descriptors, so on macOS the guard sees the
+  gateway and the supervisors but not a supervised child. Ending the supervisor
+  ends the child's group. A listener that left the group ends itself: every
+  listener fixture calls `exit_with_fixture`, which exits when its folder or the
+  guard's `EFFIGY_TEST_SUITE_MARKER` file is gone, or after ten minutes.
+
+`managed_host_adapterless_cleanup_stops_survivors_after_an_interrupted_parent`
+proves it: a test starts a gateway, a listener with a background job and a
+double-forked server, then dies by SIGKILL under the real guard. It removes the
+dead test's folder only after `close_root` has seen its kernel helpers settle,
+because a supervisor can still be writing there (effigy#617).
 
 ## Gateway publication and readiness
 
@@ -369,17 +360,6 @@ route view, then requires a CA/SNI-verified response from that domain and a
 TLS refusal for `unknown.host.test`. The crate's `milestone_cbef4a23_`
 controls prove the route worker loads that pair without a filesystem event.
 
-A server that double-forks and calls `setsid` has left every recorded process
-group, so the generation sweep can never name it. The double-fork proof records
-that server's own published PID together with the live boot and start identity
-while it is alive, and closes it by that identity both on the success path and
-on an unwinding proof, reporting the terminal absence it observed. QA 130acca8
-leaked exactly such a server from this fixture when the proof panicked before
-its own stop. A PID whose start identity has changed is someone else's and is
-left alone; the negative control
-`milestone_130acca8_double_fork_server_cleanup_leaves_a_foreign_identity_alone`
-pins that.
-
 The container workspace handoff fixtures (the scoped-clone switch, the managed
 clone lifecycle) acquire their Linux guest artifact from a private local host
 layout: this run's own build hard-linked at `<root>/target/debug/effigy`, with
@@ -396,10 +376,11 @@ still exercises the real stack-to-listener switch and its ownership assertions.
 
 Fixtures that need a clean CLI environment clear it and copy only their declared
 host-tool and runtime inputs. `fixture_environment_command`, managed-matrix case
-commands and in-process `clean_fixture_environment` use an allowlist; new
-agent, runner or queue variables cannot silently enter a fixture. Fixture-specific
-values are supplied explicitly after that boundary. Do not extend a strip list
-when a new ambient variable appears.
+commands and in-process `clean_fixture_environment` use an allowlist; the two
+commands also pass the suite guard's identity. New agent, runner or queue
+variables cannot silently enter a fixture. Fixture-specific values are supplied
+explicitly after that boundary. Do not extend a strip list when a new ambient
+variable appears.
 
 The product classifier independently handles ordinary ambient settings: values
 shorter than eight bytes and signed ASCII decimal integers are not inferred to be

@@ -44,6 +44,9 @@ pub(crate) fn run_managed_listener_fixture_child() {
     let served = bind_managed_listener_fixture(bind_preference, previous_port);
     let body = std::env::var("FIXTURE_BODY").expect("fixture body");
     let restart_file = PathBuf::from(std::env::var("FIXTURE_RESTART_FILE").unwrap());
+    effigy_test_support::process::exit_with_fixture(
+        restart_file.parent().expect("listener control directory"),
+    );
     let paused_file = PathBuf::from(std::env::var("FIXTURE_PAUSED_FILE").unwrap());
     let continue_file = PathBuf::from(std::env::var("FIXTURE_CONTINUE_FILE").unwrap());
     let readiness_refused_file =

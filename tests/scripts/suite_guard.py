@@ -3,7 +3,9 @@
 
 The guard owns one suite identifier. It exports it as `EFFIGY_TEST_SUITE` and
 holds a marker descriptor that every descendant inherits, including a process
-that starts its own session. When the runner ends - passing, failing, killed by
+that starts its own session. `EFFIGY_TEST_SUITE_MARKER` names that file, so a
+listener fixture that lost the descriptor can exit when the guard removes it.
+When the runner ends - passing, failing, killed by
 this guard's timeout, or killed with this guard - the guard kills whatever still
 carries the identifier and fails the run. Nothing is recorded and nothing is
 repaired: the sweep reads live kernel state once.
@@ -262,7 +264,9 @@ def main():
         os.environ.get("TMPDIR") or "/tmp", f"effigy-suite-{marker}.marker"
     )
     descriptor = os.open(marker_path, os.O_RDWR | os.O_CREAT, 0o600)
-    env = dict(os.environ, EFFIGY_TEST_SUITE=marker)
+    env = dict(
+        os.environ, EFFIGY_TEST_SUITE=marker, EFFIGY_TEST_SUITE_MARKER=marker_path
+    )
     # Fixture launches must not inherit an outer command's custody nonce.
     for key in ("EFFIGY_CUSTODY_NONCE", "EFFIGY_PROBE_NONCE"):
         env.pop(key, None)

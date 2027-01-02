@@ -6,10 +6,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use effigy_test_support::process::{FixtureCommandExt, OwnedChild};
+use effigy_test_support::process::{suite_identity, FixtureCommandExt, OwnedChild};
 use serde_json::Value;
 
-use super::{fixture_sweep, host_lifecycle, route_table::RouteTable};
+use super::{host_lifecycle, route_table::RouteTable};
 
 pub(crate) mod fake_docker;
 pub(crate) mod gateway;
@@ -319,9 +319,6 @@ impl Drop for ManagedContainerCleanup {
                 fs::read_to_string(&self.docker_log).unwrap_or_default()
             );
         }
-        // A settled generation clears its own record during `down`, so the
-        // recorded groups are captured first and swept after the stop.
-        let recorded = fixture_sweep::snapshot_checkouts(&self.checkouts);
         for checkout in &self.checkouts {
             // Best-effort: down every declared environment, so manifests with
             // several environments still leave nothing running behind.
@@ -347,7 +344,6 @@ impl Drop for ManagedContainerCleanup {
                 }
             }
         }
-        fixture_sweep::terminate_records(&recorded);
     }
 }
 
@@ -458,7 +454,8 @@ pub(crate) fn fixture_environment_command(
         .env_clear()
         .env("TMPDIR", std::env::temp_dir())
         .env("TMP", std::env::temp_dir())
-        .env("TEMP", std::env::temp_dir());
+        .env("TEMP", std::env::temp_dir())
+        .envs(suite_identity());
     apply_fixture_env(&mut command, checkout, cleanup);
     command
 }
