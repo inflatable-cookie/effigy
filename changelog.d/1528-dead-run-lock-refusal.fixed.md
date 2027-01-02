@@ -1,0 +1,1 @@
+If a saved run's Effigy process is killed, starting the same task again while the run is still being cleaned up no longer says the task is already running under the dead process. Effigy now says that the run's owner is gone and that its guard holds the lock until cleanup finishes.

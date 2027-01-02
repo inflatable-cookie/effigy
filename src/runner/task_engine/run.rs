@@ -1015,10 +1015,31 @@ impl TaskRun {
     }
 
     /// Drops the gates without closing the row: what a killed owner leaves.
+    ///
+    /// A run with custody shares its gates with its sentinel, which releases
+    /// them only after it has settled the run (052 §5.8). This returns once
+    /// that exact child has exited, so the caller never races the handover.
     #[cfg(test)]
     pub(in crate::runner) fn abandon_for_tests(mut self) {
+        let cx = kernel::observe();
+        let root = kernel::observe_root(&cx, &self.target.root)
+            .verified()
+            .cloned()
+            .expect("the abandoned run's checkout is readable");
+        let sentinel = effigy_kernel::run::metadata(&cx, &root, self.id())
+            .verified()
+            .expect("the abandoned run's metadata is readable")
+            .sentinel
+            .clone();
         drop(self.run.take());
         drop(self.shared.take());
+        if let Some(sentinel) = sentinel {
+            let pid = i32::try_from(sentinel.pid).expect("sentinel pid");
+            // SAFETY: waits for this process's own unreaped child, and passes
+            // no status storage. Dropping its `Child` above never reaps it.
+            let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            assert_eq!(reaped, pid, "the run's sentinel exits after it settles");
+        }
     }
 }
 
@@ -1396,18 +1417,26 @@ fn conflict(
         .as_ref()
         .map(effigy_kernel::supervise::park::ParkedHolder::stop_command);
     let attached_to_terminal = diag.as_ref().is_some_and(|diag| diag.foreground.is_some());
-    // A foreground holder whose recorded owner is verifiably gone is not a
-    // running invocation: its surviving sentinel holds the lock only while it
-    // settles the run (effigy#986). Reporting that as "already running pid N"
-    // would name a dead process as the holder.
-    let owner_gone = diag
-        .as_ref()
-        .is_some_and(|diag| diag.foreground.is_some() && matches!(diag.state, Observed::Absent(_)));
+    // A holder whose recorded owner is verifiably gone is not a running
+    // invocation: its surviving sentinel holds the lock only while it settles
+    // the run (effigy#986, and every durable run since effigy#1475). Reporting
+    // that as "already running pid N" would name a dead process as the holder.
+    let owner_gone = diag.as_ref().is_some_and(|diag| {
+        matches!(
+            diag.state,
+            Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _)
+        )
+    });
+    let foreground = if attached_to_terminal {
+        "foreground "
+    } else {
+        ""
+    };
     let holder_text = match (&diag, &parked) {
         (_, Some(holder)) => holder.named(),
         (Some(diag), None) if owner_gone => {
             let mut parts = vec![format!(
-                "pid {} was the foreground owner and is verified gone",
+                "pid {} was the {foreground}owner and is verified gone",
                 diag.pid
             )];
             if let Some(run) = &diag.run {
@@ -1438,7 +1467,7 @@ fn conflict(
     };
     let what = if owner_gone {
         format!(
-            "`{}` is held by a foreground run whose owner is gone",
+            "`{}` is held by a {foreground}run whose owner is gone",
             target.label
         )
     } else if target.shared_lock.is_some() && owner.kind() == effigy_kernel::id::ResourceKind::Store
@@ -1469,7 +1498,7 @@ fn conflict(
             "release the parked sentinel with `{parked_stop}` after proving its process group is empty \
              (it never signals task processes)"
         ),
-        (Some(stop), None, true) if owner_gone => format!(
+        (Some(stop), None, _) if owner_gone => format!(
             "settle it with `{stop}`, which waits for that run's sentinel to finish and reports \
              what it recorded"
         ),

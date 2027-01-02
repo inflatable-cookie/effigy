@@ -1264,28 +1264,71 @@ fn a_held_foreground_run_with_a_gone_owner_is_not_reported_as_running() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
+/// A durable run's sentinel keeps its gate after the owner dies, until it has
+/// settled the run. A new invocation meanwhile names the gone owner instead of
+/// reporting a dead pid as running (effigy#1528).
+#[test]
+fn a_held_durable_run_with_a_gone_owner_is_not_reported_as_running() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "durable-owner-gone");
+    let held = TaskRun::begin(run_request(&target)).expect("durable run admitted");
+    let id = held.id();
+    // A durable run is also named in its store gate.
+    for gate in gate_paths(directory.path(), id) {
+        rewrite_gate_pid(&gate, id, GONE_PID);
+    }
+    let error = TaskRun::begin(run_request(&target)).expect_err("the held gate still refuses");
+    let crate::runner::error::RunnerError::TaskLockConflict(details) = &error else {
+        panic!("expected a lock conflict, got {error:?}");
+    };
+    let remediation = &details.remediation;
+    assert!(
+        remediation.contains("is held by a run whose owner is gone"),
+        "{remediation}"
+    );
+    assert!(!remediation.contains("is already running"), "{remediation}");
+    assert!(
+        remediation.contains(&format!("settle it with `effigy run stop {id}`")),
+        "{remediation}"
+    );
+    let warnings = held.close(effigy_kernel::outcome::WorkloadOutcome::Succeeded);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// Replace the one held gate body this fixture's run wrote with the same body
 /// naming `pid`. The writer's own shape is preserved.
 fn rewrite_holder_pid(checkout: &Path, run: RunId, pid: u32) {
-    let path = held_gate_path(checkout, run);
-    let body = std::fs::read_to_string(&path).expect("gate body");
+    rewrite_gate_pid(&held_gate_path(checkout, run), run, pid);
+}
+
+fn rewrite_gate_pid(path: &Path, run: RunId, pid: u32) {
+    let body = std::fs::read_to_string(path).expect("gate body");
     let mut value: serde_json::Value = serde_json::from_str(&body).expect("gate body json");
     assert_eq!(value["run"], run.to_string());
     value["pid"] = serde_json::json!(pid);
-    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).expect("rewritten gate body");
+    std::fs::write(path, serde_json::to_vec(&value).unwrap()).expect("rewritten gate body");
 }
+
+/// Beyond every platform's pid range: the identity observation is a proven
+/// absence, never a numeric guess.
+const GONE_PID: u32 = i32::MAX as u32 - 1;
 
 /// Replace the one held gate body this fixture's run wrote with the same body
 /// naming a process that cannot exist. The writer's own shape is preserved.
 fn rewrite_holder_as_gone(checkout: &Path, run: RunId) {
-    // Beyond every platform's pid range: the identity observation is a proven
-    // absence, never a numeric guess.
-    rewrite_holder_pid(checkout, run, i32::MAX as u32 - 1);
+    rewrite_holder_pid(checkout, run, GONE_PID);
 }
 
 /// The exact `.gate` inode whose body records `run`, found inside this
 /// fixture's own state directory.
 fn held_gate_path(checkout: &Path, run: RunId) -> PathBuf {
+    let mut found = gate_paths(checkout, run);
+    assert_eq!(found.len(), 1, "exactly one gate names this run: {found:?}");
+    found.remove(0)
+}
+
+/// Every `.gate` inode whose body records `run`.
+fn gate_paths(checkout: &Path, run: RunId) -> Vec<PathBuf> {
     let gates = checkout.join(".effigy/state/gates");
     let mut found = Vec::new();
     for scope in std::fs::read_dir(&gates).expect("gate scopes") {
@@ -1307,8 +1350,7 @@ fn held_gate_path(checkout: &Path, run: RunId) -> PathBuf {
             }
         }
     }
-    assert_eq!(found.len(), 1, "exactly one gate names this run: {found:?}");
-    found.remove(0)
+    found
 }
 
 /// What a settling foreground sentinel records for a run it settled.
