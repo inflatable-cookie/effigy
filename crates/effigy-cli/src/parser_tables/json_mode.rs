@@ -1,4 +1,4 @@
-use effigy_cli::{
+use crate::{
     apply_global_json_flag, command_requests_json, parse_command, BootstrapArgs, Command,
     DoctorArgs, GatewayArgs, GatewaySubcommand, GlobalCliOptions, ReleaseArgs, ReleaseSubcommand,
     TaskInvocation, TasksArgs,

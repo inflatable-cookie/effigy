@@ -1,0 +1,13 @@
+mod json_mode;
+mod passthrough;
+mod rhai;
+
+fn assert_rows(rows: &[(&[&str], crate::Command)]) {
+    for (argv, expected) in rows {
+        assert_eq!(
+            crate::parse_command(argv.iter().map(|arg| (*arg).to_owned())).unwrap(),
+            *expected,
+            "{argv:?}"
+        );
+    }
+}

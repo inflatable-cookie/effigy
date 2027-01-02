@@ -1,4 +1,4 @@
-use effigy_cli::{parse_command, Command, RhaiArgs, RhaiSubcommand};
+use crate::{Command, RhaiArgs, RhaiSubcommand};
 
 #[test]
 fn parse_rhai_surface_accepts_json_flag() {
@@ -9,11 +9,5 @@ fn parse_rhai_surface_accepts_json_flag() {
             output_json: true,
         }),
     )];
-    for (argv, expected) in cases {
-        assert_eq!(
-            parse_command(argv.iter().map(|s| (*s).to_owned())).unwrap(),
-            *expected,
-            "{argv:?}"
-        );
-    }
+    super::assert_rows(cases);
 }

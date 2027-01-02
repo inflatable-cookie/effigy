@@ -1,4 +1,4 @@
-use effigy_cli::{parse_command, Command, GlobalCliOptions, TaskInvocation};
+use crate::{Command, GlobalCliOptions, TaskInvocation};
 
 #[test]
 fn parse_runtime_task_passthrough() {
@@ -10,11 +10,5 @@ fn parse_runtime_task_passthrough() {
             args: vec!["--json".to_owned(), "--repo".to_owned(), ".".to_owned()],
         }),
     )];
-    for (argv, expected) in rows {
-        assert_eq!(
-            parse_command(argv.iter().map(|arg| (*arg).to_owned())).unwrap(),
-            *expected,
-            "{argv:?}"
-        );
-    }
+    super::assert_rows(rows);
 }
