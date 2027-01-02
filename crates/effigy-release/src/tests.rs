@@ -1220,6 +1220,30 @@ fn release_plan_refuses_sync_files_that_leave_the_release_root() {
 }
 
 #[test]
+fn release_plan_refuses_a_tag_format_without_the_version() {
+    for (manifest, field) in [
+        ("[release]\ntag-format = \"release\"\n", "release.tag-format"),
+        (
+            "[release.identities.app]\nversion-file = \"VERSION\"\ntag-format = \"app\"\n",
+            "release.identities.app.tag-format",
+        ),
+        (
+            "[release]\ntag-format = \"release\"\n\n[release.identities.app]\nversion-file = \"VERSION\"\n",
+            "release.tag-format",
+        ),
+    ] {
+        let root = write_initial_release_repo("fixed-tag-format", false);
+        fs::write(root.join("effigy.toml"), manifest).expect("manifest");
+        let error = plan_release_pipeline(&root).expect_err("a fixed tag must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("{field} must contain `{{version}}`"),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
 fn release_plan_refuses_an_empty_sync_entry() {
     for entry in ["\"\"", "\"  \"", "\".\""] {
         let root = write_nested_lockfile_release_repo("empty-sync-entry", entry);

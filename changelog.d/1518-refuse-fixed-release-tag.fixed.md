@@ -1,0 +1,1 @@
+`effigy release` now refuses a `tag_format` without `{version}`, for the release or for one identity, when it plans. Previously the first release pushed that fixed tag and every later release was blocked because the tag already existed.

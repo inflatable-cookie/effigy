@@ -12,8 +12,8 @@ mod text;
 mod version;
 
 pub use model::{
-    FileMutationApply, FileMutationPlan, GateExecutionReport, GateResult, ReleaseConfig,
-    ReleaseError, ReleaseGateRun, ReleaseStatus,
+    FileMutationApply, FileMutationPlan, GateExecutionReport, GateResult, ReleaseError,
+    ReleaseGateRun, ReleaseStatus,
 };
 pub use pipeline::{
     plan_release_pipeline, plan_release_pipeline_scoped, plan_release_pipeline_with_version,
@@ -126,60 +126,10 @@ pub enum SyncFileKind {
     PackageLockJson,
 }
 
-/// Blockers describing a rollback that could not complete.
-///
-/// Empty on the normal path, which is the point: a failed prepare says nothing
-/// extra when it has successfully put the tree back, and says exactly which
-/// files it could not restore when it has not.
-pub fn load_release_config(root: &Path) -> Result<ReleaseConfig, ReleaseError> {
-    let manifest_path = root.join(TASK_MANIFEST_FILE);
-    let manifest = if manifest_path.exists() {
-        Some(load_task_manifest(&manifest_path)?)
-    } else {
-        None
-    };
-    let manifest_release = manifest.as_ref().and_then(|parsed| parsed.release.as_ref());
-    reject_pipeline_release_for_single_identity_commands(manifest_release)?;
-    let version_source = resolve_version_source(root, manifest_release)?;
-    let changelog_path = resolve_config_path(
-        root,
-        manifest_release.and_then(|config| config.changelog.as_deref()),
-        "CHANGELOG.md",
-        "release.changelog",
-    )?;
-    if !changelog_path.exists() {
-        return Err(ReleaseError::TaskInvocation(format!(
-            "release changelog path does not exist: {}",
-            changelog_path.display()
-        )));
-    }
-
-    let gates = manifest_release
-        .map(resolve_gates)
-        .transpose()?
-        .unwrap_or_default();
-    validate_sync_files(manifest_release)?;
-    let sync_files = resolve_sync_files(root, manifest_release, &version_source)?;
-    let tag_format = manifest_release
-        .and_then(|config| config.tag_format.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("v{version}");
-    if !tag_format.contains("{version}") {
-        return Err(ReleaseError::TaskInvocation(
-            "release.tag-format must contain `{version}`".to_owned(),
-        ));
-    }
-
-    Ok(ReleaseConfig { sync_files, gates })
-}
-
 /// Load only `[release.gates]` for `effigy release gates`.
 ///
 /// A standalone gate run executes commands; it resolves no version and runs
-/// no pipeline stage, so the single-identity shorthand refusal below does not
-/// apply: a release that declares named identities, artifacts, targets or
-/// approval checkpoints still runs its gates.
+/// no pipeline stage, so a release with any identity shape runs its gates.
 pub fn load_release_gates(root: &Path) -> Result<Vec<ResolvedGate>, ReleaseError> {
     let manifest_path = root.join(TASK_MANIFEST_FILE);
     let manifest = if manifest_path.exists() {
@@ -188,54 +138,7 @@ pub fn load_release_gates(root: &Path) -> Result<Vec<ResolvedGate>, ReleaseError
         None
     };
     let manifest_release = manifest.as_ref().and_then(|parsed| parsed.release.as_ref());
-    manifest_release
-        .map(resolve_gates)
-        .transpose()
-        .map(|gates| gates.unwrap_or_default())
-}
-
-/// `release prepare` and `release execute` still run the single-identity
-/// shorthand. A release that declares named identities, artifacts, targets or
-/// approval checkpoints resolves in `release status` and `release --plan` today
-/// and runs through the Run pipeline; refusing here keeps `prepare` from
-/// bumping one version file of a many-identity release.
-fn reject_pipeline_release_for_single_identity_commands(
-    config: Option<&ManifestReleaseConfig>,
-) -> Result<(), ReleaseError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    if !config.identities.is_empty() {
-        return Err(ReleaseError::TaskInvocation(format!(
-            "`release prepare` and `release execute` still run the single-identity shorthand, and this release declares named identities ({}); `effigy release status` and `effigy release --plan` resolve them today, and `release run` runs them once the Run pipeline lands (contract 054 §5)",
-            config
-                .identities
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    if !config.artifacts.is_empty() || !config.targets.is_empty() || config.approve.is_some() {
-        return Err(ReleaseError::TaskInvocation(
-            "`release prepare` and `release execute` still run the single-identity shorthand, which has one `tag` target, no artifacts and no approval checkpoints; `effigy release status` and `effigy release --plan` resolve `release.artifacts`, `release.targets` and `release.approve` today, and `release run` runs them once the Run pipeline lands (contract 054 §5)".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_sync_files(config: Option<&ManifestReleaseConfig>) -> Result<(), ReleaseError> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    for path in &config.sync_files {
-        if path.trim().is_empty() {
-            return Err(ReleaseError::TaskInvocation(
-                "release.sync-files entries must not be empty".to_owned(),
-            ));
-        }
-    }
-    Ok(())
+    pipeline::resolve_gates(manifest_release)
 }
 
 pub fn resolve_version_source(
@@ -347,35 +250,6 @@ pub fn resolve_config_path(
         return Ok(root.join(trimmed));
     }
     Ok(root.join(default_name))
-}
-
-pub fn resolve_gates(config: &ManifestReleaseConfig) -> Result<Vec<ResolvedGate>, ReleaseError> {
-    pipeline::resolve_gates(Some(config))
-}
-
-pub fn resolve_sync_files(
-    root: &Path,
-    config: Option<&ManifestReleaseConfig>,
-    version_source: &ResolvedVersionSource,
-) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
-    resolve_sync_files_for_sources(root, config, std::slice::from_ref(version_source))
-}
-
-pub fn resolve_sync_files_for_sources(
-    root: &Path,
-    config: Option<&ManifestReleaseConfig>,
-    version_sources: &[ResolvedVersionSource],
-) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
-    let Some(config) = config else {
-        return Ok(Vec::new());
-    };
-
-    resolve_sync_entries(
-        root,
-        "release.sync-files",
-        &config.sync_files,
-        version_sources,
-    )
 }
 
 /// Resolve one declared `sync_files` list, for the release or one identity.

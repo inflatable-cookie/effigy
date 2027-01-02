@@ -566,8 +566,11 @@ fn resolve_identities(
 ) -> Result<Vec<ResolvedIdentity>, ReleaseError> {
     if single_identity_shorthand {
         let version_source = resolve_version_source(root, config)?;
-        let tag_format = resolve_tag_format(config.and_then(|config| config.tag_format.as_deref()))
-            .unwrap_or_else(|| "v{version}".to_owned());
+        let tag_format = resolve_tag_format(
+            "release.tag-format",
+            config.and_then(|config| config.tag_format.as_deref()),
+        )?
+        .unwrap_or_else(|| "v{version}".to_owned());
         return Ok(vec![ResolvedIdentity {
             name: single_identity_name(root),
             kind: IdentityKind::Semver,
@@ -604,9 +607,15 @@ fn resolve_identities(
         };
         let tag_format = match kind {
             IdentityKind::Semver => {
-                let default = resolve_tag_format(config.tag_format.as_deref());
-                let configured = resolve_tag_format(identity.tag_format.as_deref());
-                let tag_format = configured.or(default).ok_or_else(|| {
+                let configured = resolve_tag_format(
+                    &format!("release.identities.{trimmed}.tag-format"),
+                    identity.tag_format.as_deref(),
+                )?;
+                let tag_format = match configured {
+                    Some(configured) => Some(configured),
+                    None => resolve_tag_format("release.tag-format", config.tag_format.as_deref())?,
+                };
+                let tag_format = tag_format.ok_or_else(|| {
                     ReleaseError::TaskInvocation(format!(
                         "release.identities.{trimmed} needs `tag-format` when the release has more than one identity: a shared default tag would collide across identities"
                     ))
@@ -674,12 +683,21 @@ fn single_identity_name(root: &Path) -> String {
         .unwrap_or_else(|| "release".to_owned())
 }
 
-fn resolve_tag_format(configured: Option<&str>) -> Option<String> {
-    let trimmed = configured?.trim();
-    if trimmed.is_empty() {
-        return None;
+/// A tag format without `{version}` names one fixed tag, which only the first
+/// release could ever push.
+fn resolve_tag_format(
+    field: &str,
+    configured: Option<&str>,
+) -> Result<Option<String>, ReleaseError> {
+    let Some(trimmed) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if !trimmed.contains("{version}") {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "{field} must contain `{{version}}`"
+        )));
     }
-    Some(trimmed.to_owned())
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn resolve_identity_version_source(

@@ -256,8 +256,8 @@ pub(super) fn run_standalone_release_gates(
     platform: Option<&str>,
 ) -> Result<ReleaseGateRun, RunnerError> {
     // A standalone gate run executes commands only: it resolves no version and
-    // runs no pipeline stage, so gates load without the single-identity
-    // shorthand refusal. A multi-identity release runs every configured gate.
+    // runs no pipeline stage. A multi-identity release runs every configured
+    // gate.
     let gates = load_release_gates(&resolved.resolved_root)?;
     // The inventory is printed before the first gate starts, so an operator can
     // tell a slow gate from a hung command. Each line names the gate's stage

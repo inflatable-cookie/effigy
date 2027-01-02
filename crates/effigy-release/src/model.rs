@@ -3,15 +3,7 @@ use std::path::PathBuf;
 
 use effigy_manifest::ManifestError;
 
-use crate::{
-    ReleasePipelinePlan, ReleaseRunSummary, ResolvedGate, ResolvedSyncFile, ResolvedVersionSource,
-};
-
-#[derive(Debug, Clone)]
-pub struct ReleaseConfig {
-    pub sync_files: Vec<ResolvedSyncFile>,
-    pub gates: Vec<ResolvedGate>,
-}
+use crate::{ReleasePipelinePlan, ReleaseRunSummary, ResolvedGate, ResolvedVersionSource};
 
 #[derive(Debug, Clone)]
 pub struct GateResult {
