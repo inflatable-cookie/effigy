@@ -624,10 +624,9 @@ a lock format this build cannot read (the binary Bun lock, pnpm's and yarn's
 locks) and a dependency with no installed copy at all are left alone. When
 the resolved package's own `node_modules` entry is a symlink to a directory
 outside the checkout, Effigy treats it as deliberately linked. Targets inside
-the checkout are still checked, including Bun's isolated install store. An install that never
-ran stays the `doctor --deep` missing-install finding rather than a start
-refusal, because a checkout may keep its JavaScript install beside the
-container that runs it.
+the checkout are still checked, including Bun's isolated install store.
+`doctor --deep` reports missing installs. A checkout may keep its JavaScript
+install beside the container that runs it.
 
 For Bun's text lock, the compared resolution is the one visible to the
 importing package. Bun records a non-hoisted resolution per importer under

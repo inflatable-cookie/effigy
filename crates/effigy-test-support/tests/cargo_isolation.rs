@@ -50,17 +50,11 @@ fn cargo_isolation_keeps_fixture_packages_out_of_outer_build_dirs() {
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(&consumer)
-        .args(["check", "--offline"])
+        .arg("check")
         .env("CARGO_HOME", &outer_home)
         .env("CARGO_TARGET_DIR", &outer_target)
         .env("CARGO_BUILD_BUILD_DIR", &outer_build);
     isolate_command(&mut cargo, &cargo_home);
-    // Cargo needs to fetch the local file:// repository once into its private
-    // cache before it would be available to an offline check.
-    let mut lockfile = Command::new("cargo");
-    lockfile.current_dir(&consumer).arg("generate-lockfile");
-    isolate_command(&mut lockfile, &cargo_home);
-    run(&mut lockfile);
     run(&mut cargo);
 
     for directory in [&outer_home, &outer_target, &outer_build] {

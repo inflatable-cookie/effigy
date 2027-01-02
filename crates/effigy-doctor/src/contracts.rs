@@ -22,7 +22,7 @@ pub mod check_id {
     pub const RUNTIME_LEGACY_COMPOSE_ENV: &str = "runtime.legacy-compose-env";
 }
 
-pub const ALL_CHECK_IDS: [&str; 17] = [
+pub const ALL_CHECK_IDS: [&str; 16] = [
     check_id::WORKSPACE_ROOT_RESOLUTION,
     check_id::ENVIRONMENT_TOOLS_REQUIRED,
     check_id::MANIFEST_PARSE,
