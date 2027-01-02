@@ -20,7 +20,7 @@ pub(in crate::runner) fn validate_running_container_runtime_match(
     let rows = match list_running_compose_containers_for_policy(repo_root, policy) {
         Ok(rows) => rows,
         Err(error) if exec_error_means_runtime_not_running(&error) => return Ok(()),
-        Err(error) => return Err(RunnerError::task_invocation(error.to_string())),
+        Err(error) => return Err(RunnerError::from(error)),
     };
     if let Some(message) = running_container_runtime_mismatch(repo_root, policy, &rows) {
         return Err(RunnerError::task_invocation(message));

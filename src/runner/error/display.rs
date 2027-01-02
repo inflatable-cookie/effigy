@@ -201,7 +201,13 @@ pub(super) fn fmt_runner_error(
             write_task_command_launch(f, command, error)
         }
         RunnerError::EnvironmentUnavailable { capability, detail } => {
-            write!(f, "the {capability} is unavailable: {detail}")
+            if super::is_colima_runtime_unresponsive(detail)
+                && !detail.contains(super::COLIMA_UNRESPONSIVE_HEADLINE)
+            {
+                f.write_str(&super::colima_unresponsive_message(None, "", detail))
+            } else {
+                write!(f, "the {capability} is unavailable: {detail}")
+            }
         }
         RunnerError::TaskCommandFailure {
             command,

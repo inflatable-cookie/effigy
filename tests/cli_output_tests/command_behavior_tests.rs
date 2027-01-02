@@ -4027,22 +4027,151 @@ fn cli_container_status_json_fails_unavailable_runtime_without_empty_success() {
     assert_eq!(parsed["ok"], false);
     assert_eq!(parsed["error"]["kind"], "unavailable");
     assert!(parsed["result"].is_null(), "{}", parsed);
-    let message = parsed["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let human = parsed["error"]["human"].to_string().to_ascii_lowercase();
-    assert!(
-        message.contains("empty value")
-            || human.contains("empty value")
-            || message.contains("unavailable")
-            || human.contains("unavailable"),
-        "observation must remain in the envelope: {parsed}"
-    );
+    let message = parsed["error"]["message"].as_str().unwrap_or_default();
+    let human = parsed["error"]["human"].to_string();
+    for needle in [
+        "stopped responding",
+        "effigy container profile repair",
+        "keep its data",
+        "interrupts every project using the profile",
+        "error retrieving current runtime: empty value",
+    ] {
+        assert!(
+            message.contains(needle) || human.contains(needle),
+            "expected `{needle}` in envelope: {parsed}"
+        );
+    }
+    let lowered_message = message.to_ascii_lowercase();
+    let lowered_human = human.to_ascii_lowercase();
+    for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+        assert!(
+            !lowered_message.contains(forbidden) && !lowered_human.contains(forbidden),
+            "must not mention `{forbidden}` in envelope: {parsed}"
+        );
+    }
     assert!(
         parsed["result"].get("services").is_none(),
         "unavailable must not flatten to an empty success payload: {parsed}"
     );
+}
+
+#[test]
+fn cli_managed_start_reports_unresponsive_colima_profile_repair_advice() {
+    let _guard = CLI_PROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let home = effigy_test_support::short_tempdir("e1480m.").expect("short private home");
+    let root = home.path().join("repo");
+    let bin = home.path().join("bin");
+    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
+    fs::create_dir_all(root.join("app")).expect("mkdir app dir");
+    fs::create_dir_all(&bin).expect("mkdir fake bin");
+    fs::write(
+        root.join("infra/dev/docker-compose.yml"),
+        "services:\n  app:\n    image: alpine:3.20\n    command: [\"sh\", \"-lc\", \"sleep 3600\"]\n",
+    )
+    .expect("write compose file");
+    fs::write(
+        root.join("effigy.toml"),
+        r#"
+[tasks.dev]
+mode = "tui"
+workspace = "app"
+container_lifecycle = true
+concurrent = [
+  { role = "lifecycle", start = 1, tab = 1 },
+  { name = "api", run = "printf api-running", start = 2, tab = 2 },
+]
+
+[systems]
+default = "dev"
+
+[systems.dev]
+default_workspace = "app"
+
+[systems.dev.workspaces.app]
+container = "web"
+working_dir = "/workspace"
+
+[containers]
+default = "web"
+
+[containers.web]
+driver = "colima"
+startup = "detached"
+profile = "effigy"
+compose_file = "infra/dev/docker-compose.yml"
+project_name = "fixture-web-dev"
+primary_service = "app"
+working_dir = "/workspace"
+
+[containers.web.host]
+mounts = ["./app:/workspace"]
+"#,
+    )
+    .expect("write managed manifest");
+    crate::compose_migration::migrate_declared(&root);
+    write_executable(
+        &bin.join("colima"),
+        r#"#!/bin/sh
+case "${1:-}" in
+  status)
+    printf 'INFO[0000] colima is running\n'
+    exit 0
+    ;;
+  *)
+    printf 'error retrieving current runtime: empty value\n' >&2
+    exit 1
+    ;;
+esac
+"#,
+    );
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 1\n",
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("--repo")
+        .arg(&root)
+        .args(["dev", "--headless"])
+        .env("NO_COLOR", "1")
+        .env("HOME", home.path())
+        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "colima")
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("run effigy dev");
+
+    assert!(
+        !output.status.success(),
+        "unresponsive colima must fail dev"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for needle in [
+        "stopped responding",
+        "effigy container profile repair",
+        "keep its data",
+        "interrupts every project using the profile",
+        "error retrieving current runtime: empty value",
+    ] {
+        assert!(
+            combined.contains(needle),
+            "expected `{needle}` in output:\n{combined}"
+        );
+    }
+    let lowered = combined.to_ascii_lowercase();
+    for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+        assert!(
+            !lowered.contains(forbidden),
+            "must not mention `{forbidden}` in output:\n{combined}"
+        );
+    }
 }
 
 #[test]

@@ -122,8 +122,25 @@ fn start_with(request: &ClientStart<'_>) -> Result<Started, RunnerError> {
 }
 
 fn refusal(addressed: &Addressed<'_>, error: RunError) -> RunnerError {
+    let detail = error.to_string();
+    if crate::runner::error::is_colima_runtime_unresponsive(&detail) {
+        return RunnerError::task_invocation(
+            if detail.contains(crate::runner::error::COLIMA_UNRESPONSIVE_HEADLINE) {
+                detail
+            } else {
+                crate::runner::error::colima_unresponsive_message(
+                    None,
+                    "",
+                    &format!(
+                        "managed task `{}` (profile `{}`) did not start its supervisor: {detail}",
+                        addressed.task, addressed.profile
+                    ),
+                )
+            },
+        );
+    }
     RunnerError::task_invocation(format!(
-        "managed task `{}` (profile `{}`) did not start its supervisor: {error}",
+        "managed task `{}` (profile `{}`) did not start its supervisor: {detail}",
         addressed.task, addressed.profile
     ))
 }
@@ -849,5 +866,79 @@ mod tests {
         let text = render_followed(&mut lines, "api", Some(&read(112, "bad\x1btext")), false);
         assert!(text.contains("output follow stopped") && !text.contains('\x1b'));
         assert!(render_followed(&mut lines, "api", Some(&read(120, "late\n")), true).is_empty());
+    }
+
+    #[test]
+    fn managed_refusal_keeps_unresponsive_colima_profile_repair_advice() {
+        let target = crate::runner::task_engine::TaskTarget {
+            root: PathBuf::from("/tmp/demo"),
+            catalog: String::new(),
+            task: "dev".to_owned(),
+            surface: effigy_core::task_selection::TaskSurface::Published,
+            profile: Some("default".to_owned()),
+            shared_lock: None,
+            argument_scope: None,
+            label: "dev".to_owned(),
+        };
+        let addressed = Addressed {
+            target: &target,
+            task: "dev",
+            profile: "default",
+        };
+        let raw_stderr = "error retrieving current runtime: empty value";
+
+        // Path 1: the supervisor already mapped ContainerExecError through map_container_exec_failure.
+        let mapped = RunnerError::from(effigy_containers::exec::ContainerExecError::Failure {
+            command: "runtime ps".to_owned(),
+            code: Some(1),
+            stdout: String::new(),
+            stderr: raw_stderr.to_owned(),
+        });
+        let from_mapped = refusal(
+            &addressed,
+            RunError::reported(mapped.category(), mapped.to_string()),
+        );
+        assert_eq!(
+            from_mapped.to_string(),
+            mapped.to_string(),
+            "managed start must show the same message as a plain container command"
+        );
+
+        // Path 2: an unwrapped error still carrying Colima's stderr arrives from the supervisor.
+        let raw = format!("runtime ps failed (exit code 1)\nstderr:\n{raw_stderr}");
+        let from_raw = refusal(&addressed, RunError::unavailable(raw));
+        let message = from_raw.to_string();
+        assert!(message.contains("stopped responding"), "got: {message}");
+        assert!(
+            message.contains("effigy container profile repair"),
+            "got: {message}"
+        );
+        assert!(message.contains("keep its data"), "got: {message}");
+        assert!(
+            message.contains("interrupts every project using the profile"),
+            "got: {message}"
+        );
+        assert!(message.contains(raw_stderr), "got: {message}");
+        let lowered = message.to_ascii_lowercase();
+        for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+            assert!(
+                !lowered.contains(forbidden),
+                "must not mention `{forbidden}`: {message}"
+            );
+        }
+        let human = from_raw.human_error();
+        assert!(
+            human
+                .next_action_text()
+                .is_some_and(|next| next.contains("effigy container profile repair")),
+            "{human:?}"
+        );
+        assert!(
+            human
+                .evidence_lines()
+                .iter()
+                .any(|line| line.contains(raw_stderr)),
+            "{human:?}"
+        );
     }
 }

@@ -1306,7 +1306,15 @@ impl From<EffigyRuntimeError> for RunnerError {
         match value {
             EffigyRuntimeError::Cwd(error) => Self::Cwd(error),
             EffigyRuntimeError::Ui(message) => Self::Ui(message),
-            EffigyRuntimeError::TaskInvocation(message) => Self::TaskInvocation(message),
+            EffigyRuntimeError::TaskInvocation(message) => {
+                if is_colima_runtime_unresponsive(&message)
+                    && !message.contains(COLIMA_UNRESPONSIVE_HEADLINE)
+                {
+                    Self::TaskInvocation(colima_unresponsive_message(None, "", &message))
+                } else {
+                    Self::TaskInvocation(message)
+                }
+            }
             EffigyRuntimeError::PartialVolumeCleanup {
                 report,
                 output_json,
@@ -1620,6 +1628,37 @@ impl From<effigy_containers::exec::ContainerExecError> for RunnerError {
     }
 }
 
+/// Colima prints this when a profile is still listed as running but its
+/// runtime state can no longer be read (for example after an external disk
+/// briefly dropped off).
+const COLIMA_UNRESPONSIVE_MARKER: &str = "error retrieving current runtime: empty value";
+
+pub(in crate::runner) const COLIMA_UNRESPONSIVE_HEADLINE: &str =
+    "The Colima container machine stopped responding";
+
+pub(in crate::runner) const COLIMA_UNRESPONSIVE_NEXT: &str =
+    "run `effigy container profile repair` to restart it and keep its data. This interrupts every project using the profile.";
+
+pub(in crate::runner) fn is_colima_runtime_unresponsive(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains(COLIMA_UNRESPONSIVE_MARKER)
+}
+
+pub(in crate::runner) fn colima_unresponsive_message(
+    command: Option<&str>,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let mut message = match command {
+        Some(command) => format!("{COLIMA_UNRESPONSIVE_HEADLINE} while running `{command}`."),
+        None => format!("{COLIMA_UNRESPONSIVE_HEADLINE}."),
+    };
+    message.push_str("\nnext: ");
+    message.push_str(COLIMA_UNRESPONSIVE_NEXT);
+    effigy_ui::human::push_non_empty_streams(&mut message, stdout, stderr);
+    message
+}
+
 fn map_container_exec_failure(
     command: String,
     code: Option<i32>,
@@ -1627,9 +1666,11 @@ fn map_container_exec_failure(
     stderr: String,
 ) -> RunnerError {
     let lowered = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if lowered.contains("error retrieving current runtime: empty value") {
-        return RunnerError::TaskInvocation(format!(
-            "Colima profile runtime state is corrupted and Effigy could not recover it automatically.\nprofile command: `{command}`\nnext: restart or delete the affected Colima profile, then retry the Effigy command.\ndetails:\n{stderr}"
+    if lowered.contains(COLIMA_UNRESPONSIVE_MARKER) {
+        return RunnerError::TaskInvocation(colima_unresponsive_message(
+            Some(&command),
+            &stdout,
+            &stderr,
         ));
     }
     if lowered.contains("no space left on device") {

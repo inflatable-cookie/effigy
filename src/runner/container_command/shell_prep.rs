@@ -13,7 +13,9 @@ use effigy_containers::{
 use effigy_exec::CwdMapper;
 
 use crate::runner::container_command::support::validate_running_container_runtime_match;
-use crate::runner::container_command::{bounded_failure_error, bounded_phase_error};
+use crate::runner::container_command::{
+    bounded_failure_error, bounded_phase_error, bounded_runtime_phase_error,
+};
 use crate::runner::error::RunnerError;
 use crate::runner::exec_command::{
     runtime_backend_is_running_bounded, BoundedCommandBudget, BoundedCommandPhase,
@@ -149,12 +151,17 @@ fn verify_bounded_service_binding(
         )
         .map_err(|failure| bounded_failure_error(policy, service, budget, failure))?;
     if !capture.status.success() {
-        return Err(bounded_phase_error(
+        let stdout = String::from_utf8_lossy(&capture.stdout);
+        let stderr = String::from_utf8_lossy(&capture.stderr);
+        return Err(bounded_runtime_phase_error(
             policy,
             service,
             budget,
             BoundedCommandPhase::RuntimeDiscovery,
             "runtime_discovery_failed",
+            "list owned service",
+            &stdout,
+            &stderr,
             "bounded container command could not list the selected service",
             capture.status.code(),
         ));
@@ -219,12 +226,15 @@ fn validate_running_container_runtime_match_bounded(
         if EngineAbsence::observed_in(&stdout, &stderr).is_some() {
             return Ok(());
         }
-        return Err(bounded_phase_error(
+        return Err(bounded_runtime_phase_error(
             policy,
             &policy.primary_service,
             budget,
             BoundedCommandPhase::RuntimeDiscovery,
             "runtime_discovery_failed",
+            "runtime ps",
+            &stdout,
+            &stderr,
             "bounded container command could not inspect running container identities",
             capture.status.code(),
         ));

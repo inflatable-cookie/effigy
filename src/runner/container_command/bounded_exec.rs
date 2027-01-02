@@ -628,6 +628,57 @@ pub(in crate::runner) fn bounded_phase_error(
     message: &'static str,
     exit_code: Option<i32>,
 ) -> RunnerError {
+    bounded_phase_error_message(
+        policy,
+        service,
+        budget,
+        phase,
+        failure,
+        message.to_owned(),
+        exit_code,
+    )
+}
+
+/// Like [`bounded_phase_error`], preserving the safe repair advice and
+/// redacted bounded streams when Colima reports an unresponsive runtime.
+/// `json_details` keeps the exact `effigy.container.bounded-exec.v1` schema
+/// without adding raw output fields.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runner) fn bounded_runtime_phase_error(
+    policy: &EffectiveContainerPolicy,
+    service: &str,
+    budget: &BoundedCommandBudget,
+    phase: BoundedCommandPhase,
+    failure: &'static str,
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    fallback_message: &'static str,
+    exit_code: Option<i32>,
+) -> RunnerError {
+    let message =
+        if crate::runner::error::is_colima_runtime_unresponsive(&format!("{stdout}\n{stderr}")) {
+            crate::runner::error::colima_unresponsive_message(
+                Some(command),
+                &effigy_ui::human::redact(stdout),
+                &effigy_ui::human::redact(stderr),
+            )
+        } else {
+            fallback_message.to_owned()
+        };
+    bounded_phase_error_message(policy, service, budget, phase, failure, message, exit_code)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bounded_phase_error_message(
+    policy: &EffectiveContainerPolicy,
+    service: &str,
+    budget: &BoundedCommandBudget,
+    phase: BoundedCommandPhase,
+    failure: &'static str,
+    message: String,
+    exit_code: Option<i32>,
+) -> RunnerError {
     let mut details = serde_json::json!({
         "schema": BOUNDED_EXEC_SCHEMA,
         "schema_version": 1,
@@ -657,7 +708,7 @@ pub(in crate::runner) fn bounded_phase_error(
     }
     RunnerError::BoundedExecFailure {
         code: 1,
-        message: message.to_owned(),
+        message,
         json_details: details.to_string(),
     }
 }

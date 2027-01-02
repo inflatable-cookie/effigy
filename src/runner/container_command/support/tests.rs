@@ -794,6 +794,69 @@ fn a_stopped_engine_is_a_typed_answer_and_its_stdout_counts() {
 }
 
 #[test]
+fn runtime_match_maps_unresponsive_colima_to_profile_repair_advice() {
+    use crate::contract_test_support::EnvGuard;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture =
+        effigy_test_support::Fixture::workspace("effigy-runtime-match-unresponsive-").unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let fake_colima = bin.join("colima");
+    std::fs::write(
+        &fake_colima,
+        "#!/bin/sh\nprintf 'error retrieving current runtime: empty value\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_colima, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let _env = EnvGuard::set_many(&[
+        (
+            "PATH",
+            Some(format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )),
+        ),
+        ("HOME", Some(root.display().to_string())),
+        (
+            "EFFIGY_TEST_CONTAINERS_HOME",
+            Some(root.join(".effigy").display().to_string()),
+        ),
+        ("EFFIGY_COMPOSE_BACKEND", Some("colima".into())),
+    ]);
+
+    let mut policy = test_policy();
+    policy.repo_root = root.clone();
+    let error = super::validate_running_container_runtime_match(&root, &policy)
+        .expect_err("unresponsive colima must fail");
+    let message = error.to_string();
+    assert!(message.contains("stopped responding"), "got: {message}");
+    assert!(
+        message.contains("effigy container profile repair"),
+        "got: {message}"
+    );
+    assert!(message.contains("keep its data"), "got: {message}");
+    assert!(
+        message.contains("interrupts every project using the profile"),
+        "got: {message}"
+    );
+    assert!(
+        message.contains("error retrieving current runtime: empty value"),
+        "got: {message}"
+    );
+    let lowered = message.to_ascii_lowercase();
+    for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+        assert!(
+            !lowered.contains(forbidden),
+            "must not mention `{forbidden}`: {message}"
+        );
+    }
+}
+
+#[test]
 fn runtime_mismatch_detects_stale_project_name_for_same_repo_service() {
     let mismatch = running_container_runtime_mismatch(
         Path::new("/tmp/demo"),

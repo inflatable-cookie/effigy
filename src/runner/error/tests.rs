@@ -51,20 +51,106 @@ fn container_runtime_state_loss_maps_to_task_invocation() {
         stderr: "time=\"2026-04-20T00:17:15+01:00\" level=warning msg=\"error retrieving runtimes: error retrieving current runtime: empty value\"\n[effigy] command timed out after 15s".to_owned(),
     });
 
-    match error {
+    match &error {
         RunnerError::TaskInvocation(message) => {
-            assert!(
-                message.contains("runtime state is corrupted"),
-                "got: {message}"
-            );
+            assert!(message.contains("stopped responding"), "got: {message}");
             assert!(message.contains("colima stop"), "got: {message}");
             assert!(
-                message.contains("restart or delete the affected Colima profile"),
+                message.contains("effigy container profile repair"),
                 "got: {message}"
             );
+            assert!(message.contains("keep its data"), "got: {message}");
+            assert!(
+                message.contains("interrupts every project using the profile"),
+                "got: {message}"
+            );
+            assert!(
+                message.contains("error retrieving current runtime: empty value"),
+                "got: {message}"
+            );
+            let lowered = message.to_ascii_lowercase();
+            for forbidden in ["delete", "recreate", "purge", "corrupted"] {
+                assert!(
+                    !lowered.contains(forbidden),
+                    "must not mention `{forbidden}`: {message}"
+                );
+            }
         }
         other => panic!("unexpected error variant: {other}"),
     }
+
+    let human = error.human_error();
+    assert!(
+        human.what_failed().contains("stopped responding"),
+        "{human:?}"
+    );
+    assert!(
+        human
+            .next_action_text()
+            .is_some_and(|next| next.contains("effigy container profile repair")),
+        "{human:?}"
+    );
+    assert!(
+        human
+            .evidence_lines()
+            .iter()
+            .any(|line| line.contains("error retrieving current runtime: empty value")),
+        "{human:?}"
+    );
+}
+
+#[test]
+fn colima_unresponsive_runtime_errors_preserve_category_and_safe_advice() {
+    let raw = "error retrieving current runtime: empty value";
+
+    let unavailable = RunnerError::from(effigy_runtime::EffigyRuntimeError::unavailable(
+        effigy_runtime::Capability::ContainerRuntime,
+        raw,
+    ));
+    assert_eq!(
+        unavailable.category(),
+        effigy_kernel::human::Category::Unavailable
+    );
+    let rendered = unavailable.to_string();
+    assert!(rendered.contains("stopped responding"), "{rendered}");
+    assert!(
+        rendered.contains("effigy container profile repair"),
+        "{rendered}"
+    );
+    assert!(rendered.contains(raw), "{rendered}");
+    assert!(!rendered.to_ascii_lowercase().contains("delete"));
+    let human = unavailable.human_error();
+    assert!(
+        human
+            .next_action_text()
+            .is_some_and(|next| next.contains("effigy container profile repair")),
+        "{human:?}"
+    );
+    assert!(
+        human.evidence_lines().iter().any(|line| line.contains(raw)),
+        "{human:?}"
+    );
+
+    let wrapped = RunnerError::from(effigy_runtime::EffigyRuntimeError::task_invocation(
+        "runtime ps failed (exit code 1)\nstderr:\nerror retrieving current runtime: empty value",
+    ));
+    let wrapped_text = wrapped.to_string();
+    assert!(
+        wrapped_text.contains("stopped responding"),
+        "{wrapped_text}"
+    );
+    assert!(
+        wrapped_text.contains("effigy container profile repair"),
+        "{wrapped_text}"
+    );
+    assert!(wrapped_text.contains(raw), "{wrapped_text}");
+    assert!(!wrapped_text.to_ascii_lowercase().contains("delete"));
+
+    let already = super::colima_unresponsive_message(Some("runtime ps"), "", raw);
+    let once = RunnerError::from(effigy_runtime::EffigyRuntimeError::task_invocation(
+        already.clone(),
+    ));
+    assert_eq!(once.to_string(), already);
 }
 
 #[test]

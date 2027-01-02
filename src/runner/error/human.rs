@@ -773,6 +773,13 @@ fn detail_summary(detail: &str) -> Option<&str> {
 }
 
 fn environment_unavailable(capability: &str, detail: &str) -> HumanError {
+    if super::is_colima_runtime_unresponsive(detail)
+        && !detail.contains(super::COLIMA_UNRESPONSIVE_HEADLINE)
+    {
+        return super::human_error_from_display(&super::colima_unresponsive_message(
+            None, "", detail,
+        ));
+    }
     HumanError::new(format!(
         "Required environment capability `{capability}` is unavailable"
     ))
