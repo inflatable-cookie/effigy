@@ -104,7 +104,7 @@ let glob = #{ glob: "*.rs" };
 let cwd_allow = `^src/runner/(command_context/cwd|exec_command/tests)\.rs$`;
 let backend_allow = `^(crates/effigy-runtime/src/read\.rs|src/runner/doctor_ports\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
 let raw_allow = `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
-let compose_allow = `^(src/runner/container_command/handover\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`;
+let compose_allow = `^(src/runner/container_command/(handover|lifecycle/barge_tests)\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`;
 
 require_contains(guard_source, cwd_allow, "cwd allowlist regex");
 require_contains(guard_source, backend_allow, "backend allowlist regex");
@@ -180,6 +180,10 @@ fs::write_file(
     "fn adapter() { let _ = compose_project_args(policy, peer, [\"stop\"]); }\n",
 );
 fs::write_file(
+    path::join(runner, "container_command/lifecycle/barge_tests.rs"),
+    "fn peer_fixture() { let _ = compose_project_args(policy, peer, [\"stop\"]); }\n",
+);
+fs::write_file(
     path::join(runner, "managed_shell.rs"),
     "fn adapter() { let _ = compose_args(policy, [\"up\"]); }\n",
 );
@@ -189,7 +193,7 @@ fs::write_file(
 );
 fs::write_file(
     path::join(runner, "container_runtime_prep/mod.rs"),
-    "fn adapter() { let _ = compose_args(policy, [\"restart\"]); }\n",
+    "fn adapter() { let _ = compose_project_args(policy, peer, [\"stop\"]); }\n",
 );
 fs::write_file(
     path::join(runner, "container_command/support.rs"),
@@ -262,6 +266,7 @@ expect_rejected("raw runtime", raw_hits, "src/runner/workspace_command/permissio
 
 let compose_hits = unexpected_matches(fixture, shared_roots, compose_pattern, glob, compose_allow);
 expect_allowed("compose_args", compose_hits, "src/runner/container_command/handover.rs");
+expect_allowed("compose_args", compose_hits, "src/runner/container_command/lifecycle/barge_tests.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/container_command/support/shared_compose.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/container_command/support/shared_services.rs");
 expect_allowed("compose_args", compose_hits, "src/runner/workspace_command/provisioning/guest_io.rs");

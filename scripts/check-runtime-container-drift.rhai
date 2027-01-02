@@ -93,11 +93,11 @@ failure_count += check_no_unlisted_matches(
 );
 
 failure_count += check_no_unlisted_matches(
-    "Compose argv builders outside container adapters",
+    "Compose argv builders outside container adapters and fixtures",
     ["src/runner", "crates/effigy-runtime/src"],
     `compose_(project_)?args\(`,
     #{ glob: "*.rs" },
-    `^(src/runner/container_command/handover\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`,
+    `^(src/runner/container_command/(handover|lifecycle/barge_tests)\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`,
 );
 
 failure_count += check_no_unlisted_matches(
