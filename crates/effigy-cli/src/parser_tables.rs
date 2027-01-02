@@ -9,6 +9,7 @@ mod qa_group;
 mod release;
 mod retired;
 mod rhai;
+mod secrets;
 mod skill;
 
 use crate::{parse_command, Command, DoctorArgs, GlobalCliOptions, TaskInvocation};
