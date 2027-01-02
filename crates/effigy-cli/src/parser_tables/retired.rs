@@ -162,6 +162,10 @@ fn retired_spellings_refuse_with_actionable_messages() {
         (&["gateway", "setup-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
         (&["gateway", "listener-handoff-status"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
         (&["gateway", "remove-listener-handoff"], &["retired", "effigy gateway up", "CHANGELOG.md"]),
+        // deploy
+        (&["deploy"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
+        (&["deploy", "model"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
+        (&["deploy", "plan", "uat"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
     ];
     super::assert_err_contains(cases);
 }

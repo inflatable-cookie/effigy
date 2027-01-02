@@ -1,5 +1,6 @@
 mod catalog_and_container;
 mod docs_and_contracts;
+mod doctor_and_tasks;
 mod gateway;
 mod help_and_flag;
 mod json_mode;
