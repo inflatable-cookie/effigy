@@ -47,10 +47,7 @@ fn main() {
         }
         return;
     }
-    if raw_args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "__gateway-run" | "__gateway-user-run"))
-    {
+    if raw_args.first().is_some_and(|arg| arg == "__gateway-run") {
         match effigy_cli::parse_command(raw_args) {
             Ok(effigy_cli::Command::InternalGateway(args)) => {
                 if let Err(error) = effigy::runner::run_internal_gateway(args) {

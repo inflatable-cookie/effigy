@@ -123,7 +123,7 @@ fn missing_gateway(manifest: &TaskManifest) -> Option<MissingPrerequisite> {
         Ok(Some(_)) => None,
         Ok(None) => Some(MissingPrerequisite::new(
             "the user-owned gateway is not running, but this project declares routed domains",
-            "start the Barge gateway yourself; bootstrap leaves the gateway as it found it",
+            "run `effigy gateway up` (or start the Barge gateway yourself); bootstrap leaves the gateway as it found it",
         )),
         Err(error) => Some(MissingPrerequisite::new(
             format!("the user-owned gateway status is unreadable: {error}"),
@@ -298,6 +298,7 @@ domains = ["routed.test"]
             stopped.missing.contains("gateway is not running"),
             "{stopped:?}"
         );
+        assert!(stopped.fix.contains("effigy gateway up"), "{stopped:?}");
         assert!(
             stopped.fix.contains("start the Barge gateway"),
             "{stopped:?}"

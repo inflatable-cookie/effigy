@@ -21,7 +21,7 @@
     "src/runner/execute/pipeline/standard.rs": 2,
     "src/runner/execute/sequence_run.rs": 4,
     "src/runner/execute/sequence_run/parallel.rs": 2,
-    "src/runner/gateway_client/desired.rs": 10,
+    "src/runner/gateway_client/desired.rs": 9,
     "src/runner/host_process/listener.rs": 1,
     "src/runner/managed_run/client.rs": 1,
     "src/runner/managed_run/engine.rs": 2,

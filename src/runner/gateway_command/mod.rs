@@ -454,7 +454,7 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         return Err(GatewayClientError::new(
             "stop the machine gateway",
             format!(
-                "gateway is hosted by `{}` (PID {}); use `barge gateway stop` to stop it or `barge gateway serve --replace` to restart it",
+                "gateway is hosted by `{}` (PID {}); use `barge gateway stop` to stop it or `barge gateway start --replace` to restart it",
                 status.identity, status.pid,
             ),
         ));

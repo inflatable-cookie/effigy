@@ -506,7 +506,6 @@ pub enum GatewaySubcommand {
 #[doc(hidden)]
 pub struct InternalGatewayArgs {
     pub private: Option<GatewayPrivateArgs>,
-    pub idle_grace_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use effigy_kernel::ctx::{CleanupContext, EffectContext};
 use effigy_kernel::gate::Wait;
-use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
+use effigy_kernel::id::{ResourceId, Scope};
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::outcome::Invocation;
 use effigy_kernel::root::StateRoot;
@@ -26,8 +26,9 @@ use crate::runner::task_engine::{
     bounded_effect_context, cleanup_context, uncancelled_observe_context,
 };
 
-/// The machine-facts row the gateway's routes live in. Every Effigy checkout
-/// shares it, and so does Barge's own gateway when it publishes routes.
+/// The machine-facts row Effigy's desired gateway routes live in. Every
+/// Effigy checkout shares it; Barge's gateway receives routes over its
+/// control socket instead.
 const ROW: &str = "gateway-endpoints";
 
 /// The endpoint document that holds the route table.
@@ -342,12 +343,9 @@ impl RouteRecord<'_> {
             GatewayClientError::new("advance the machine gateway route record", error)
         })?;
         snapshot["revision"] = json!(generation.get());
-        let claims = endpoint_claims(&snapshot)?;
-        self.facts
-            .publish_retained(generation, &claims, &snapshot, Duration::ZERO)
-            .map_err(|error| {
-                GatewayClientError::new("publish the machine gateway route record", error)
-            })?;
+        self.facts.publish(generation, &snapshot).map_err(|error| {
+            GatewayClientError::new("publish the machine gateway route record", error)
+        })?;
         self.snapshot = snapshot;
         Ok(())
     }
@@ -465,143 +463,6 @@ fn route_table_mut(snapshot: &mut Value) -> Result<&mut Map<String, Value>, Gate
         ));
     };
     Ok(table)
-}
-
-/// The endpoint claims the route table publishes beside itself.
-///
-/// The kernel's machine-facts publication replaces the claims its owner holds,
-/// so a write of the shared row must publish the same set the endpoint store
-/// would: one claim per domain, plus one per loopback DNS address a route
-/// answers with other than `127.0.0.1`. A row this build cannot describe
-/// degrades only its own claim.
-fn endpoint_claims(snapshot: &Value) -> Result<Vec<(ResourceId, Value)>, GatewayClientError> {
-    let table = route_table(snapshot).ok_or_else(|| {
-        GatewayClientError::new(
-            "publish the machine gateway route record",
-            "the endpoint store record has no route table",
-        )
-    })?;
-    let mut claims: BTreeMap<String, (ResourceId, Value)> = BTreeMap::new();
-    let mut listeners: BTreeMap<(Ipv4Addr, u16), String> = BTreeMap::new();
-    for (key, entry) in table {
-        let route: DesiredRoute = match serde_json::from_value(entry.clone()) {
-            Ok(route) => route,
-            Err(_) => {
-                skip_row(key, "it is not readable as a route");
-                continue;
-            }
-        };
-        if normalized_name(key) != normalized_name(&route.domain) {
-            skip_row(&route.domain, "its key does not match its domain");
-            continue;
-        }
-        let Some(name) = add_claim(
-            &mut claims,
-            EndpointKind::Domain,
-            &route.domain,
-            &route.project,
-            &route.domain,
-        ) else {
-            continue;
-        };
-        let details = &mut claims
-            .get_mut(&name)
-            .expect("the domain claim was just inserted")
-            .1;
-        details["route"] = entry.clone();
-        if let Some(port) = route.tcp_port {
-            let target = route.tcp_target.clone().filter(|value| !value.is_empty());
-            let Some(target) = target else {
-                skip_row(
-                    &route.domain,
-                    "its TCP alias has no upstream target, so the alias claims nothing",
-                );
-                continue;
-            };
-            if port == 0 {
-                skip_row(&route.domain, "its TCP alias port is zero");
-                continue;
-            }
-            let endpoint = (route.dns_ip.unwrap_or(Ipv4Addr::LOCALHOST), port);
-            if listeners
-                .insert(endpoint, target.clone())
-                .is_some_and(|previous| previous != target)
-            {
-                skip_row(
-                    &route.domain,
-                    "its TCP alias tuple has a conflicting upstream",
-                );
-                continue;
-            }
-        }
-        if let Some(ip) = route
-            .dns_ip
-            .filter(|ip| ip.is_loopback() && *ip != Ipv4Addr::LOCALHOST)
-        {
-            let _ = add_claim(
-                &mut claims,
-                EndpointKind::Address,
-                &ip.to_string(),
-                &route.project,
-                &route.domain,
-            );
-        }
-    }
-    Ok(claims.into_values().collect())
-}
-
-/// Add or extend one endpoint claim, or report why this row cannot hold it.
-fn add_claim(
-    claims: &mut BTreeMap<String, (ResourceId, Value)>,
-    kind: EndpointKind,
-    key: &str,
-    owner: &str,
-    member: &str,
-) -> Option<String> {
-    let resource = match ResourceId::endpoint(kind, key) {
-        Ok(resource) => resource,
-        Err(_) => {
-            skip_row(key, "it is not a valid endpoint identity");
-            return None;
-        }
-    };
-    let name = resource.name().to_string();
-    if let Some((_, details)) = claims.get_mut(&name) {
-        if details["owner"].as_str() != Some(owner) || kind == EndpointKind::Domain {
-            skip_row(
-                key,
-                "the route table holds one owner for it and another row claims it",
-            );
-            return None;
-        }
-        let Some(members) = details["members"].as_array_mut() else {
-            skip_row(key, "its claim members are not readable");
-            return None;
-        };
-        members.push(Value::String(member.into()));
-        members.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
-        members.dedup();
-    } else {
-        let kind = match kind {
-            EndpointKind::Address => "address",
-            EndpointKind::Domain => "domain",
-            EndpointKind::Port => "port",
-        };
-        claims.insert(
-            name.clone(),
-            (
-                resource,
-                json!({"owner": owner, "members": [member], "kind": kind, "key": key}),
-            ),
-        );
-    }
-    Some(name)
-}
-
-/// One row this table cannot describe degrades only its own claim, never the
-/// machine-wide write every checkout shares.
-fn skip_row(key: &str, reason: &str) {
-    eprintln!("[warn] gateway endpoint row `{key}` skipped: {reason}");
 }
 
 /// Metadata preserved in the route record for a managed host listener.

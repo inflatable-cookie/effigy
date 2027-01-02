@@ -99,11 +99,11 @@ fn tls_exposure_warning(route: &RegisteredGatewayRoute) -> Option<String> {
     match route.tls_exposure? {
         crate::runner::container_command::gateway_registration::TlsRouteExposure::Verified => None,
         crate::runner::container_command::gateway_registration::TlsRouteExposure::Pending => Some(format!(
-            "TLS exposure for gateway route `{}` is pending; inspect `effigy gateway status`, then run `effigy gateway down` and `effigy gateway up` if it stays stale",
+            "TLS exposure for gateway route `{}` is pending; inspect `effigy gateway status`, then restart the hosting gateway (`effigy gateway restart`, or `barge gateway start --replace` if Barge hosts it) if it stays stale",
             route.domain
         )),
         crate::runner::container_command::gateway_registration::TlsRouteExposure::Unverified => Some(format!(
-            "TLS exposure for gateway route `{}` is unverified; inspect `effigy gateway status`, then run `effigy gateway down` and `effigy gateway up` if it stays stale",
+            "TLS exposure for gateway route `{}` is unverified; inspect `effigy gateway status`, then restart the hosting gateway (`effigy gateway restart`, or `barge gateway start --replace` if Barge hosts it) if it stays stale",
             route.domain
         )),
     }

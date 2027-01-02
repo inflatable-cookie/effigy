@@ -6,7 +6,7 @@ use effigy_test_support::Fixture;
 use serde_json::Value;
 
 use crate::runner::gateway_client::desired::{upsert_desired_routes, DesiredRoute};
-use crate::runner::gateway_client::paths::{host_config, private_paths, HostOptions};
+use crate::runner::gateway_client::paths::{host_config, private_paths};
 use crate::runner::gateway_client::tests::{gateway_state, RunningHost};
 
 use super::*;
@@ -116,12 +116,7 @@ fn an_elected_daemon_reconciles_without_an_up_client() {
     let root = gateway_state("gc");
     seed(root.path(), "daemon.test");
     let location = GatewayLocation::resolve(Some(&private_args(root.path()))).unwrap();
-    let config = host_config(
-        location.paths.clone(),
-        Some(root.path()),
-        HostOptions::default(),
-    )
-    .unwrap();
+    let config = host_config(location.paths.clone(), Some(root.path())).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = serve_host(
         config,
@@ -212,7 +207,7 @@ fn up_reuses_a_barge_host_and_reports_foreign_route_conflicts() {
             })
             .await
             .unwrap_err();
-            assert!(error.reason().contains("barge gateway serve --replace"));
+            assert!(error.reason().contains("barge gateway start --replace"));
 
             assert_eq!(client.status().await.unwrap().identity, "barge");
             let live = client.list().await.unwrap();
@@ -419,7 +414,7 @@ fn setup_records_partial_ownership_and_publishes_suffixes_only_after_success() {
     let receipt = read_effigy_setup(state).unwrap().unwrap();
     assert!(receipt.pending);
     assert_eq!(receipt.suffixes, suffixes);
-    let config = || host_config(Paths::new(state), None, HostOptions::default()).unwrap();
+    let config = || host_config(Paths::new(state), None).unwrap();
     assert_eq!(config().local_tlds, ["test"]);
 
     let retry = setup::resolver_plan(state, Resolver::Macos, &suffixes, false).unwrap();

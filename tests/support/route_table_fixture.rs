@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use effigy_kernel::ctx::{CleanupContext, EffectClass};
 use effigy_kernel::gate::Wait;
-use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
+use effigy_kernel::id::{ResourceId, Scope};
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::outcome::Invocation;
 use effigy_kernel::root::StateRoot;
@@ -77,25 +77,10 @@ pub(super) fn edit(home: &Path, update: impl FnOnce(&mut Value)) -> Result<(), S
     });
     let document = &mut state["documents"]["routes"];
     update(document);
-    let mut claims = Vec::new();
-    for (domain, route) in document["routes"]
-        .as_object()
-        .ok_or("missing fixture route map")?
-    {
-        let resource = ResourceId::endpoint(EndpointKind::Domain, domain)
-            .map_err(|error| error.to_string())?;
-        claims.push((
-            resource,
-            json!({
-                "owner": route["project"], "members": [domain], "kind": "domain",
-                "key": domain, "route": route,
-            }),
-        ));
-    }
     let generation = facts.next_generation().map_err(|error| error.to_string())?;
     state["revision"] = json!(generation.get());
     facts
-        .publish_retained(generation, &claims, &state, Duration::ZERO)
+        .publish(generation, &state)
         .map_err(|error| error.to_string())
 }
 

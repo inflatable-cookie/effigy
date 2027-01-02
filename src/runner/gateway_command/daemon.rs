@@ -5,7 +5,6 @@ use std::os::unix::process::CommandExt;
 use std::process::Child;
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use barge_gateway::Paths;
 use effigy_cli::{GatewayPrivateArgs, InternalGatewayArgs};
@@ -13,9 +12,7 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::runner::error::RunnerError;
 use crate::runner::gateway_client::{
-    desired::AliasBind,
-    paths::{host_config, HostOptions},
-    runtime, serve_host, GatewayClientError,
+    desired::AliasBind, paths::host_config, runtime, serve_host, GatewayClientError,
 };
 
 use super::GatewayLocation;
@@ -29,13 +26,7 @@ pub fn run_internal_gateway(args: InternalGatewayArgs) -> Result<String, RunnerE
     let alias_bind = AliasBind::from_private(location.is_private());
     let runtime = runtime()?;
     runtime.block_on(async {
-        let mut config = host_config(
-            location.paths,
-            location.private_root.as_deref(),
-            HostOptions {
-                idle_grace: args.idle_grace_secs.map(Duration::from_secs),
-            },
-        )?;
+        let mut config = host_config(location.paths, location.private_root.as_deref())?;
         if let Some(private) = args.private {
             config.dns_bind = private.dns_addr.unwrap_or(config.dns_bind);
             config.http_bind = private.proxy_addr.unwrap_or(config.http_bind);
