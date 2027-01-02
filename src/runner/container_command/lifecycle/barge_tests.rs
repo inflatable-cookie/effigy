@@ -322,6 +322,9 @@ fn container_stop_matrix_preserves_runtime_and_holder_authority() {
             let _colima = (backend == "colima").then(|| fixture.enable_colima());
             fixture.up(false, Retention::Persistent).expect("up");
             let policy = fixture.policy();
+            let mut incoming = policy.clone();
+            incoming.name = "fixture-incoming".into();
+            incoming.project_name = incoming.name.clone();
             let lease = fixture.only_lease();
             let args_log = fixture.state.join(if backend == "colima" {
                 "colima.log"
@@ -342,7 +345,11 @@ fn container_stop_matrix_preserves_runtime_and_holder_authority() {
             let secret = fixture
                 .repo
                 .join(".effigy/runtime/secrets")
-                .join(&policy.name);
+                .join(if action == "peer" {
+                    &incoming.name
+                } else {
+                    &policy.name
+                });
             effigy_test_support::write_private_fixture(&secret.join("runtime.env"), b"fixture")
                 .expect("private runtime secret");
 
@@ -366,19 +373,19 @@ fn container_stop_matrix_preserves_runtime_and_holder_authority() {
                 ]),
                 "peer" => {
                     let args = effigy_containers::compose::compose_project_args(
-                        &policy,
+                        &incoming,
                         &policy.project_name,
                         ["stop".into(), "app".into()],
                     );
                     let plan = effigy_containers::compose::compose_invocation_plan(
                         &fixture.repo,
-                        &policy,
+                        &incoming,
                         args,
                         "fixture peer stop",
                     );
                     environment::stop(
                         &fixture.repo,
-                        &policy,
+                        &incoming,
                         Stop::Peer {
                             name: &policy.name,
                             project: &policy.project_name,
@@ -413,6 +420,7 @@ fn container_stop_matrix_preserves_runtime_and_holder_authority() {
             let calls = stop_calls();
             assert_eq!(calls.len(), 1, "{backend}/{action}: {calls:?}");
             let call = &calls[0];
+            assert!(call.contains(&policy.project_name), "{call}");
             assert_eq!(
                 call.starts_with("nerdctl --profile effigy -- "),
                 backend == "colima",
