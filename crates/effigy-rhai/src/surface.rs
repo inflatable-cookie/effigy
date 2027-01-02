@@ -92,7 +92,6 @@ pub const FEATURE_CONTAINER_RESET: &str = "container.reset";
 pub const FEATURE_CONTAINER_DATA: &str = "container.data";
 pub const FEATURE_CONTAINER_DATA_DUMP: &str = "container.data_dump";
 pub const FEATURE_CONTAINER_DATA_SEED: &str = "container.data_seed";
-pub const FEATURE_CONTAINER_DATA_PULL_PRODUCTION: &str = "container.data_pull_production";
 pub const FEATURE_CONTAINER_CACHE_LIST: &str = "container.cache_list";
 pub const FEATURE_CONTAINER_CACHE_PRUNE: &str = "container.cache_prune";
 pub const FEATURE_CONTAINER_VOLUME_LIST: &str = "container.volume_list";
@@ -142,7 +141,6 @@ pub const FEATURE_NAMES: &[&str] = &[
     FEATURE_CONTAINER_DATA,
     FEATURE_CONTAINER_DATA_DUMP,
     FEATURE_CONTAINER_DATA_SEED,
-    FEATURE_CONTAINER_DATA_PULL_PRODUCTION,
     FEATURE_CONTAINER_CACHE_LIST,
     FEATURE_CONTAINER_CACHE_PRUNE,
     FEATURE_CONTAINER_VOLUME_LIST,
@@ -234,7 +232,6 @@ pub const FEATURE_DESCRIPTORS: &[RhaiFeatureDescriptor] = &[
     runner_feature(FEATURE_CONTAINER_DATA),
     runner_feature(FEATURE_CONTAINER_DATA_DUMP),
     runner_feature(FEATURE_CONTAINER_DATA_SEED),
-    runner_feature(FEATURE_CONTAINER_DATA_PULL_PRODUCTION),
     runner_feature(FEATURE_CONTAINER_CACHE_LIST),
     runner_feature(FEATURE_CONTAINER_CACHE_PRUNE),
     runner_feature(FEATURE_CONTAINER_VOLUME_LIST),

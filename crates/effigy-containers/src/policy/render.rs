@@ -22,7 +22,7 @@ pub struct Rendered {
     /// Shared services render outside the checkout's generation: one
     /// machine-wide, content-addressed directory each (effigy#377).
     pub shared: Vec<crate::SharedRender>,
-    pub(crate) request: Request,
+    pub(crate) workspace: Option<effigy_manifest::ManifestWorkspaceConfig>,
     pub(crate) share_runtime_identity: bool,
     pub(crate) workspace_data_volumes: BTreeMap<String, crate::workspace::WorkspaceDataVolume>,
     pub(crate) workspace_data_owner_profile: Option<String>,
@@ -36,17 +36,7 @@ pub struct Rendered {
     pub(crate) shared_cache_dirs: std::collections::BTreeSet<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum Request {
-    Named(Option<effigy_manifest::ManifestWorkspaceConfig>),
-    Inline {
-        container: effigy_manifest::ManifestInlineWorkspaceContainerConfig,
-        workdir: Option<String>,
-    },
-}
-
 /// Prepare the same workspace binding that was observed during planning.
-/// Named and inline workspaces share publication but retain their own inputs.
 pub fn prepare_resolved(
     policy: &EffectiveContainerPolicy,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
@@ -91,20 +81,12 @@ pub fn prepare_inputs(
     publication::prepare_identity(policy)?;
     effigy_core::runtime_dir::ensure_effigy_ignored_in_git_root(&policy.repo_root)
         .map_err(error)?;
-    let resolve = || match &render.request {
-        Request::Named(workspace) => super::load::load_container_policy_with_workspace(
+    let resolve = || {
+        super::load::load_container_policy_with_workspace(
             &policy.repo_root,
             Some(&policy.name),
-            workspace.as_ref(),
-        ),
-        Request::Inline { container, workdir } => {
-            super::inline_workspace::load_inline_workspace_container_policy(
-                &policy.repo_root,
-                &policy.name,
-                container,
-                workdir.as_deref(),
-            )
-        }
+            render.workspace.as_ref(),
+        )
     };
     let prepared = resolve()?;
     // Owned mount directories can change canonical bind paths (for example
@@ -135,7 +117,7 @@ impl EffectiveContainerPolicy {
         let Some(render) = &self.render else {
             return false;
         };
-        if matches!(&render.request, Request::Named(None)) {
+        if render.workspace.is_none() {
             return false;
         }
         self.compose_files
@@ -422,7 +404,7 @@ impl Draft {
             closure,
             path,
             shared,
-            request: Request::Named(None),
+            workspace: None,
             share_runtime_identity: false,
             workspace_data_volumes: BTreeMap::new(),
             workspace_data_owner_profile: None,
@@ -642,7 +624,7 @@ pub(crate) fn test_render(shared_named_volumes: std::collections::BTreeSet<Strin
         closure,
         path: PathBuf::from("/effigy-test-render"),
         shared: Vec::new(),
-        request: Request::Named(None),
+        workspace: None,
         share_runtime_identity: false,
         workspace_data_volumes: BTreeMap::new(),
         workspace_data_owner_profile: None,

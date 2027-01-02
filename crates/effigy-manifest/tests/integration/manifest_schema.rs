@@ -201,7 +201,8 @@ mounts = ["shared:/shared:ro", { member = "web", target = "/web" }]
 isolation = [{ repo = "../shared" }]
 
 [systems.dev.workspaces.app]
-container = { image = "alpine", user = "root" }
+container = "web"
+user = "root"
 mounts = [{ source = "../x", target = "/x", options = ["ro"], catalog = true }]
 
 [release]

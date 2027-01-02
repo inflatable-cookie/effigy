@@ -52,7 +52,7 @@ Policy:
 | Container lifecycle | `container::up`, `container::down`, `container::down_all`, `container::shell`, `container::shell` (with service), `container::exec` | Exposed |
 | Container inspection | `container::status`, `container::logs`, `container::stats` | Exposed |
 | Container cleanup | `container::cache_list`, `container::cache_prune`, `container::volume_list`, `container::volume_prune` | Exposed |
-| Container data | `container::data`, `container::data_dump`, `container::data_seed`, `container::data_pull_production` | Exposed |
+| Container data | `container::data`, `container::data_dump`, `container::data_seed` | Exposed |
 | Container reset | `container::reset` | Exposed |
 | Retired container eject | `container::eject` | Errors with the `effigy container render` replacement |
 | Layered state stack | `state::plan`, `state::apply`, `state::capture`, `state::capture_set`, `state::history`, `state::capture_context*`, `state::apply_context*` | Removed in v0.16 with the layered stack; a repository declares these as tasks (see [deployment data workflows](../knowledge/deployment-data-workflows.md)) |

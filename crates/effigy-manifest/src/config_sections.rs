@@ -28,10 +28,10 @@ pub use container::{
     ManifestContainerOnTaskExit, ManifestContainerSecretDelivery, ManifestContainerSecretsConfig,
     ManifestContainerServiceConfig, ManifestContainerShutdownMode, ManifestContainerStartup,
     ManifestContainersConfig, ManifestDataConfig, ManifestDataTargetConfig,
-    ManifestInlineWorkspaceContainerConfig, ManifestManagedHostListener,
-    ManifestManagedHostListenerReadiness, ManifestManagedHostListenerRoute, ManifestSystemConfig,
-    ManifestSystemMount, ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
-    ManifestWorkspaceConfig, ManifestWorkspaceContainerRef, DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
+    ManifestManagedHostListener, ManifestManagedHostListenerReadiness,
+    ManifestManagedHostListenerRoute, ManifestSystemConfig, ManifestSystemMount,
+    ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
+    ManifestWorkspaceConfig, DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
 };
 pub use contracts::ManifestContractsConfig;
 pub use docs_policy::{
@@ -56,9 +56,8 @@ mod tests {
     use super::{
         ManifestContainerDnsConfig, ManifestContainerFsEventsConfig, ManifestContainerFsEventsMode,
         ManifestContainerHostConfig, ManifestContainerHostMount, ManifestContainerServiceConfig,
-        ManifestContainersConfig, ManifestInlineWorkspaceContainerConfig, ManifestIsolationConfig,
-        ManifestJsPackageManager, ManifestSystemMount, ManifestSystemsConfig,
-        ManifestWorkspaceContainerRef,
+        ManifestContainersConfig, ManifestIsolationConfig, ManifestJsPackageManager,
+        ManifestSystemMount, ManifestSystemsConfig,
     };
 
     #[derive(Debug, serde::Deserialize)]
@@ -342,16 +341,7 @@ mounts = ["../platform", "../poodle:/workspace-root/poodle"]
         .expect("parse systems");
 
         let system = parsed.systems.systems.get("dev").expect("dev system");
-        assert_eq!(
-            system
-                .container
-                .as_ref()
-                .and_then(|container| match container {
-                    ManifestWorkspaceContainerRef::Named(name) => Some(name.as_str()),
-                    ManifestWorkspaceContainerRef::Inline(_) => None,
-                }),
-            Some("stack")
-        );
+        assert_eq!(system.container.as_deref(), Some("stack"));
         assert_eq!(system.user.as_deref(), Some("dev"));
         assert_eq!(system.home.as_deref(), Some("/home/dev"));
         let workspace = system.workspaces.get("app").expect("app workspace");
@@ -822,55 +812,7 @@ working_dir = "/workspace"
         let app = dev.workspaces.get("app").expect("app workspace");
         assert_eq!(app.working_dir.as_deref(), Some("/workspace"));
         assert_eq!(app.user, None);
-        match dev.container.as_ref().expect("workspace default container") {
-            ManifestWorkspaceContainerRef::Named(name) => assert_eq!(name, "app"),
-            ManifestWorkspaceContainerRef::Inline(_) => {
-                panic!("expected named workspace container reference")
-            }
-        }
-    }
-
-    #[test]
-    fn systems_config_accepts_inline_workspace_container_shortcut() {
-        let parsed: SystemWrapper = toml::from_str(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace", shell = "bash" }
-"#,
-        )
-        .expect("parse systems");
-
-        let app = parsed
-            .systems
-            .systems
-            .get("dev")
-            .expect("dev system")
-            .workspaces
-            .get("app")
-            .expect("app workspace");
-        match app.container.as_ref().expect("workspace container") {
-            ManifestWorkspaceContainerRef::Inline(ManifestInlineWorkspaceContainerConfig {
-                image,
-                mount,
-                extra,
-            }) => {
-                assert_eq!(image.as_deref(), Some("node:22"));
-                assert_eq!(mount.as_deref(), Some("./:/workspace"));
-                assert_eq!(
-                    extra.get("shell"),
-                    Some(&toml::Value::String("bash".to_owned()))
-                );
-            }
-            ManifestWorkspaceContainerRef::Named(_) => {
-                panic!("expected inline workspace container shortcut")
-            }
-        }
+        assert_eq!(dev.container.as_deref(), Some("app"));
     }
 
     #[test]

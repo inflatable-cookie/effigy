@@ -200,13 +200,8 @@ an owned running source-bound builder. Its stable private project base is
 token for a runtime-scoped checkout, and a canonical-checkout digest (`-co-`)
 for an unmarked primary checkout. Each exact source checkout therefore owns one
 builder project on a host, and repeated builds in it reuse that project. Its
-`/workspace` source is the checkout itself where the release profile shares that
-host path, and the checkout's staged source closure under the profile's writable
-mount otherwise, with the environment's Compose inputs staged beside it so a
-VM-hosted client can read them; the
-[backend compatibility contract](006-compose-backend-compatibility.md) owns that
-closure, its binding record, its whole-closure proof and copy-back. The
-one-time namespace migration creates a new labelled builder and leaves legacy
+`/workspace` source is the checkout itself. The runtime profile must share
+that host path. The one-time namespace migration creates a new labelled builder and leaves legacy
 `effigy-linux-release` containers, admissions and caches untouched; ambiguous
 legacy objects are never adopted or executed. Later upgrades reuse the same
 managed project. Separate new caches can cost downloads and disk space; no

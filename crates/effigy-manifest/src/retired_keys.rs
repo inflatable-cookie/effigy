@@ -54,6 +54,37 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
     let Some(root) = value.as_table() else {
         return Ok(());
     };
+    if let Some(containers) = root.get("containers").and_then(Value::as_table) {
+        for (name, container) in containers {
+            if container.get("workspace_source").is_some() {
+                return Err(format!(
+                    "`[containers.{name}].workspace_source` was removed. Delete `workspace_source`. Effigy always uses the checkout."
+                ));
+            }
+            if container
+                .get("data")
+                .and_then(|data| data.get("pull_production"))
+                .is_some()
+            {
+                return Err(format!(
+                    "`[containers.{name}.data].pull_production` was removed. Use an ordinary task."
+                ));
+            }
+        }
+    }
+    if let Some(systems) = root.get("systems").and_then(Value::as_table) {
+        for (name, system) in systems {
+            reject_inline_container(system, &format!("systems.{name}"))?;
+            if let Some(workspaces) = system.get("workspaces").and_then(Value::as_table) {
+                for (workspace, config) in workspaces {
+                    reject_inline_container(
+                        config,
+                        &format!("systems.{name}.workspaces.{workspace}"),
+                    )?;
+                }
+            }
+        }
+    }
     if let Some(contracts) = root.get("contracts").and_then(Value::as_table) {
         for (legacy, canonical) in [
             ("schema-index", "schema_index"),
@@ -145,6 +176,15 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
             }
             reject_draft_in_task(task)?;
         }
+    }
+    Ok(())
+}
+
+fn reject_inline_container(config: &Value, section: &str) -> Result<(), String> {
+    if config.get("container").is_some_and(Value::is_table) {
+        return Err(format!(
+            "Inline workspace container in `[{section}]` was removed. Define a named container in `[containers]` and refer to it with `container = \"name\"`."
+        ));
     }
     Ok(())
 }

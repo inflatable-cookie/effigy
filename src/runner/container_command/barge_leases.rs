@@ -557,6 +557,7 @@ mod tests {
                                 scope: row.scope.clone(),
                                 managed: row.managed,
                                 barge_lease: row.barge_lease.clone(),
+                                ..ContainerRow::default()
                             })
                         })
                         .collect()
@@ -734,6 +735,7 @@ mod tests {
                     scope: None,
                     managed: true,
                     barge_lease: Some("stale-returned-lease".to_owned()),
+                    ..ContainerRow::default()
                 },
                 ContainerRow {
                     name: "proj-shared-live-1".to_owned(),
@@ -744,6 +746,7 @@ mod tests {
                     scope: None,
                     managed: true,
                     barge_lease: Some(live_id.clone()),
+                    ..ContainerRow::default()
                 },
             ],
         );
@@ -984,6 +987,7 @@ mod tests {
                 scope: None,
                 managed: true,
                 barge_lease: Some("orphan-lease-id".to_owned()),
+                ..ContainerRow::default()
             }],
         );
         runtime.set_teardown_result(

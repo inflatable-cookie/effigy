@@ -4,10 +4,7 @@ use effigy_manifest::{
     ManifestTaskRunIn,
 };
 
-use super::binding::{
-    ensure_inline_workspace_supported, resolve_execution_binding_resolution, ExecutionBindingKind,
-    InlineWorkspaceCapabilitySurface,
-};
+use super::binding::{resolve_execution_binding_resolution, ExecutionBindingKind};
 use crate::runner::container_runtime::inside_container_handoff;
 use crate::runner::error::RunnerError;
 
@@ -37,13 +34,6 @@ pub(in crate::runner) fn route_standard_task_execution(
         command_name,
         task,
         "standard task routing",
-    )?;
-    let binding = binding_resolution.binding();
-    ensure_inline_workspace_supported(
-        binding,
-        InlineWorkspaceCapabilitySurface::StandardTaskRouting {
-            task_name: command_name,
-        },
     )?;
 
     let task_run_in = task.effective_run_in(default_run_in);

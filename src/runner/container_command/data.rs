@@ -2,8 +2,6 @@ use effigy_runtime::data::{
     run_container_data_export as run_runtime_container_data_export,
     run_container_data_import as run_runtime_container_data_import,
     run_container_data_list as run_runtime_container_data_list,
-    run_container_data_pull_production as run_runtime_container_data_pull_production,
-    RegisteredGatewayRoute,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -19,12 +17,10 @@ use effigy_data::{
 };
 use effigy_manifest::TASK_MANIFEST_FILE;
 
-use super::gateway_registration::register_gateway_routes_for_container;
 use super::lifecycle::run_container_exec_capture_with_credentials;
+use super::runtime_volume_capture;
 use super::shared_data::{resolve_shared_data_binding, run_shared_data_command};
-use super::support::{ensure_shared_services_running, wait_for_container_ready};
 use super::RunnerError;
-use super::{runtime_error_from_runner, runtime_volume_capture};
 use crate::runner::command_context::resolve_active_command_context;
 use crate::runner::db_seed::{
     db_seed_env, logical_database_targets, maybe_prompt_db_seed_inputs,
@@ -34,15 +30,13 @@ use crate::runner::db_services::collect_manifest_database_services;
 use crate::runner::manifest::load_task_manifest;
 use crate::runner::state_command_artifact::capture_artifact_report;
 
-#[path = "data/hooks.rs"]
-mod hooks;
 #[path = "data/prompts.rs"]
 mod prompts;
 
 use prompts::{
     confirm_container_data_import_from_io, confirm_destructive_container_action_from_io,
     container_data_import_prompt_required, destructive_container_action_prompt_required,
-    maybe_confirm_container_data_pull_production, maybe_confirm_container_data_seed,
+    maybe_confirm_container_data_seed,
 };
 
 pub(super) fn run_container_data_command(
@@ -87,15 +81,6 @@ pub(super) fn run_container_data_command(
                 *yes,
             )
         }
-        ContainerDataSubcommand::PullProduction { yes } => {
-            let context = resolve_active_command_context(repo_override)?;
-            run_container_data_pull_production(
-                &context.resolved.resolved_root,
-                name,
-                output_json,
-                *yes,
-            )
-        }
         ContainerDataSubcommand::Seed {
             db_seeds,
             no_prompt,
@@ -112,52 +97,6 @@ pub(super) fn run_container_data_command(
             )
         }
     }
-}
-
-pub(super) fn run_container_data_pull_production(
-    repo_root: &Path,
-    name: Option<&str>,
-    output_json: bool,
-    yes: bool,
-) -> Result<String, RunnerError> {
-    let policy = effigy_containers::load_container_policy(repo_root, name)?;
-    ensure_pull_production_prompt_target(&policy)?;
-    maybe_confirm_container_data_pull_production(&policy.name, output_json, yes)?;
-    run_runtime_container_data_pull_production(
-        repo_root,
-        name,
-        output_json,
-        |policy| ensure_shared_services_running(policy).map_err(runtime_error_from_runner),
-        |policy| {
-            wait_for_container_ready(
-                policy,
-                None,
-                crate::runner::container_command::readiness::ObservationBudget::HealthTimeout,
-                None,
-            )
-            .map_err(runtime_error_from_runner)
-        },
-        |repo_root, policy| {
-            register_gateway_routes_for_container(repo_root, policy)
-                .map(|routes| {
-                    routes
-                        .into_iter()
-                        .map(|route| RegisteredGatewayRoute {
-                            domain: route.domain,
-                            target: route.target,
-                            dns_ip: route.dns_ip,
-                            tls: route.tls,
-                        })
-                        .collect()
-                })
-                .map_err(runtime_error_from_runner)
-        },
-        |repo_root, policy, hook| {
-            hooks::execute_pull_production_hook(repo_root, policy, hook)
-                .map_err(runtime_error_from_runner)
-        },
-    )
-    .map_err(Into::into)
 }
 
 fn resolve_archive_path(cwd: &Path, path: &Path) -> PathBuf {
@@ -553,18 +492,6 @@ pub(super) fn maybe_confirm_destructive_container_action(
     })
 }
 
-fn ensure_pull_production_prompt_target(
-    policy: &effigy_containers::EffectiveContainerPolicy,
-) -> Result<(), RunnerError> {
-    if policy.pull_production_hook.is_none() {
-        return Err(RunnerError::task_invocation(format!(
-            "container `{}` does not declare `[containers.{}.data].pull_production`",
-            policy.name, policy.name
-        )));
-    }
-    Ok(())
-}
-
 fn resolve_db_dump_plans(
     repo_root: &Path,
     manifest: &effigy_manifest::TaskManifest,
@@ -770,9 +697,8 @@ fn db_dump_target_selection_error(
 #[cfg(test)]
 mod tests {
     use super::prompts::{
-        confirm_container_data_import_from_io, confirm_container_data_pull_production_from_io,
-        confirm_container_data_seed_from_io, container_data_import_prompt_required,
-        container_data_pull_production_prompt_required, container_data_seed_prompt_required,
+        confirm_container_data_import_from_io, confirm_container_data_seed_from_io,
+        container_data_import_prompt_required, container_data_seed_prompt_required,
     };
     use super::{
         resolve_db_dump_output_paths, resolve_db_dump_plans, run_container_data_dump,
@@ -1128,21 +1054,6 @@ database = "acowtancy"
     }
 
     #[test]
-    fn prompt_container_data_pull_production_renders_and_confirms() {
-        let mut output = Vec::new();
-        confirm_container_data_pull_production_from_io(
-            "web",
-            &mut Cursor::new(b"yes\n".to_vec()),
-            &mut output,
-        )
-        .expect("confirmation should pass");
-
-        let rendered = String::from_utf8(output).expect("utf8");
-        assert!(rendered.contains("Pull production data into local container `web`"));
-        assert!(rendered.contains("Continue? [y/N]: "));
-    }
-
-    #[test]
     fn prompt_container_data_import_renders_and_confirms() {
         let mut output = Vec::new();
         confirm_container_data_import_from_io(
@@ -1172,40 +1083,6 @@ database = "acowtancy"
         assert!(err
             .to_string()
             .contains("container data import cancelled during confirmation"));
-    }
-
-    #[test]
-    fn prompt_container_data_pull_production_defaults_to_no() {
-        let err = confirm_container_data_pull_production_from_io(
-            "web",
-            &mut Cursor::new(b"\n".to_vec()),
-            &mut Vec::new(),
-        )
-        .expect_err("empty response should cancel");
-
-        assert!(err
-            .to_string()
-            .contains("container data pull-production cancelled during confirmation"));
-    }
-
-    #[test]
-    fn container_data_pull_production_prompt_policy_suppresses_non_tty_json_and_yes() {
-        assert!(
-            container_data_pull_production_prompt_required("web", false, false, true, true)
-                .expect("tty should prompt")
-        );
-        assert!(
-            !container_data_pull_production_prompt_required("web", false, true, false, false)
-                .expect("--yes should bypass")
-        );
-        let non_tty =
-            container_data_pull_production_prompt_required("web", false, false, false, true)
-                .expect_err("non-tty should fail");
-        assert!(non_tty.to_string().contains("--yes"));
-
-        let json = container_data_pull_production_prompt_required("web", true, false, true, true)
-            .expect_err("json should fail");
-        assert!(json.to_string().contains("--yes"));
     }
 
     #[test]

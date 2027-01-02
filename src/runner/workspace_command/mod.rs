@@ -36,10 +36,7 @@ use crate::runner::container_command::{
     run_container, runtime_error_from_runner,
 };
 use crate::runner::container_runtime_prep::container_policy_uses_gateway_surface;
-use crate::runner::execute::binding::{
-    ensure_inline_workspace_supported, resolve_execution_binding_resolution, ExecutionBindingKind,
-    InlineWorkspaceCapabilitySurface,
-};
+use crate::runner::execute::binding::{resolve_execution_binding_resolution, ExecutionBindingKind};
 use crate::runner::interactive_session::{
     should_cleanup_interactive_session, InteractiveSessionIntent, InteractiveSessionOwnership,
 };
@@ -206,19 +203,11 @@ pub(in crate::runner) fn resolve_public_workspace_container(
         &task,
         &format!("`effigy {surface}`"),
     )?;
-    let binding = binding_resolution.binding();
-    ensure_inline_workspace_supported(
-        binding,
-        InlineWorkspaceCapabilitySurface::PublicWorkspaceCommand { surface },
-    )?;
 
     match binding_resolution.kind() {
         ExecutionBindingKind::NamedContainer => Ok(binding_resolution
             .requested_container_name()
             .map(str::to_owned)),
-        ExecutionBindingKind::InlineContainer => {
-            unreachable!("inline workspace helper should always reject inline bindings")
-        }
         ExecutionBindingKind::Host | ExecutionBindingKind::None => {
             Err(RunnerError::task_invocation(format!(
                 "`effigy {surface}` requires a workspace-backed system binding"

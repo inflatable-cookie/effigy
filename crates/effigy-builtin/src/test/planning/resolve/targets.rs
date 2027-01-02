@@ -191,17 +191,7 @@ pub(super) fn resolve_target_runtime(
     ) {
         Ok(Some(effigy_manifest::ResolvedTaskExecutionBinding::Workspace(binding))) => {
             match binding.container {
-                Some(effigy_manifest::ResolvedWorkspaceContainer::Named(container)) => {
-                    BuiltinTargetRuntime::Container { container }
-                }
-                Some(effigy_manifest::ResolvedWorkspaceContainer::Inline(_)) => {
-                    BuiltinTargetRuntime::Unusable {
-                        reason: format!(
-                            "test target {} declares an inline workspace container; builtin test suites require a named container target",
-                            target_root.display()
-                        ),
-                    }
-                }
+                Some(container) => BuiltinTargetRuntime::Container { container },
                 None => BuiltinTargetRuntime::Unusable {
                     reason: format!(
                         "test target {} declares a workspace runtime without a backing container",
@@ -335,29 +325,6 @@ primary_service = "app"
                 container: "web".to_owned()
             }
         );
-    }
-
-    #[test]
-    fn inline_workspace_runtime_is_unusable_for_suites() {
-        let manifest = manifest_from_toml(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace" }
-"#,
-        );
-
-        match resolve_target_runtime(&manifest, Path::new("/tmp/target")) {
-            BuiltinTargetRuntime::Unusable { reason } => {
-                assert!(reason.contains("inline workspace container"), "{reason}");
-            }
-            other => panic!("expected unusable runtime, got {other:?}"),
-        }
     }
 
     #[test]

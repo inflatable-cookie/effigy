@@ -1,6 +1,5 @@
 use crate::config_sections::{
-    ManifestContainersConfig, ManifestInlineWorkspaceContainerConfig, ManifestSystemsConfig,
-    ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
+    ManifestContainersConfig, ManifestSystemsConfig, ManifestWorkspaceConfig,
 };
 use crate::{ManifestTask, ManifestTaskRunIn, TaskManifest};
 use std::collections::BTreeMap;
@@ -17,20 +16,7 @@ pub struct ResolvedWorkspaceBinding {
     pub workspace: String,
     pub working_dir: Option<String>,
     pub workspace_config: ManifestWorkspaceConfig,
-    pub container: Option<ResolvedWorkspaceContainer>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ResolvedWorkspaceContainer {
-    Named(String),
-    Inline(ResolvedInlineWorkspaceContainer),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedInlineWorkspaceContainer {
-    pub synthetic_name: String,
-    pub image: Option<String>,
-    pub mount: Option<String>,
+    pub container: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,12 +151,10 @@ pub fn resolve_task_execution_binding_from_parts(
         ))
     })?;
 
-    let container = workspace_container(
-        resolved_system,
-        &resolved_workspace,
-        &workspace_config,
-        containers,
-    );
+    let container = workspace_config
+        .container
+        .clone()
+        .or_else(|| default_workspace_container(containers));
 
     Ok(Some(ResolvedTaskExecutionBinding::Workspace(Box::new(
         ResolvedWorkspaceBinding {
@@ -183,41 +167,8 @@ pub fn resolve_task_execution_binding_from_parts(
     ))))
 }
 
-fn workspace_container(
-    system_name: &str,
-    workspace_name: &str,
-    workspace: &ManifestWorkspaceConfig,
-    containers: Option<&ManifestContainersConfig>,
-) -> Option<ResolvedWorkspaceContainer> {
-    let container_ref = workspace
-        .container
-        .as_ref()
-        .cloned()
-        .or_else(|| default_workspace_container(containers))?;
-    match container_ref {
-        ManifestWorkspaceContainerRef::Named(name) => Some(ResolvedWorkspaceContainer::Named(name)),
-        ManifestWorkspaceContainerRef::Inline(ManifestInlineWorkspaceContainerConfig {
-            image,
-            mount,
-            ..
-        }) => Some(ResolvedWorkspaceContainer::Inline(
-            ResolvedInlineWorkspaceContainer {
-                synthetic_name: format!("{system_name}__{workspace_name}"),
-                image: image.clone(),
-                mount: mount.clone(),
-            },
-        )),
-    }
-}
-
-fn default_workspace_container(
-    containers: Option<&ManifestContainersConfig>,
-) -> Option<ManifestWorkspaceContainerRef> {
-    let containers = containers?;
-    containers
-        .default
-        .clone()
-        .map(ManifestWorkspaceContainerRef::Named)
+fn default_workspace_container(containers: Option<&ManifestContainersConfig>) -> Option<String> {
+    containers?.default.clone()
 }
 
 fn resolve_workspace_config(
@@ -327,13 +278,9 @@ fn has_implicit_default_target(containers: Option<&ManifestContainersConfig>) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_task_execution_binding, ResolvedInlineWorkspaceContainer,
-        ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding, ResolvedWorkspaceContainer,
+        resolve_task_execution_binding, ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding,
     };
-    use crate::{
-        load_task_manifest_with_inspection, ManifestInlineWorkspaceContainerConfig,
-        ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
-    };
+    use crate::{load_task_manifest_with_inspection, ManifestWorkspaceConfig};
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -386,14 +333,14 @@ run = "npm run dev"
                     workspace: "app".to_owned(),
                     working_dir: Some("/workspace".to_owned()),
                     workspace_config: ManifestWorkspaceConfig {
-                        container: Some(ManifestWorkspaceContainerRef::Named("app".to_owned())),
+                        container: Some("app".to_owned()),
                         working_dir: Some("/workspace".to_owned()),
                         mounts: vec![],
                         user: None,
                         home: None,
                         isolation: vec![],
                     },
-                    container: Some(ResolvedWorkspaceContainer::Named("app".to_owned())),
+                    container: Some("app".to_owned()),
                 }
             )))
         );
@@ -457,7 +404,7 @@ run = "npm run dev"
                         home: None,
                         isolation: vec![],
                     },
-                    container: Some(ResolvedWorkspaceContainer::Named("app".to_owned())),
+                    container: Some("app".to_owned()),
                 }
             )))
         );
@@ -491,14 +438,14 @@ run = "npm run dev"
                     workspace: "default".to_owned(),
                     working_dir: None,
                     workspace_config: ManifestWorkspaceConfig {
-                        container: Some(ManifestWorkspaceContainerRef::Named("app".to_owned())),
+                        container: Some("app".to_owned()),
                         working_dir: None,
                         mounts: vec![],
                         user: None,
                         home: None,
                         isolation: vec![],
                     },
-                    container: Some(ResolvedWorkspaceContainer::Named("app".to_owned())),
+                    container: Some("app".to_owned()),
                 }
             )))
         );
@@ -524,64 +471,6 @@ run = "cargo install --path ."
             resolve_task_execution_binding(&manifest, "bootstrap", task).expect("resolve");
 
         assert_eq!(resolved, None);
-    }
-
-    #[test]
-    fn resolves_inline_workspace_container_to_synthetic_identity() {
-        let manifest = parse_manifest(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace", shell = "bash" }
-
-[tasks.dev]
-run = "npm run dev"
-"#,
-        );
-        let task = manifest.tasks.get("dev").expect("task");
-        let resolved = resolve_task_execution_binding(&manifest, "dev", task).expect("resolve");
-
-        assert_eq!(
-            resolved,
-            Some(ResolvedTaskExecutionBinding::Workspace(Box::new(
-                ResolvedWorkspaceBinding {
-                    system: "dev".to_owned(),
-                    workspace: "app".to_owned(),
-                    working_dir: None,
-                    workspace_config: ManifestWorkspaceConfig {
-                        container: Some(ManifestWorkspaceContainerRef::Inline(
-                            ManifestInlineWorkspaceContainerConfig {
-                                image: Some("node:22".to_owned()),
-                                mount: Some("./:/workspace".to_owned()),
-                                extra: [(
-                                    "shell".to_owned(),
-                                    toml::Value::String("bash".to_owned())
-                                )]
-                                .into_iter()
-                                .collect(),
-                            }
-                        )),
-                        working_dir: None,
-                        mounts: vec![],
-                        user: None,
-                        home: None,
-                        isolation: vec![],
-                    },
-                    container: Some(ResolvedWorkspaceContainer::Inline(
-                        ResolvedInlineWorkspaceContainer {
-                            synthetic_name: "dev__app".to_owned(),
-                            image: Some("node:22".to_owned()),
-                            mount: Some("./:/workspace".to_owned()),
-                        }
-                    )),
-                }
-            )))
-        );
     }
 
     #[test]

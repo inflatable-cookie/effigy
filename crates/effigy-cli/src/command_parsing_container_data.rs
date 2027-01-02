@@ -19,7 +19,7 @@ where
     let mut args = args.into_iter();
     let Some(subcmd) = args.next() else {
         return Err(CliParseError::InvalidArguments(
-            "`effigy container data` requires a subcommand; use `list`, `export`, `dump`, `import`, `pull-production`, or `seed`".to_owned(),
+            "`effigy container data` requires a subcommand; use `list`, `export`, `dump`, `import` or `seed`".to_owned(),
         ));
     };
 
@@ -29,7 +29,9 @@ where
         "export" => parse_container_data_export(name, args),
         "dump" => parse_container_data_dump(name, args),
         "import" => parse_container_data_import(name, args),
-        "pull-production" => parse_container_data_pull_production(name, args),
+        "pull-production" => Err(CliParseError::InvalidArguments(
+            "`effigy container data pull-production` was removed. Use an ordinary task.".to_owned(),
+        )),
         "seed" => parse_container_data_seed(name, args),
         other => Err(unknown_argument(other)),
     }
@@ -162,34 +164,6 @@ where
         subcommand: ContainerSubcommand::Data {
             name,
             subcommand: ContainerDataSubcommand::Import { volume, path, yes },
-        },
-        repo_override: common.repo_override,
-        output_json: common.output_json,
-    }))
-}
-
-fn parse_container_data_pull_production<I>(
-    name: Option<String>,
-    args: I,
-) -> Result<Command, CliParseError>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut args = args.into_iter();
-    let mut common = CommonArgs::default();
-    let mut yes = false;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--yes" => yes = true,
-            other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
-        }
-    }
-
-    Ok(Command::Container(ContainerArgs {
-        subcommand: ContainerSubcommand::Data {
-            name,
-            subcommand: ContainerDataSubcommand::PullProduction { yes },
         },
         repo_override: common.repo_override,
         output_json: common.output_json,

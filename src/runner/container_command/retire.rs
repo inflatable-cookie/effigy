@@ -602,11 +602,19 @@ impl Inventory {
         let mut labelled = Vec::new();
         let mut unlabelled = Vec::new();
         let mut by_project = Vec::new();
+        let mut legacy_projects = BTreeSet::new();
         let mut volume_labels = BTreeMap::new();
         let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for profile in &profiles {
             for row in list_containers(&cwd, profile)? {
-                match row.owner_path() {
+                let legacy = row.retired_inline_checkout();
+                if let (Some(_), Some(project)) = (&legacy, &row.project) {
+                    legacy_projects.insert((profile.clone(), project.clone()));
+                }
+                match row
+                    .owner_path()
+                    .or_else(|| legacy.map(|path| path.display().to_string()))
+                {
                     Some(checkout) => {
                         if let Some(project) = &row.project {
                             owners
@@ -655,7 +663,9 @@ impl Inventory {
                     }
                     None => {
                         if let Some(project) = row.project.clone() {
-                            by_project.push((project, resource));
+                            if !legacy_projects.contains(&(profile.clone(), project.clone())) {
+                                by_project.push((project, resource));
+                            }
                         }
                     }
                 }

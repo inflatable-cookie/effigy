@@ -304,9 +304,9 @@ Inspect the resolved target without executing:
 effigy --plan cattle-grid/check
 ```
 
-The plan prints the `runtime` target (`host`, `container`, or
-`inline-container` with the container, primary service, and owning root), and
-`effigy --json <selector> --plan` reports it under `result.runtime`.
+The plan prints the `runtime` target. For a container target it includes the
+container, primary service, and owning root. `effigy --json <selector> --plan`
+reports it under `result.runtime`.
 
 Builtin test suites follow the same ownership rule. `effigy test` resolves
 each target catalog's declared runtime target with the same binding grammar:

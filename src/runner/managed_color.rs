@@ -70,17 +70,6 @@ fn relayed_color(
     }
 }
 
-pub(super) fn container_env(env: &BTreeMap<OsString, EnvValue>, ansi: bool) -> Vec<String> {
-    if should_apply(env, ansi) {
-        FORCED_COLOR
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
 /// `CLICOLOR=1` is how macOS and BSD say colour is welcome on a terminal, and
 /// Ghostty and cmux set it ambiently, so only an off value opts out here. A
 /// secret value cannot be read, so it keeps suppressing colour.
@@ -202,32 +191,6 @@ mod tests {
     }
 
     #[test]
-    fn container_color_env_assignments_require_an_ansi_front_without_opt_out() {
-        let expected = [
-            "CARGO_TERM_COLOR=always".to_owned(),
-            "CLICOLOR_FORCE=1".to_owned(),
-            "FORCE_COLOR=1".to_owned(),
-        ];
-        assert_eq!(container_env(&BTreeMap::new(), true), expected);
-        assert!(container_env(&BTreeMap::new(), false).is_empty());
-        for key in [
-            "NO_COLOR",
-            "CARGO_TERM_COLOR",
-            "CLICOLOR_FORCE",
-            "FORCE_COLOR",
-            "EFFIGY_COLOR",
-            "ANSI_COLORS_DISABLED",
-            "NODE_DISABLE_COLORS",
-            "CI",
-        ] {
-            let env = BTreeMap::from([(key.into(), EnvValue::Plain("1".into()))]);
-            assert!(container_env(&env, true).is_empty(), "{key}");
-        }
-        let term = BTreeMap::from([("TERM".into(), EnvValue::Plain("dumb".into()))]);
-        assert!(container_env(&term, true).is_empty());
-    }
-
-    #[test]
     fn relayed_helpers_ask_for_colour_only_on_a_colour_terminal_without_preferences() {
         let forced: Vec<(&str, &str)> = RELAYED_COLOR.to_vec();
         assert_eq!(relayed_color(&BTreeMap::new(), true), forced);
@@ -272,12 +235,6 @@ mod tests {
 
             let mut ambient = BTreeMap::new();
             ambient.insert("CLICOLOR".into(), EnvValue::Plain(value.into()));
-            let expected = [
-                "CARGO_TERM_COLOR=always".to_owned(),
-                "CLICOLOR_FORCE=1".to_owned(),
-                "FORCE_COLOR=1".to_owned(),
-            ];
-            assert_eq!(container_env(&ambient, true), expected, "{value}");
             assert_eq!(
                 relayed_color(&ambient, true),
                 RELAYED_COLOR.to_vec(),
@@ -293,7 +250,6 @@ mod tests {
             env.insert("CLICOLOR".into(), EnvValue::Plain(value.into()));
             apply(&mut env, true);
             assert_eq!(env.len(), 1, "{value}");
-            assert!(container_env(&env, true).is_empty(), "{value}");
             assert!(relayed_color(&env, true).is_empty(), "{value}");
         }
     }

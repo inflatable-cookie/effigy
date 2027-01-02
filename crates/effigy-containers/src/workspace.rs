@@ -48,10 +48,7 @@ pub fn resolve_operator_workspace_for_container(
     manifest: &effigy_manifest::TaskManifest,
     requested_container: Option<&str>,
 ) -> Result<Option<ManifestWorkspaceConfig>, ContainerPolicyError> {
-    use effigy_manifest::{
-        ManifestTask, ManifestWorkspaceContainerRef, ResolvedTaskExecutionBinding,
-        ResolvedWorkspaceContainer,
-    };
+    use effigy_manifest::{ManifestTask, ResolvedTaskExecutionBinding};
     let resolve = |task: &ManifestTask| {
         effigy_manifest::resolve_task_execution_binding_from_parts(
             None,
@@ -66,7 +63,7 @@ pub fn resolve_operator_workspace_for_container(
         Some(name) => name.to_owned(),
         None => match resolve(&ManifestTask::default())? {
             Some(ResolvedTaskExecutionBinding::Workspace(binding)) => match binding.container {
-                Some(ResolvedWorkspaceContainer::Named(name)) => name,
+                Some(name) => name,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -99,15 +96,14 @@ pub fn resolve_operator_workspace_for_container(
             let Some(ResolvedTaskExecutionBinding::Workspace(binding)) = resolve(&task)? else {
                 continue;
             };
-            if !matches!(binding.container.as_ref(), Some(ResolvedWorkspaceContainer::Named(name)) if name == &requested)
-            {
+            if !matches!(binding.container.as_ref(), Some(name) if name == &requested) {
                 continue;
             }
             let label = format!("{system_name}/{workspace}");
             let mut config = binding.workspace_config;
             // Omitted and explicit references to the same resolved container
             // have identical meaning; compare the remaining effective fields.
-            config.container = Some(ManifestWorkspaceContainerRef::Named(requested.clone()));
+            config.container = Some(requested.clone());
             if let Some((previous, existing)) = &selected {
                 if existing != &config {
                     return Err(ContainerPolicyError::TaskInvocation(format!(

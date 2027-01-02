@@ -36,7 +36,7 @@ case "$*" in
       printf 'daemon unreachable\n' >&2
       exit 1
     fi
-    awk -F'|' -v profile="${EFFIGY_TEST_RUNTIME_PROFILE:-}" 'NF && ($9 == profile) { print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 }' "$state/containers" 2>/dev/null
+    awk -F'|' -v profile="${EFFIGY_TEST_RUNTIME_PROFILE:-}" 'NF && ($9 == profile) { print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 "\t" $11 "\t" $12 "\t" $13 }' "$state/containers" 2>/dev/null
     ;;
   "ps --all"*|"ps -a"|"version"*|"info"*)
     if [ -f "$state/fail-ps" ]; then

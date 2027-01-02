@@ -126,7 +126,7 @@ run = "printf platform-checks"
 }
 
 #[test]
-fn effective_catalogs_include_inline_workspace_mount_directories() {
+fn effective_catalogs_include_declared_workspace_mount_directories() {
     let root = temp_workspace("catalog-workspace-mount-discovery");
     let external = create_workspace_dir(&root, "external");
     let platform_src = create_workspace_dir(&external, "platform");

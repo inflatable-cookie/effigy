@@ -431,10 +431,6 @@ pub struct OwnershipContext {
     pub(super) declared: BTreeSet<String>,
     pub(super) canonical: std::path::PathBuf,
     pub(super) scope_token: Option<String>,
-    /// The checkout's own staged Compose render, when this environment stages
-    /// one under the runtime profile's mount (effigy#715). A Compose container
-    /// started from it reports that directory as its project working directory.
-    pub(super) staged_render: Option<crate::artifact_source::StagePlan>,
 }
 
 impl OwnershipContext {
@@ -468,14 +464,10 @@ impl OwnershipContext {
                 command: "verify selected scope token".to_owned(),
                 error,
             })?;
-        let staged_render = crate::artifact_source::policy_stage(policy).map_err(|error| {
-            ContainerExecError::refused("resolve owned Compose render", error.to_string())
-        })?;
         Ok(Self {
             declared,
             canonical,
             scope_token,
-            staged_render,
         })
     }
 
@@ -523,12 +515,7 @@ impl OwnershipContext {
         };
         let own_render =
             scope.is_none() && immutable_render_checkout(&path) == Some(self.canonical.as_path());
-        path == self.canonical
-            || own_render
-            || self
-                .staged_render
-                .as_ref()
-                .is_some_and(|plan| plan.owns_staged_render_directory(&path))
+        path == self.canonical || own_render
     }
 
     /// Whether a container's Compose working directory and checkout label
@@ -794,7 +781,6 @@ mod immutable_render_ownership_tests {
             declared: BTreeSet::from(["app".to_owned()]),
             canonical: root.clone(),
             scope_token: None,
-            staged_render: None,
         };
         Fixture {
             _temp: temp,

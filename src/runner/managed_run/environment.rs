@@ -59,7 +59,6 @@ pub(in crate::runner) struct RouteCheck {
 #[derive(Debug, Clone)]
 pub(in crate::runner) struct EnvironmentPlan {
     pub(in crate::runner) name: String,
-    pub(in crate::runner) project_name: String,
     pub(in crate::runner) repo: PathBuf,
     pub(in crate::runner) binding: Binding,
     /// The shell command that brings the environment up and returns.
@@ -129,15 +128,7 @@ pub(in crate::runner) fn bring_up(
     // after the activation's attachment, so the reverse-order settle (K4)
     // stops the environment before it releases the attachment, which the
     // kernel releases only once nothing else of the run is open.
-    let up = if matches!(plan.binding, Binding::Inline { .. }) {
-        // The inline command invokes Compose directly. The named command
-        // invokes Effigy and measures Compose within the reconciler.
-        effigy_ui::steps::ContainerPhase::measure("compose_up", &plan.project_name, || {
-            run_up(run, plan, ansi_front, stop, progress)
-        })
-    } else {
-        run_up(run, plan, ansi_front, stop, progress)
-    };
+    let up = run_up(run, plan, ansi_front, stop, progress);
     let receipt = bring_up_receipt(&up);
     // The obligation is recorded after the up, so the reverse-order settle
     // (K4) stops the environment before it releases the attachment, which the
@@ -1457,11 +1448,8 @@ mod tests {
     fn plan(repo: std::path::PathBuf) -> EnvironmentPlan {
         EnvironmentPlan {
             name: "app".to_owned(),
-            project_name: "app".to_owned(),
             repo,
-            binding: Binding::Inline {
-                task: "dev".to_owned(),
-            },
+            binding: Binding::Named { selector: None },
             up: "true".to_owned(),
             up_env: Vec::new(),
             borrowed: false,

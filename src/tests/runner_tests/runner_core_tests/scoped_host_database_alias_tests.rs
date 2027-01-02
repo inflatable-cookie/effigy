@@ -1602,7 +1602,7 @@ fn a_container_task_keeps_the_canonical_alias_the_scope_network_answers() {
 }
 
 #[test]
-fn host_alias_allows_host_only_task_with_unrelated_staged_container_missing_colima_mount() {
+fn host_alias_allows_host_only_task_with_an_unrelated_colima_container() {
     with_private_gateway("host-alias-unrelated-staged-mount", || {
         let primary = primary_checkout("host-alias-unrelated-staged-mount");
         let checkout = linked_worktree(&primary, "worktree-one");
@@ -1641,7 +1641,6 @@ fn host_alias_allows_host_only_task_with_unrelated_staged_container_missing_coli
                  [containers.\"linux-release\"]\n\
                  driver = \"colima\"\n\
                  profile = \"effigy-release\"\n\
-                 workspace_source = \"staged\"\n\
                  project_name = \"effigy-artifact-builder-v1\"\n\
                  primary_service = \"builder\"\n\n\
                  [containers.\"linux-release\".services.builder]\n\
@@ -1653,10 +1652,11 @@ fn host_alias_allows_host_only_task_with_unrelated_staged_container_missing_coli
                 host_only_out.display(),
             ),
         )
-        .expect("manifest with staged container and host-only task");
+        .expect("manifest with Colima container and host-only task");
 
-        run_task(&checkout, "host-only", &[])
-            .expect("host-only task must run in linked worktree despite absent staged mount");
+        run_task(&checkout, "host-only", &[]).expect(
+            "host-only task must run in linked worktree with an unrelated Colima container",
+        );
         assert_eq!(
             fs::read_to_string(&host_only_out).expect("host-only output"),
             "ok"

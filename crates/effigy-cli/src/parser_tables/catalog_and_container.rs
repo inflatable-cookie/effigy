@@ -293,8 +293,6 @@ fn container_argv_parses() {
         ("container data dump --db-dump app=oci://ghcr.io/acme/uat-content:2026-05-07 --push --json", c(data(None, Data::Dump { db_dumps: vec![dump_in(Some("app"), "oci://ghcr.io/acme/uat-content:2026-05-07")], push: true }), None, true)),
         ("container web data import fixture-web-dev-db-data ./backup.tar.gz --json", imp(false, true)),
         ("container web data import fixture-web-dev-db-data ./backup.tar.gz --yes", imp(true, false)),
-        ("container web data pull-production --json", c(data(Some("web"), Data::PullProduction { yes: false }), None, true)),
-        ("container web data pull-production --yes", c(data(Some("web"), Data::PullProduction { yes: true }), None, false)),
         ("container data seed --db-seed ./latest.sql --json", c(data(None, Data::Seed { db_seeds: vec![seed_in(None, "./latest.sql")], no_prompt: false, yes: false }), None, true)),
         ("container data seed --db-seed cbs=./cbs.sql --db-seed cbs-mortcalc=./mortcalc.sql --no-prompt --yes", c(data(None, Data::Seed { db_seeds: vec![seed_in(Some("cbs"), "./cbs.sql"), seed_in(Some("cbs-mortcalc"), "./mortcalc.sql")], no_prompt: true, yes: true }), None, false)),
         ("container data seed --db-seed app=oci://ghcr.io/acme/private-data:uat", c(data(None, Data::Seed { db_seeds: vec![seed_in(Some("app"), "oci://ghcr.io/acme/private-data:uat")], no_prompt: false, yes: false }), None, false)),

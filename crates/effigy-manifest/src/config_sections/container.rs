@@ -31,9 +31,9 @@ pub struct ManifestSystemConfig {
     /// Named workspaces under this system.
     #[serde(default)]
     pub workspaces: BTreeMap<String, ManifestWorkspaceConfig>,
-    /// Default container environment or inline container definition for this system.
+    /// Default container environment name.
     #[serde(default)]
-    pub container: Option<ManifestWorkspaceContainerRef>,
+    pub container: Option<String>,
     /// Working directory inside the system container.
     #[serde(default)]
     pub working_dir: Option<String>,
@@ -54,9 +54,9 @@ pub struct ManifestSystemConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestWorkspaceConfig {
-    /// Container environment name or inline container definition for this workspace.
+    /// Container environment name for this workspace.
     #[serde(default)]
-    pub container: Option<ManifestWorkspaceContainerRef>,
+    pub container: Option<String>,
     /// Working directory inside the workspace container.
     #[serde(default)]
     pub working_dir: Option<String>,
@@ -408,26 +408,6 @@ impl ManifestWorkspaceConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, PartialEq, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum ManifestWorkspaceContainerRef {
-    Named(String),
-    Inline(ManifestInlineWorkspaceContainerConfig),
-}
-
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
-pub struct ManifestInlineWorkspaceContainerConfig {
-    /// Container image used by an inline workspace container.
-    #[serde(default)]
-    pub image: Option<String>,
-    /// Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.
-    #[serde(default)]
-    pub mount: Option<String>,
-    #[serde(flatten)]
-    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
-    pub extra: BTreeMap<String, toml::Value>,
-}
-
 /// One named container environment.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -458,13 +438,6 @@ pub struct ManifestContainerConfig {
     /// token. Contradicts `share_runtime_identity`.
     #[serde(default)]
     pub checkout_scoped_identity: bool,
-    /// Where this environment's `/workspace` source comes from. `checkout`, the
-    /// default, binds this checkout's own host path. `staged` binds the
-    /// checkout's staged source closure under the runtime profile's writable
-    /// host mount whenever that profile does not share the checkout's path, so
-    /// a builder the VM could not reach never compiles an empty directory.
-    #[serde(default)]
-    pub workspace_source: Option<String>,
     /// Borrow this environment's service data volumes from another
     /// environment: services present in both environments with the same
     /// catalog entry mount the target environment's named volumes, so the
@@ -499,7 +472,7 @@ pub struct ManifestContainerConfig {
     /// Host port publishing and bind mount configuration.
     #[serde(default)]
     pub host: Option<ManifestContainerHostConfig>,
-    /// Data service media and production pull configuration.
+    /// Data service media configuration.
     #[serde(default)]
     pub data: Option<ManifestContainerDataConfig>,
     /// Host-side processes that follow this container's lifecycle.
@@ -1032,9 +1005,6 @@ pub struct ManifestContainerDataConfig {
     /// Data media kinds this environment can seed or dump.
     #[serde(default)]
     pub media: Vec<String>,
-    /// Production source used to pull data into this environment.
-    #[serde(default)]
-    pub pull_production: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]

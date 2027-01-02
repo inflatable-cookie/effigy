@@ -8,7 +8,7 @@ use crate::runner::RunnerError;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_manifest::{
     resolve_task_execution_binding, ManifestTask, ManifestTaskRunIn, ResolvedTaskExecutionBinding,
-    ResolvedWorkspaceContainer, TaskManifest, TASK_MANIFEST_FILE,
+    TaskManifest, TASK_MANIFEST_FILE,
 };
 use std::path::{Path, PathBuf};
 /// The declared container-mode workspace (§8.1); hybrid mode has none.
@@ -88,8 +88,7 @@ fn has_host_only_workspace_tasks(manifest: &TaskManifest, container: &str) -> bo
         else {
             continue;
         };
-        if !matches!(binding.container, Some(ResolvedWorkspaceContainer::Named(name)) if name == container)
-        {
+        if !matches!(binding.container, Some(name) if name == container) {
             continue;
         }
         if task.mode.as_deref() != Some("tui") || !managed_workloads_are_host_only(task) {

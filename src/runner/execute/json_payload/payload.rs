@@ -15,14 +15,12 @@ pub(in crate::runner) enum PlannedRuntimeTarget {
         service: String,
         root: std::path::PathBuf,
     },
-    InlineContainer,
 }
 
 impl PlannedRuntimeTarget {
     pub(in crate::runner) fn to_json(&self) -> serde_json::Value {
         match self {
             Self::Host => json!({ "target": "host" }),
-            Self::InlineContainer => json!({ "target": "inline-container" }),
             Self::Container {
                 container,
                 service,
