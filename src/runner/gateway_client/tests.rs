@@ -1289,7 +1289,10 @@ fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_su
         |_| None,
     )
     .expect("verified withdrawal succeeds");
-    assert_eq!(outcome.live_status, super::LiveWithdrawalStatus::Withdrawn);
+    assert_eq!(
+        outcome.live_status,
+        effigy_runtime::write::GatewayLiveWithdrawalStatus::Withdrawn
+    );
     assert_eq!(outcome.withdrawn_live, vec!["orphan-live.test".to_owned()]);
     assert!(outcome.conflicts.is_empty());
     assert!(outcome.daemon_error.is_none());
@@ -1304,7 +1307,10 @@ fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_su
         |_| None,
     )
     .expect("second withdrawal succeeds");
-    assert_eq!(second.live_status, super::LiveWithdrawalStatus::NonePresent);
+    assert_eq!(
+        second.live_status,
+        effigy_runtime::write::GatewayLiveWithdrawalStatus::NonePresent
+    );
     assert!(second.withdrawn_live.is_empty());
     assert!(second.conflicts.is_empty());
 
@@ -1332,7 +1338,7 @@ fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_su
     .expect("withdrawal reports conflict outcome");
     assert_eq!(
         conflict.live_status,
-        super::LiveWithdrawalStatus::OwnerConflict
+        effigy_runtime::write::GatewayLiveWithdrawalStatus::OwnerConflict
     );
     assert_eq!(conflict.conflicts.len(), 1);
     assert!(
@@ -1364,7 +1370,7 @@ fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_su
         .expect("stale socket reports DaemonUnreachable");
         assert_eq!(
             stale.live_status,
-            super::LiveWithdrawalStatus::DaemonUnreachable
+            effigy_runtime::write::GatewayLiveWithdrawalStatus::DaemonUnreachable
         );
         assert!(
             stale.daemon_error.is_some(),
@@ -1385,7 +1391,7 @@ fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_su
     .expect("absent socket reports DaemonUnreachable cleanly");
     assert_eq!(
         absent.live_status,
-        super::LiveWithdrawalStatus::DaemonUnreachable
+        effigy_runtime::write::GatewayLiveWithdrawalStatus::DaemonUnreachable
     );
     assert!(
         absent.daemon_error.is_none(),

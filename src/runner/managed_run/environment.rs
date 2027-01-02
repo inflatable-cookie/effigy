@@ -1060,8 +1060,12 @@ fn probe_route_with_context(
                         _ => GuestPortState::Unavailable,
                     };
                     let host_holder = |port: u16| {
-                        effigy_containers::policy::ports::port_holder(port)
-                            .map(|holder| holder.is_runtime_managed())
+                        let listeners = effigy_containers::policy::ports::port_listeners(port);
+                        (!listeners.is_empty()).then(|| {
+                            listeners.iter().all(
+                                effigy_containers::policy::ports::PortHolder::is_runtime_managed,
+                            )
+                        })
                     };
                     classify_502_backend(route, target, &guest_probe, &host_holder)
                 }
@@ -2678,7 +2682,7 @@ mod tests {
     /// EOF, authoritative guest listener observation distinguishes:
     /// 1. An unopened guest (`NotListening`) -> `Unreachable`, allowing cold builds past 60s.
     /// 2. An open-and-resetting guest (`Listening`) -> `Unhealthy`, starting the 60s clock.
-    /// 3. Unavailable host inventory (`port_holder == None`) + unavailable guest probe ->
+    /// 3. Unavailable host inventory (no listener inventory) + unavailable guest probe ->
     ///    never turns unavailable inventory into `ConfirmedOpen`, allowing cold builds past 60s.
     #[test]
     fn runtime_forwarder_eof_distinguishes_open_and_unopened_guest_and_unavailable_inventory() {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use effigy_cli::TaskInvocation;
 use effigy_containers::{
-    colima::parse_colima_running,
+    colima::ColimaProfileState,
     compose::{resolve_compose_backend_for_repo, ComposeBackend},
     exec::{
         colima_advice_mode, colima_profile_recovery_advice,
@@ -38,7 +38,9 @@ use crate::runner::deferral;
 use crate::runner::error::RunnerError;
 #[cfg(not(test))]
 use crate::runner::exec_command::{capture_command_until, CommandCaptureError};
-use crate::runner::exec_command::{run_command_capture_until, run_compose_exec_plan_with_deadline};
+use crate::runner::exec_command::{
+    probe_colima_profile, run_command_capture_until, run_compose_exec_plan_with_deadline,
+};
 use crate::runner::execute::api;
 use crate::runner::workspace_command::permissions::{
     compose_backend_with_deadline, diagnose_workspace_ownership, WorkspaceOwnershipProbeStatus,
@@ -339,21 +341,24 @@ fn append_colima_profile_diagnostics(
     advice_mode: effigy_containers::exec::ColimaAdviceMode,
     diagnostics: &mut DoctorRuntimeDiagnostics,
 ) {
-    match colima_profile_running(profile, deadline) {
-        Ok(running) => {
-            let reachable = running && colima_ssh_reachable(profile, deadline);
-            let listed_running = !reachable && colima_list_reports_running(profile, deadline);
+    let probe = probe_colima_profile(Path::new("."), profile, || {
+        Some(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5)))
+    });
+    match probe {
+        Ok(state) => {
+            let reachable = state == ColimaProfileState::RunningReachable;
+            let unreachable = state == ColimaProfileState::RunningUnreachable;
             diagnostics.evidence.push(format!(
                 "colima-profile `{profile}`: {}",
                 if reachable {
                     "running"
-                } else if listed_running {
+                } else if unreachable {
                     "running but unreachable"
                 } else {
                     "stopped"
                 }
             ));
-            if listed_running {
+            if unreachable {
                 diagnostics.warnings.push(format!(
                     "Colima profile `{profile}` is running but unreachable, often after a host sleep or crash. {}",
                     colima_profile_recovery_advice(profile, advice_mode)
@@ -368,42 +373,6 @@ fn append_colima_profile_diagnostics(
             .warnings
             .push(format!("colima profile `{profile}` probe failed: {error}")),
     }
-}
-
-fn colima_list_reports_running(profile: &str, deadline: Option<Instant>) -> bool {
-    let args = [OsString::from("list"), OsString::from("--json")];
-    let deadline = Some(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5)));
-    let Ok(output) =
-        run_command_capture_until(Path::new("."), OsStr::new("colima"), &args, None, deadline)
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .any(|row| {
-            row.get("name").and_then(serde_json::Value::as_str) == Some(profile)
-                && row
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|status| status.eq_ignore_ascii_case("running"))
-        })
-}
-
-fn colima_ssh_reachable(profile: &str, deadline: Option<Instant>) -> bool {
-    let args = [
-        OsString::from("ssh"),
-        OsString::from("--profile"),
-        OsString::from(profile),
-        OsString::from("--"),
-        OsString::from("true"),
-    ];
-    let deadline = Some(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5)));
-    run_command_capture_until(Path::new("."), OsStr::new("colima"), &args, None, deadline)
-        .is_ok_and(|output| output.status.success())
 }
 
 fn append_managed_swap_warning(
@@ -722,20 +691,6 @@ fn docker_context_mismatch_warning(
     ))
 }
 
-fn colima_profile_running(profile: &str, deadline: Option<Instant>) -> Result<bool, DoctorError> {
-    let args = [
-        OsString::from("status"),
-        OsString::from("--profile"),
-        OsString::from(profile),
-    ];
-    let output =
-        run_command_capture_until(Path::new("."), OsStr::new("colima"), &args, None, deadline)
-            .map_err(|error| DoctorError::task_invocation(error.to_string()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(parse_colima_running(&stdout, &stderr))
-}
-
 fn docker_context_name() -> Result<Option<String>, DoctorError> {
     let output = match Command::new("docker").args(["context", "show"]).output() {
         Ok(value) => value,
@@ -779,8 +734,8 @@ mod tests {
 
     use super::{
         append_legacy_compose_env_diagnostics, append_workspace_ownership_diagnostics,
-        colima_list_reports_running, docker_context_mismatch_warning,
-        is_primary_service_running_with_deadline, workspace_ownership_finding,
+        docker_context_mismatch_warning, is_primary_service_running_with_deadline,
+        workspace_ownership_finding,
     };
     use crate::contract_test_support::{lock_test, EnvGuard};
     use crate::runner::scripted_doctor::{
@@ -1005,7 +960,6 @@ mod tests {
         );
         let _env = with_runtime_env(&bin);
 
-        assert!(colima_list_reports_running("fixture", None));
         for (mode, forbidden) in [
             (
                 effigy_containers::exec::ColimaAdviceMode::Automated,
@@ -1040,6 +994,43 @@ mod tests {
                     assert!(warning.contains("stops every container on that profile"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn doctor_names_a_healthy_and_a_stopped_profile_from_the_shared_probe() {
+        for (status, status_exit, ssh_exit, expected) in
+            [("Running", 0, 0, "running"), ("Stopped", 1, 255, "stopped")]
+        {
+            let (_temp, root) = fresh_root("profile-states");
+            let bin = install_fake_colima(
+                &root,
+                &format!("#!/bin/sh\ncase \"$1\" in\n  list) printf '%s\\n' '{{\"name\":\"fixture\",\"status\":\"{status}\"}}' ;;\n  status) exit {status_exit} ;;\n  ssh) exit {ssh_exit} ;;\n  *) exit 99 ;;\nesac\n"),
+            );
+            let _env = with_runtime_env(&bin);
+            let mut diagnostics = DoctorRuntimeDiagnostics::default();
+            super::append_colima_profile_diagnostics(
+                "fixture",
+                &root,
+                None,
+                effigy_containers::exec::ColimaAdviceMode::Automated,
+                &mut diagnostics,
+            );
+            assert!(
+                diagnostics
+                    .evidence
+                    .contains(&format!("colima-profile `fixture`: {expected}")),
+                "{status}: {:?}",
+                diagnostics.evidence
+            );
+            assert!(
+                !diagnostics
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("unreachable")),
+                "{status}: {:?}",
+                diagnostics.warnings
+            );
         }
     }
 

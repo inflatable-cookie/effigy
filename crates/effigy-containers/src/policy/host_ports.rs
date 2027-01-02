@@ -139,40 +139,45 @@ impl PortHolder {
     }
 }
 
-/// The process holding a listening `127.0.0.1:port`, for a collision message.
-/// Best effort: an unreadable or absent inventory yields `None` and the
-/// caller still reports the port.
-pub fn port_holder(port: u16) -> Option<PortHolder> {
-    let output = std::process::Command::new("lsof")
+/// Every process listening on TCP `port`, in the inventory's order. Best
+/// effort: an unreadable or absent inventory yields none, which a caller cannot
+/// tell from a free port.
+pub fn port_listeners(port: u16) -> Vec<PortHolder> {
+    let Ok(output) = std::process::Command::new("lsof")
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fcp"])
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !output.status.success() {
-        return None;
+        return Vec::new();
     }
     // `-Fcp` writes one `p<pid>` line then its `c<command>` line per process.
-    // The first listener is the holder a collision names.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut name = None;
+    let mut holders = Vec::new();
     let mut pid = None;
-    for line in text.lines() {
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(value) = line.strip_prefix('p') {
-            if name.is_some() {
-                break;
-            }
             pid = value.parse::<u32>().ok();
-        } else if let Some(value) = line.strip_prefix('c') {
-            name = Some(value.to_owned());
+        } else if let Some(name) = line.strip_prefix('c').filter(|name| !name.is_empty()) {
+            holders.push(PortHolder {
+                name: name.to_owned(),
+                pid,
+                command_line: pid.and_then(process_command_line),
+            });
         }
     }
-    let name = name?;
-    let command_line = pid.and_then(process_command_line);
-    Some(PortHolder {
-        name,
-        pid,
-        command_line,
-    })
+    holders
+}
+
+/// The first listener on `port` that the container runtime does not own.
+/// Compose reports its own bind failure for a runtime-owned listener, so that
+/// one never counts; any other listener does, even when a runtime listener
+/// answers first.
+pub fn non_runtime_port_holder(port: u16) -> Option<PortHolder> {
+    port_listeners(port)
+        .into_iter()
+        .find(|holder| !holder.is_runtime_managed())
 }
 
 /// The full command line of `pid`, when `ps` can still read it.
@@ -250,7 +255,7 @@ mod tests {
     fn a_held_loopback_port_names_its_holder() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
-        let holder = port_holder(port).expect("the inventory names the listener");
+        let holder = non_runtime_port_holder(port).expect("the inventory names the listener");
         assert_eq!(holder.pid, Some(std::process::id()), "{holder:?}");
         assert!(
             holder
