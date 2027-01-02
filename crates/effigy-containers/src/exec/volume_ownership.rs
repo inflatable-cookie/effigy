@@ -3793,7 +3793,11 @@ volumes:
                     panic!("{}: must admit, refused: {error}", case.why)
                 }
                 (Expected::Refuses(_), Ok(reported)) => {
-                    panic!("{}: must refuse, admitted: {reported:?}", case.why)
+                    panic!(
+                        "{}: must refuse, admitted {} volume(s)",
+                        case.why,
+                        reported.len()
+                    )
                 }
             }
             if case.no_create {
