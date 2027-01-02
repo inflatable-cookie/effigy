@@ -39,8 +39,8 @@ start = "dev"
   with a bounded diagnostic before reporting source test failures, naming the
   repo's own dependency task (the one `[bootstrap].setup` selects). Suites with
   an explicit `bun install` setup step handle their own hydration.
-- `effigy doctor --deep` reports the same gap as `health.task.bootstrap` with the
-  observed install root, lock root and missing declared dependencies, and names
+- `effigy doctor --deep` reports the same gap as `health.task.bootstrap` with
+  the manager, scope, `package.json` and checked `node_modules` path, and names
   the same repo-owned preparation (contract
   [047](047-bounded-doctor-contract.md)).
 - Effigy never edits a sibling dependency checkout to make an install succeed.

@@ -34,66 +34,29 @@ partial-report behavior. A deep run keeps no persistent scan state.
 
 ## Health precondition contract
 
-1. Before deep doctor runs a selected scope's `health` task, it checks that the
-   scope's declared JS dependency bootstrap is present. The check uses the
-   scope manifest's declared `[package_manager].js` and the manager's committed
-   lock evidence; it is never a universal `node_modules` rule. A scope is
-   bootstrapped only when its install contains every declared runtime,
-   development, and peer dependency (optional dependencies stay out because
-   their absence can be a valid platform outcome), which keeps running
-   `health` even when the scope has no lock of its own. An empty or partial
-   `node_modules` is not an install, because a missing declared package could
-   still resolve from an ancestor. A symlinked `node_modules` counts only when
-   its resolved target is a directory that stays inside the local install
-   boundary; a link to an ancestor checkout or to an in-boundary file is
-   treated as missing and cannot smuggle in a parent install.
-   Each declared package needs readable `package.json` metadata with a
-   nonempty package name. Both its resolved directory and metadata must stay
-   inside the authorized install boundary. Empty entries and package links
-   into a standalone child's parent are missing dependencies. No `index.js`
-   or runtime entry point is required: exports-only and type-only packages
-   are valid. Manager store links inside the local boundary remain valid;
-   verified workspace members may link into their workspace store, including
-   isolated layouts, without borrowing root-only dependency entries.
-2. When the scope has no valid local install, the required install root is the
-   nearest ancestor with the selected manager's lock file, bounded by the
-   scope's repository boundary and the workspace root. A lock outside those
-   boundaries never satisfies the scope, so a scope with its own repository
-   boundary cannot be satisfied by an ancestor lock or install.
-3. A scope whose `package.json` declares dependencies and that has no valid
-   local install emits a `health.task.bootstrap` error naming the repo's own
-   dependency task (the one `[bootstrap].setup` selects) and the missing
-   declared dependencies, and does not run that scope's `health` task. Bootstrap
-   has no installer of its own since v0.15 (Q-009). The reported reason is
-   `missing-local-lock` when no lock exists anywhere inside the scope's
-   repository boundary, including a standalone child repository with no child
-   lock.
-4. An ancestor lock or install only satisfies the scope when the ancestor
-   declares the scope as a JS workspace member in the manager-authoritative
-   source: `package.json` `workspaces` for Bun and npm, or
-   `pnpm-workspace.yaml` `packages` for pnpm. The two sources are never
-   unioned, so a pnpm exclusion cannot be re-included by a `package.json`
-   pattern. Membership patterns do not match paths nested below a declared
-   workspace package. An ancestor lock without verified workspace membership
-   is reported as a gap that names the foreign lock; doctor never treats it
-   as the scope's local install.
-5. Even a verified workspace member only shares the ancestor install when the
-   selected manager's checked-in layout hoists member dependencies.
-   - npm hoists by default; `.npmrc` `install-strategy = nested | shallow |
-     linked` keeps dependencies member-local.
-   - Bun uses the hoisted linker unless the effective linker is isolated: an
-     explicit `bunfig.toml` `[install] linker`, or a `configVersion = 1`
-     lockfile in a workspace, selects isolated. Under hoisting, a
-     self-contained member keeps its own install via its `package.json`
-     `installConfig.hoistingLimits = "workspaces"` or the root
-     `workspaces.selfContained` list of member paths or package names.
-   - pnpm's default isolated layout keeps each project's dependencies under
-     that project's own `node_modules` unless `.npmrc` sets
-     `node-linker=hoisted`.
-
-   A member whose layout requires a local install and has none is reported as
-   `missing-local-install` even when the workspace root is installed.
-6. A scope whose `package.json` declares no dependencies and a catalog without
+1. Before deep doctor runs a selected scope's `health` task, it checks one
+   rule: when the scope manifest declares a non-`direct`
+   `[package_manager].js` and its `package.json` has non-empty `dependencies`,
+   `devDependencies`, or `peerDependencies`, a `node_modules` directory in
+   the scope or any parent up to the root of the same git repository satisfies
+   the precondition. The repository root is the nearest ancestor containing a
+   `.git` entry, so a linked worktree or nested repository has its own root
+   and the search never rises above it. A `node_modules` that is a file, or a
+   link to a missing target, does not count.
+2. When no `node_modules` directory is found, the scope emits a
+   `health.task.bootstrap` error naming the repo's own dependency task (the
+   one `[bootstrap].setup` selects) and `effigy bootstrap --path <route>`, and
+   does not run that scope's `health` task. Bootstrap has no installer of its
+   own since v0.15 (Q-009). The finding keeps its name, severity, non-fixable
+   JSON shape and non-zero exit behaviour, with reason
+   `missing-local-install`.
+3. The guard does not copy package-manager resolution: it ignores lockfiles,
+   workspace membership, linker and install strategies, symlink targets,
+   package metadata, and partial or mismatched installs. Those cases run
+   `health` and surface the package manager's own error. The reasons
+   `missing-local-lock` and `ancestor-lock-without-workspace-membership` can no
+   longer appear.
+4. A scope whose `package.json` declares no dependencies and a catalog without
    a declared JS package manager keep running `health` unchanged.
 
 ## Budget contract
@@ -173,24 +136,15 @@ ignores them and does not delete them, so an operator may remove one by hand.
   all-catalog fan-out visits each declared scope once.
 - Deadline expiry during inventory and health produces partial evidence,
   non-zero exit, and no surviving child process.
-- A child scope with its own lock and no local `node_modules` reports the
-  missing bootstrap and never invokes its health sentinel; after a local
-  bootstrap install the same scope runs health. A standalone child repository
-  with its own git boundary, no child lock, no valid local install, and an
-  ancestor lock/install is reported as `missing-local-lock` and never runs
-  health; the same holds when the child's `node_modules` is a symlink into
-  that ancestor install or to an in-boundary file. A complete child-local
-  `node_modules` directory runs health even without a child lock, while an
-  empty or partial child install that leaves a declared package resolvable
-  only from an ancestor is reported as `missing-local-install` with the
-  missing dependency names. A hoisted
-  declared workspace member sharing an ancestor install still runs health,
-  while a self-contained Bun member, a Bun `configVersion = 1` isolated
-  member, a pnpm isolated member, and an npm
-  `install-strategy = nested | shallow | linked` member without their own
-  install are reported as `missing-local-install`. A scope whose ancestor lock
-  lacks verified membership, a non-JS catalog, and a dependency-free child are
-  each covered.
+- A fresh worktree with no install reports the missing bootstrap and never
+  invokes its health sentinel; after a local `node_modules` directory appears
+  the same scope runs health. A nested repository inside an installed parent,
+  even with a parent `node_modules`, is reported as a gap because the search
+  stops at its own repository root; an installed workspace member sharing a
+  parent `node_modules` within the same repository runs health. A
+  `node_modules` file or dangling link does not satisfy the guard, a
+  dependency-free project and a non-JS catalog keep running health, and a
+  scope-local install satisfies it.
 - Explain mode, structural `--fix`, text output, and JSON consumers retain
   their defined behavior.
 
