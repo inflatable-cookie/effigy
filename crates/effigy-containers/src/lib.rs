@@ -85,7 +85,6 @@ pub use runtime::dns::colima_profile_mount_inotify;
 /// observation the workspace channel can refuse on. It distinguishes a
 /// configured address from an absent profile, an unreadable one and a profile
 /// that configures none, instead of promoting the renderer's default.
-pub use runtime::dns::observed_runtime_gateway_address as runtime_gateway_observation;
 pub use runtime::retire::{
     unique_resources, FailedResource, GatewayRelease, KeptResource, OwnedResource, ResourceKind,
     RetireOutcome, WorktreeRetireOutcome,

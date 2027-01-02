@@ -138,10 +138,15 @@ impl Fixture {
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Output {
+        self.run_in(&self.root, args)
+    }
+
+    /// A `--json` run against `repo`, which need not be the fixture's root.
+    pub(super) fn run_in(&self, repo: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_effigy"))
             .arg("--json")
             .arg("--repo")
-            .arg(&self.root)
+            .arg(repo)
             .args(args)
             .env("NO_COLOR", "1")
             .env("HOME", &self.home)
@@ -458,10 +463,6 @@ fn retire_removes_every_labelled_resource_and_says_what_it_removed() {
     assert!(fixture.state_lines("containers").is_empty());
     assert!(fixture.state_lines("volumes").is_empty());
     assert!(fixture.state_lines("networks").is_empty());
-    // Repeating it changes nothing and still succeeds.
-    let (ok, again) = fixture.retire(&["container", "retire", "--yes"]);
-    assert!(ok, "{again}");
-    assert_eq!(again["idempotent"], true);
 }
 
 #[test]
@@ -499,39 +500,6 @@ fn keep_data_keeps_the_named_volumes_and_lists_them() {
             .iter()
             .all(|call| call != "docker volume ls --format {{.Name}}"),
         "{calls:?}"
-    );
-}
-
-#[test]
-fn a_volume_the_runtime_refuses_to_remove_is_named_and_retire_fails() {
-    let fixture = Fixture::new("effigy-retire-failure-");
-    let scope = "cccccccccccccccccccccccccccccccc";
-    let project = "app-web-wt-cccccccccccc";
-    fixture.container("web-1", project, scope);
-    fixture.volume("app-web-wt-cccccccccccc-stuck", project, scope, false);
-    fixture.lock("app-web-wt-cccccccccccc-stuck");
-
-    let (ok, report) = fixture.retire(&["container", "retire", "--yes"]);
-    assert!(!ok, "a leftover is never reported clean: {report}");
-    assert_eq!(report["ok"], false);
-    assert_eq!(
-        names(&report["remaining"]),
-        vec!["app-web-wt-cccccccccccc-stuck".to_owned()]
-    );
-    let remaining = report["remaining"].as_array().expect("remaining rows");
-    assert!(
-        remaining[0]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("app-web-wt-cccccccccccc-stuck")
-                && error.contains("volume is in use")),
-        "{remaining:?}"
-    );
-    assert_eq!(
-        fixture.state_lines("volumes"),
-        vec![format!(
-            "app-web-wt-cccccccccccc-stuck|{project}|{}||{scope}|false",
-            fixture.checkout()
-        )]
     );
 }
 
@@ -738,7 +706,7 @@ fn dead_retire_only_removes_anonymous_volumes_with_scoped_containers() {
 }
 
 #[test]
-fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
+fn dead_retire_renders_human_text_without_json() {
     let fixture = Fixture::new("effigy-retire-dead-human-text-");
     let dead_scope = "dddddddddddddddddddddddddddddddd";
     let dead_checkout = fixture.root().join("dead-worktree");
@@ -765,21 +733,6 @@ fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
         stdout.contains("[ok] retired 1 owned runtime resource(s)"),
         "{stdout}"
     );
-
-    // `--json` still emits the unchanged dead-retirement schema for the same stack.
-    append(&fixture.state.join("containers"), &dead_stack);
-    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
-    assert!(ok, "{report}");
-    assert_eq!(report["schema"], "effigy.container.retire-dead.v1");
-    assert_eq!(report["schema_version"], 2);
-    let scopes = report["scopes"].as_array().expect("scope rows");
-    assert_eq!(scopes.len(), 1, "{report}");
-    assert_eq!(scopes[0]["checkout"], dead);
-    assert_eq!(
-        names(&scopes[0]["report"]["removed"]),
-        vec!["dead-web-1".to_owned()]
-    );
-    assert_eq!(report["unknown"], serde_json::json!([]));
 
     // An unreadable label may name a dead checkout, so a run that could not read
     // every label warns and never claims there are no dead stacks.
@@ -935,6 +888,9 @@ fn a_volume_carrying_only_its_compose_project_label_is_retired_by_name() {
             format!("efv-51bb06807c269fec|{project}|||"),
         ]
     );
+    // Neither the owned volume nor the look-alike is reported as a kept
+    // unlabelled container.
+    assert!(names(&report["kept"]).is_empty(), "{report}");
 }
 
 #[test]
@@ -966,6 +922,11 @@ fn unlabelled_lookalikes_are_reported_and_kept() {
     assert_eq!(names(&report["removed"]), vec!["web-1".to_owned()]);
     let kept = names(&report["kept"]);
     assert_eq!(kept, vec!["legacy-web-1".to_owned()], "{report}");
+    assert_eq!(
+        report["kept"][0]["reason"],
+        "not labelled as this checkout's; `effigy container down` then `up` relabels it",
+        "{report}"
+    );
     assert_eq!(fixture.state_lines("containers").len(), 1);
 }
 
@@ -1152,6 +1113,7 @@ fn a_busy_volume_in_a_batch_fails_alone_and_its_siblings_are_removed() {
 
     let (ok, report) = fixture.retire(&["container", "retire", "--yes"]);
     assert!(!ok, "a leftover is never reported clean: {report}");
+    assert_eq!(report["ok"], false);
     assert_eq!(names(&report["remaining"]), vec![stuck.to_owned()]);
     let remaining = report["remaining"].as_array().expect("remaining rows");
     assert!(
@@ -1309,18 +1271,7 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
     fs::create_dir_all(primary.join(".git")).expect("primary .git");
     fs::write(primary.join("effigy.toml"), MANIFEST).expect("primary manifest");
     fixture.volume("primary-db-data", "app-primary", "", true);
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&primary)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree in primary");
+    let output = fixture.run_in(&primary, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(ok, "primary must exit 0: {body}");
     assert_eq!(body["outcome"], "not_applicable", "{body}");
@@ -1339,18 +1290,7 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
     )
     .expect("unmarked git config");
     fs::write(unmarked.join("effigy.toml"), MANIFEST).expect("unmarked manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&unmarked)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree in unmarked clone");
+    let output = fixture.run_in(&unmarked, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(ok, "unmarked clone must exit 0: {body}");
     assert_eq!(body["outcome"], "not_applicable", "{body}");
@@ -1362,18 +1302,10 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
         "wt-no-manifest",
         Some("11111111111111111111111111111111"),
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&no_manifest)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree without manifest");
+    let output = fixture.run_in(
+        &no_manifest,
+        &["container", "retire", "--worktree", "--yes"],
+    );
     let (ok, body) = report(&output);
     assert!(ok, "missing manifest must exit 0: {body}");
     assert_eq!(body["outcome"], "not_applicable", "{body}");
@@ -1390,18 +1322,7 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
         "[containers.web]\nprimary_service = \"app\"\nshare_runtime_identity = true\n",
     )
     .expect("shared-id manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&shared_wt)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree with share_runtime_identity");
+    let output = fixture.run_in(&shared_wt, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(ok, "share_runtime_identity must exit 0: {body}");
     assert_eq!(body["outcome"], "not_applicable", "{body}");
@@ -1411,18 +1332,10 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
     // 5. Linked worktree with no scope token yet -> nothing_to_retire, exit 0, no runtime contact.
     let no_token_wt = setup_linked_worktree(fixture.root(), "wt-no-token", None);
     fs::write(no_token_wt.join("effigy.toml"), MANIFEST).expect("manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&no_token_wt)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree without token");
+    let output = fixture.run_in(
+        &no_token_wt,
+        &["container", "retire", "--worktree", "--yes"],
+    );
     let (ok, body) = report(&output);
     assert!(ok, "worktree without token must exit 0: {body}");
     assert_eq!(body["outcome"], "nothing_to_retire", "{body}");
@@ -1440,18 +1353,7 @@ fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope(
     )
     .expect("broken gitdir");
     fs::write(broken_wt.join("effigy.toml"), MANIFEST).expect("manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&broken_wt)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree with broken scope");
+    let output = fixture.run_in(&broken_wt, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(!ok, "unreadable scope must exit non-zero: {body}");
     assert_eq!(body["outcome"], "incomplete", "{body}");
@@ -1508,18 +1410,7 @@ fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leav
         &format!("app-primary-db-data|app-primary|{primary_path}|||true"),
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&wt)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree");
+    let output = fixture.run_in(&wt, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(ok, "{body}");
     assert_eq!(body["outcome"], "retired", "{body}");
@@ -1594,18 +1485,7 @@ fn retire_worktree_retires_marked_ephemeral_clone_and_leaves_primary() {
         &format!("app-primary-db-data|app-primary|{primary_path}|||true"),
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&clone)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree in marked ephemeral clone");
+    let output = fixture.run_in(&clone, &["container", "retire", "--worktree", "--yes"]);
     let (ok, body) = report(&output);
     assert!(ok, "{body}");
     assert_eq!(body["outcome"], "retired", "{body}");

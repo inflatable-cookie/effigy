@@ -68,30 +68,6 @@ impl ContainerBackendDetection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerActivationRequest {
-    pub services: Vec<String>,
-    pub attach: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerShellRequest {
-    pub service: Option<String>,
-    pub command: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerExecRequest {
-    pub service: Option<String>,
-    pub command: Vec<String>,
-    pub workdir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerShutdownRequest {
-    pub remove_orphans: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerComposeInvocationPlan {
     pub backend_id: BackendId,
     pub repo_root: PathBuf,
