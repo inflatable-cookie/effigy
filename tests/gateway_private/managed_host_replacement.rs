@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,21 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
         .expect("sentinel PATH directory");
     let docker_log = fixture.path().join("docker-fixture.log");
     write_fake_docker(&docker_dir.join("docker"));
+    let refuse_process_listing = docker_dir.join("refuse-process-listing");
+    if proof == ManagedHostDependentProof::Replacement {
+        let ps = docker_dir.join("ps");
+        fs::write(
+            &ps,
+            r#"#!/bin/sh
+if [ "$*" = '-Ao pid=,ppid=,pgid=,stat=' ] && [ "$PPID" = "$(/bin/cat "${0%/*}/refuse-process-listing" 2>/dev/null)" ]; then
+    exit 1
+fi
+exec /bin/ps "$@"
+"#,
+        )
+        .expect("write fixture process table adapter");
+        fs::set_permissions(ps, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let home = fixture.path().join("home");
     private_directory(&home);
@@ -409,6 +425,13 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     let old_state = &app_states[0];
     let old_address = addresses[0];
     let state_dir = fixture.path().join("listener-control-0");
+    // The OS custody observation stays available, but a separate `ps` command
+    // cannot read the table during the replacement.
+    fs::write(
+        &refuse_process_listing,
+        old_dependent["supervisor_pid"].to_string(),
+    )
+    .expect("refuse a separate process listing by the dependent supervisor");
     fs::write(state_dir.join("restart"), "restart\n").expect("request real child restart");
     wait_for_path_exists(
         &state_dir.join("listener-paused"),
@@ -458,17 +481,6 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
         primary_body,
         deadline,
     );
-    let consumer_log = &prior_consumer_logs[0].0;
-    wait_for_file_contains(
-        consumer_log,
-        &format!(
-            "internal={} public=https://{} generation={}",
-            new_state["internal_url"].as_str().unwrap(),
-            primary_domain,
-            new_state["generation"].as_str().unwrap()
-        ),
-        Duration::from_secs(15),
-    );
     // This dependent witness establishes publication and ownership only;
     // the app's actual HTTPS serving witness is checked above.
     let dependent_successor = wait_for_listener_generation(
@@ -477,6 +489,17 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
         &format!("dependent.{primary_domain}"),
         old_dependent["generation"].as_str().unwrap(),
         Duration::from_secs(20),
+    );
+    fs::remove_file(refuse_process_listing).expect("restore the fixture process table adapter");
+    wait_for_file_contains(
+        &prior_consumer_logs[0].0,
+        &format!(
+            "internal={} public=https://{} generation={}",
+            new_state["internal_url"].as_str().unwrap(),
+            primary_domain,
+            new_state["generation"].as_str().unwrap()
+        ),
+        Duration::from_secs(15),
     );
     assert_ne!(
         dependent_successor["process"]["identity"]["pid"],

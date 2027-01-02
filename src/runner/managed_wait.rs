@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use effigy_core::managed_waits::{EntryPhase, EntryState};
 use effigy_kernel::ctx::{EffectClass, OpenReason, Placement};
-use effigy_kernel::gate::Wait;
+use effigy_kernel::gate::{Gate, GateState, Wait};
 use effigy_kernel::id::{CheckoutId, InvocationSpec, ResourceId, RunId, Scope, TaskId};
 use effigy_kernel::observe::Observed;
 use effigy_kernel::outcome::{Invocation, WorkloadOutcome};
@@ -446,7 +446,7 @@ impl WaitPublisher {
 
     #[cfg(test)]
     pub(in crate::runner) fn fixture(repo: &Path, environment: Option<&str>) -> Self {
-        let run = begin_run(repo, environment.unwrap_or("fixture"), true)
+        let run = begin_run(repo, environment.unwrap_or("fixture"), true, Wait::FailFast)
             .expect("fixture observation run");
         let mut publisher = Self::new(Arc::downgrade(&run), environment, None);
         publisher._fixture_owner = Some(run);
@@ -455,7 +455,8 @@ impl WaitPublisher {
 
     #[cfg(test)]
     pub(in crate::runner) fn fixture_child(repo: &Path, environment: &str, parent: RunId) -> Self {
-        let run = begin_run(repo, environment, false).expect("fixture activation run");
+        let run =
+            begin_run(repo, environment, false, Wait::FailFast).expect("fixture activation run");
         let mut publisher = Self::new(Arc::downgrade(&run), Some(environment), Some(parent));
         publisher._fixture_owner = Some(run);
         publisher
@@ -489,6 +490,7 @@ fn begin_run(
     repo: &Path,
     environment: &str,
     fixture: bool,
+    wait: Wait,
 ) -> Result<Arc<Mutex<Run<'static>>>, RunnerError> {
     let checkout = task_engine::checkout::mint(repo)?;
     let id = task_engine::fresh_run_id()?;
@@ -532,19 +534,33 @@ fn begin_run(
     })
     .map_err(|_| error("invalid activation recovery invocation"))?;
     let cx = task_engine::effect_context(OpenReason::Shell);
-    let cleanup = task_engine::cleanup_context(Duration::from_secs(10));
-    let run = Run::begin(
+    let root = task_engine::checkout_effects_root(repo)?;
+    if matches!(wait, Wait::Until(_))
+        && cx
+            .operation()
+            .child(Duration::from_secs(1))
+            .observe()
+            .is_ok_and(|observe| {
+                matches!(
+                    Gate::probe(&observe, root, &invocation.spec().owner),
+                    Observed::Verified(GateState::Held(_), _)
+                )
+            })
+    {
+        eprintln!("[host process] waiting for host activation of `{environment}` to settle");
+    }
+    let run = Run::begin_with_fresh_cleanup(
         &cx,
-        task_engine::checkout_effects_root(repo)?,
+        root,
         &invocation,
         BeginOpts {
             id,
-            wait: Wait::FailFast,
+            wait,
             acknowledge: Vec::new(),
             next,
             custody: None,
         },
-        &cleanup,
+        || Ok(task_engine::cleanup_context(Duration::from_secs(10))),
         &mut task_engine::TaskSettlement::default(),
     )
     .map_err(error)?;
@@ -576,7 +592,16 @@ impl ActivationWaits {
         environment: &str,
         parent: Option<RunId>,
     ) -> Result<Self, RunnerError> {
-        let run = begin_run(repo, environment, false)?;
+        Self::begin_with_wait(repo, environment, parent, Wait::FailFast)
+    }
+
+    fn begin_with_wait(
+        repo: &Path,
+        environment: &str,
+        parent: Option<RunId>,
+        wait: Wait,
+    ) -> Result<Self, RunnerError> {
+        let run = begin_run(repo, environment, false, wait)?;
         let publisher = WaitPublisher::new(Arc::downgrade(&run), Some(environment), parent);
         Ok(Self {
             run: Some(run),
@@ -697,9 +722,10 @@ pub(in crate::runner) fn with_activation_waits<T>(
     repo: &Path,
     environment: &str,
     parent: Option<RunId>,
+    wait: Wait,
     work: impl FnOnce(WaitPublisher) -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
-    let mut activation = ActivationWaits::begin(repo, environment, parent)?;
+    let mut activation = ActivationWaits::begin_with_wait(repo, environment, parent, wait)?;
     let result = work(activation.publisher().clone());
     activation.finish(result.is_ok())?;
     result
