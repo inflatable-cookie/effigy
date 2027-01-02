@@ -8,9 +8,6 @@ use std::time::Duration;
 use super::support::{
     run_cli_command, run_json_cli_command, run_json_task_success, temp_workspace,
 };
-use crate::deploy_fixture_support::{
-    setup_workspace_app_path_bundle, write_test_deploy_export_provider,
-};
 
 fn write_numbered_lines(path: &Path, prefix: &str, line_count: usize) {
     let body = (0..line_count)
@@ -55,12 +52,6 @@ fn run_scan_command(root: &Path, scan: &str, args: &[&str]) -> Value {
         .expect("run effigy");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     serde_json::from_str(&stdout).expect("json parse")
-}
-
-fn deploy_provider_source(provider: &str) -> String {
-    format!(
-        "[deploy.providers.{provider}]\nsource = {{ type = \"path\", dir = \"providers/{provider}\" }}\n"
-    )
 }
 
 fn assert_scan_success(parsed: &Value, schema: &str, scan: &str) {

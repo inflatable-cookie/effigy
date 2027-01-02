@@ -3,12 +3,12 @@ pub(super) use effigy_cli::help::ui::{render_help, render_help_group_with_deferr
 pub(super) use effigy_cli::{
     apply_global_json_flag, command_requests_json, parse_command, strip_global_json_flag,
     BootstrapArgs, Command, ContainerArgs, ContainerSubcommand, ContractsArgs,
-    ContractsSelectionPrintMode, ContractsSubcommand, DeferArgs, DeployArgs, DeploySubcommand,
-    DepsArgs, DepsManager, DepsSubcommand, DocsArgs, DocsBlockRequirement, DocsSubcommand,
-    DoctorArgs, ExecArgs, GatewayArgs, GatewayPrivateArgs, GatewaySubcommand, HelpGroup, HelpTopic,
-    InternalGatewayArgs, ReleaseArgs, ReleaseSubcommand, RhaiArgs, RhaiSubcommand, ServiceArgs,
-    ServiceSubcommand, SkillArgs, SkillStdioMode, SkillSubcommand, StateArgs, StateSubcommand,
-    TaskInvocation, TasksArgs, TasksQaCommand, UninstallArgs, WorkspaceArgs,
+    ContractsSelectionPrintMode, ContractsSubcommand, DeferArgs, DepsArgs, DepsManager,
+    DepsSubcommand, DocsArgs, DocsBlockRequirement, DocsSubcommand, DoctorArgs, ExecArgs,
+    GatewayArgs, GatewayPrivateArgs, GatewaySubcommand, HelpGroup, HelpTopic, InternalGatewayArgs,
+    ReleaseArgs, ReleaseSubcommand, RhaiArgs, RhaiSubcommand, ServiceArgs, ServiceSubcommand,
+    SkillArgs, SkillStdioMode, SkillSubcommand, StateArgs, StateSubcommand, TaskInvocation,
+    TasksArgs, TasksQaCommand, UninstallArgs, WorkspaceArgs,
 };
 pub(super) use effigy_ui::PlainRenderer;
 pub(super) use std::path::PathBuf;

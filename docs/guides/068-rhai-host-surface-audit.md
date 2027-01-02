@@ -65,7 +65,7 @@ Policy:
 | Scan | `scan::god_files`, `scan::duplicate_blocks` | Exposed; the v0.15 scanner cut removed the other five `scan::` functions |
 | Cache | `cache::inspect`, `cache::invalidate` | Exposed |
 | Contracts | `contracts::check_json` (including `validate_selection`) | Exposed |
-| Deploy | `deploy::model`, `deploy::emit`, `deploy::plan`, `deploy::apply`, `deploy::status`, `deploy::history`, `deploy::redeploy`, `deploy::provider_context`, `deploy::provider_context_path`, `deploy::provider_report_path`, `deploy::provider_report` | Exposed; apply/redeploy refuse in v0.15 |
+| Deploy | `deploy::*` | Removed with `effigy deploy` (Q-003) |
 | Changelog | `changelog::validate`, `changelog::extract` | Exposed |
 | Test | `test::plan` | Exposed |
 | Unlock | `unlock::scopes` | Exposed |
@@ -214,22 +214,8 @@ let result = state::artifact_capture(
 if !result["ok"] { throw("publish failed"); }
 ```
 
-### Deploy inspection
-
-```rhai
-let plan = deploy::plan(#{ env: "uat", write_report: true });
-if !plan["ok"] { throw("deploy plan failed"); }
-```
-
-`deploy::apply` and `deploy::redeploy` remain exposed for compatibility but
-refuse as not yet supported in v0.15, including with `yes: true`. They return
-the same `not_supported` failure as the CLI and cannot execute a deployment.
-Model/export remain supported. Full execution design is in Queue's deploy lane
-(Q-003); see [guide 074](074-deployment-guide.md).
-
 For fuller task-shape guidance, use
-[`061-rhai-script-steps-guide.md`](061-rhai-script-steps-guide.md) and
-[`074-deployment-guide.md`](074-deployment-guide.md).
+[`061-rhai-script-steps-guide.md`](061-rhai-script-steps-guide.md).
 
 ## Runtime and Execution Surface
 

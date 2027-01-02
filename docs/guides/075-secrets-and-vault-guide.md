@@ -516,12 +516,6 @@ Rules:
 - Known values are redacted from Rhai errors and host output maps
 - Never build shell commands that embed secrets; use structured helpers
 
-## Use In Deploy Hooks
-
-Deploy provider packages and `after_deploy` hooks receive
-`targets = ["deploy"]` secrets through their process environment or Rhai context
-automatically.
-
 ## Safety
 
 - Values are never printed in JSON or text output
@@ -559,6 +553,4 @@ Migration path:
   for non-secret configuration
 - [`061-rhai-script-steps-guide.md`](061-rhai-script-steps-guide.md) — secret
   access from Rhai scripts
-- [`074-deployment-guide.md`](074-deployment-guide.md) — deploy secret targets
-  and hooks
 - [`../contracts/032-secret-and-local-config-management-contract.md`](../knowledge/contracts/032-secret-and-local-config-management-contract.md) — full contract

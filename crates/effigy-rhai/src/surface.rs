@@ -19,7 +19,6 @@ pub const MODULE_STATE: &str = "state";
 pub const MODULE_CONTAINER: &str = "container";
 pub const MODULE_SCAN: &str = "scan";
 pub const MODULE_DOCS: &str = "docs";
-pub const MODULE_DEPLOY: &str = "deploy";
 pub const MODULE_CHANGELOG: &str = "changelog";
 pub const MODULE_GATEWAY: &str = "gateway";
 pub const MODULE_BUNDLE: &str = "bundle";
@@ -57,7 +56,6 @@ pub const MODULE_NAMES: &[&str] = &[
     MODULE_CONTAINER,
     MODULE_SCAN,
     MODULE_DOCS,
-    MODULE_DEPLOY,
     MODULE_CHANGELOG,
     MODULE_GATEWAY,
     MODULE_BUNDLE,
@@ -122,13 +120,6 @@ pub const FEATURE_DOCTOR_RUN: &str = "doctor.run";
 pub const FEATURE_SCAN_GOD_FILES: &str = "scan.god_files";
 pub const FEATURE_SCAN_DUPLICATE_BLOCKS: &str = "scan.duplicate_blocks";
 pub const FEATURE_CONTRACTS_CHECK_JSON: &str = "contracts.check_json";
-pub const FEATURE_DEPLOY_MODEL: &str = "deploy.model";
-pub const FEATURE_DEPLOY_EMIT: &str = "deploy.emit";
-pub const FEATURE_DEPLOY_PLAN: &str = "deploy.plan";
-pub const FEATURE_DEPLOY_APPLY: &str = "deploy.apply";
-pub const FEATURE_DEPLOY_STATUS: &str = "deploy.status";
-pub const FEATURE_DEPLOY_HISTORY: &str = "deploy.history";
-pub const FEATURE_DEPLOY_REDEPLOY: &str = "deploy.redeploy";
 pub const FEATURE_CHANGELOG_VALIDATE: &str = "changelog.validate";
 pub const FEATURE_CHANGELOG_EXTRACT: &str = "changelog.extract";
 pub const FEATURE_TEST_PLAN: &str = "test.plan";
@@ -182,13 +173,6 @@ pub const FEATURE_NAMES: &[&str] = &[
     FEATURE_SCAN_GOD_FILES,
     FEATURE_SCAN_DUPLICATE_BLOCKS,
     FEATURE_CONTRACTS_CHECK_JSON,
-    FEATURE_DEPLOY_MODEL,
-    FEATURE_DEPLOY_EMIT,
-    FEATURE_DEPLOY_PLAN,
-    FEATURE_DEPLOY_APPLY,
-    FEATURE_DEPLOY_STATUS,
-    FEATURE_DEPLOY_HISTORY,
-    FEATURE_DEPLOY_REDEPLOY,
     FEATURE_CHANGELOG_VALIDATE,
     FEATURE_CHANGELOG_EXTRACT,
     FEATURE_TEST_PLAN,
@@ -281,13 +265,6 @@ pub const FEATURE_DESCRIPTORS: &[RhaiFeatureDescriptor] = &[
     runner_feature(FEATURE_SCAN_GOD_FILES),
     runner_feature(FEATURE_SCAN_DUPLICATE_BLOCKS),
     runner_feature(FEATURE_CONTRACTS_CHECK_JSON),
-    runner_feature(FEATURE_DEPLOY_MODEL),
-    runner_feature(FEATURE_DEPLOY_EMIT),
-    runner_feature(FEATURE_DEPLOY_PLAN),
-    runner_feature(FEATURE_DEPLOY_APPLY),
-    runner_feature(FEATURE_DEPLOY_STATUS),
-    runner_feature(FEATURE_DEPLOY_HISTORY),
-    runner_feature(FEATURE_DEPLOY_REDEPLOY),
     runner_feature(FEATURE_CHANGELOG_VALIDATE),
     runner_feature(FEATURE_CHANGELOG_EXTRACT),
     runner_feature(FEATURE_TEST_PLAN),
@@ -1032,34 +1009,6 @@ const EXTRA_SURFACE_FUNCTIONS: &[RhaiSurfaceFunction] = &[
         signature: "state::artifact_capture(source, destination[, options])",
         description: "Stage and optionally push one local data artifact to an explicit `oci://` destination.",
         safety: "network-local-mutation",
-    },
-    RhaiSurfaceFunction {
-        module: MODULE_DEPLOY,
-        name: "provider_context",
-        signature: "deploy::provider_context()",
-        description: "Return active deploy provider script context.",
-        safety: "read-only",
-    },
-    RhaiSurfaceFunction {
-        module: MODULE_DEPLOY,
-        name: "provider_context_path",
-        signature: "deploy::provider_context_path()",
-        description: "Return active deploy provider context path.",
-        safety: "read-only",
-    },
-    RhaiSurfaceFunction {
-        module: MODULE_DEPLOY,
-        name: "provider_report_path",
-        signature: "deploy::provider_report_path()",
-        description: "Return active deploy provider report path.",
-        safety: "read-only",
-    },
-    RhaiSurfaceFunction {
-        module: MODULE_DEPLOY,
-        name: "provider_report",
-        signature: "deploy::provider_report(report)",
-        description: "Write a deploy provider report.",
-        safety: "local-mutation",
     },
     RhaiSurfaceFunction {
         module: MODULE_SECRETS,

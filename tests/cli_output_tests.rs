@@ -12,8 +12,6 @@ mod container_hosts_guest_tests;
 mod container_migrate_tests;
 #[path = "cli_output_tests/core_output_tests.rs"]
 mod core_output_tests;
-#[path = "shared/deploy_fixture_support.rs"]
-mod deploy_fixture_support;
 #[cfg(unix)]
 #[path = "cli_output_tests/down_project_tests.rs"]
 mod down_project_tests;

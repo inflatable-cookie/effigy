@@ -33,9 +33,9 @@ see, for each project, which backend it runs on and why.
 - **A Compose replacement.** Effigy is probably not one, but it has to
   understand Compose. The boundary is open: see Q-004 in
   [questions](questions.md).
-- **Production deployment.** Whether Effigy owns it is open: see Q-003 in
-  [questions](questions.md). Tom would like Effigy to be a cohesive end-to-end
-  development tool, but this needs thinking through first.
+- **Production deployment.** Out of scope (Tom, 2027-01-01; see Q-003 in
+  [questions](questions.md)). Deployment belongs in each project's own scripts,
+  which a project can wire under `[tasks.deploy]` or any other task selector.
 
 ## Command Surface
 

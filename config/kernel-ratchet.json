@@ -65,7 +65,7 @@
     "crates/effigy-contracts/src/lib.rs": {
       "std.process.Command.new": 5,
       "std.process.Command.output": 5,
-      "std::fs::write": 13
+      "std::fs::write": 14
     },
     "crates/effigy-core/src/build_info.rs": {
       "std.process.Command.new": 3,
@@ -84,18 +84,6 @@
       "std.process.Command.new": 1,
       "std.process.Command.output": 1,
       "std::fs::remove_file": 1
-    },
-    "crates/effigy-deploy/src/code_ref.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
-    },
-    "crates/effigy-deploy/src/provider/phase.rs": {
-      "std::env::remove_var": 1,
-      "std::env::set_var": 2,
-      "std::fs::write": 1
-    },
-    "crates/effigy-deploy/src/report.rs": {
-      "std::fs::write": 1
     },
     "crates/effigy-deps/src/bun_apply.rs": {
       "std::fs::remove_file": 2,
@@ -1083,12 +1071,6 @@
       "std.process.Command.new": 1,
       "std.process.Command.status": 1,
       "std::fs::write": 13
-    },
-    "src/tests/runner_tests/runner_core_tests/deploy_tests.rs": {
-      "std.process.Command.new": 2,
-      "std.process.Command.output": 1,
-      "std.process.Command.status": 1,
-      "std::fs::write": 28
     },
     "src/tests/runner_tests/runner_core_tests/direct_task_dispatch_tests.rs": {
       "std::fs::write": 2

@@ -2625,4 +2625,97 @@ domains = ["api.acme.test"]
             "compose infrastructure service route has no managed exec owner"
         );
     }
+
+    #[test]
+    fn managed_readiness_route_checks_loads_acowtancy_deploy_fixture() {
+        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/deploy/acowtancy-deploy.toml");
+        let fixture_toml =
+            std::fs::read_to_string(&fixture_path).expect("read acowtancy-deploy.toml");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        std::fs::create_dir_all(repo.join("infra")).expect("mkdir infra");
+        std::fs::write(repo.join("infra/deploy.toml"), fixture_toml).expect("write deploy.toml");
+        std::fs::write(
+            repo.join("effigy.toml"),
+            r#"
+[manifest]
+include = ["infra/deploy.toml"]
+
+[deploy.model]
+[[deploy.model.services]]
+name = "front"
+source_root = "app-front"
+domains = ["acowtancy.test"]
+
+[[deploy.model.services]]
+name = "api"
+source_root = "app-api"
+domains = ["api.acowtancy.test"]
+"#,
+        )
+        .expect("write root manifest");
+
+        let manifest = effigy_manifest::load_task_manifest(&repo.join("effigy.toml"))
+            .expect("manifest with acowtancy-deploy.toml must still load");
+        let deploy = manifest
+            .deploy
+            .as_ref()
+            .expect("manifest.deploy must be preserved");
+        assert!(
+            deploy.get("uat").is_some() && deploy.get("production").is_some(),
+            "included acowtancy deploy environments must be retained"
+        );
+
+        let mut policy = test_policy();
+        policy.primary_service = "workspace".to_owned();
+        policy.dns_routes = vec![
+            EffectiveDnsRoute {
+                domain: "acowtancy.test".to_owned(),
+                declared_domain: "acowtancy.test".to_owned(),
+                tls: true,
+                port: Some(5173),
+                service: Some("workspace".to_owned()),
+                target_host: None,
+            },
+            EffectiveDnsRoute {
+                domain: "api.acowtancy.test".to_owned(),
+                declared_domain: "api.acowtancy.test".to_owned(),
+                tls: true,
+                port: Some(3000),
+                service: Some("workspace".to_owned()),
+                target_host: None,
+            },
+        ];
+
+        let mut front = process("front", ManagedProcessRole::Standard);
+        front.cwd = repo.join("app-front");
+        let mut api = process("api", ManagedProcessRole::Standard);
+        api.cwd = repo.join("app-api");
+        api.delivered_env
+            .insert("PORT".to_owned(), "3000".to_owned());
+
+        let plan = effigy_managed::ManagedTaskPlan {
+            mode: "tui".to_owned(),
+            profile: "default".to_owned(),
+            processes: vec![front, api],
+            owns_environment: true,
+            tab_order: Vec::new(),
+            fail_on_non_zero: true,
+            passthrough: Vec::new(),
+            gateway_auto_start: true,
+            readiness: effigy_managed::ManagedTaskReadiness {
+                health_wait: true,
+                ..Default::default()
+            },
+        };
+
+        let checks = super::managed_readiness_route_checks(repo, &policy, &plan, Some(deploy));
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].url, "https://acowtancy.test");
+        assert_eq!(checks[0].owner_workloads, vec!["front".to_owned()]);
+        assert_eq!(checks[1].url, "https://api.acowtancy.test");
+        assert_eq!(checks[1].owner_workloads, vec!["api".to_owned()]);
+    }
 }

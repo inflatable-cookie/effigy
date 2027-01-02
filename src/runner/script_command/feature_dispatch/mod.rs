@@ -11,7 +11,6 @@ use serde_json::Value;
 use crate::runner::error::RunnerError;
 
 mod container;
-mod deploy;
 mod docs;
 mod inspect;
 mod state;
@@ -39,9 +38,6 @@ pub(super) fn run_rhai_feature(
     if docs::handles(feature) {
         return docs::dispatch(repo_root, feature, options);
     }
-    if deploy::handles(feature) {
-        return deploy::dispatch(repo_root, feature, options);
-    }
     if surface::handles(feature) {
         return surface::dispatch(repo_root, feature, options);
     }
@@ -54,7 +50,6 @@ pub(super) fn is_runner_dispatch_feature(feature: &str) -> bool {
         || state::handles(feature)
         || container::handles(feature)
         || docs::handles(feature)
-        || deploy::handles(feature)
         || surface::handles(feature)
 }
 

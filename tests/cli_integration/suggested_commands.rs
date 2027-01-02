@@ -36,7 +36,8 @@ const NOT_A_COMMAND_FORM: &[(&str, &str)] = &[
 ///
 /// A message that spells one is naming the refusal, so it never suggests it.
 const RETIRED_TOP_LEVEL_WORDS: &[&str] = &[
-    "watch", "catalog", "demo", "graph", "artifact", "artefact", "drafts", "draft", "system",
+    "watch", "catalog", "demo", "deploy", "graph", "artifact", "artefact", "drafts", "draft",
+    "system",
 ];
 
 /// Sentences that talk *about* a command instead of pointing at it.

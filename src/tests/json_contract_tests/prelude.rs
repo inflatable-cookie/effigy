@@ -25,9 +25,6 @@ pub(crate) mod harness {
     pub(crate) use crate::contract_test_support::{
         lock_test, parse_json, temp_workspace, with_cwd, write_manifest,
     };
-    pub(crate) use crate::deploy_fixture_support::{
-        setup_workspace_app_path_bundle, write_test_deploy_export_provider,
-    };
 }
 
 pub(crate) mod execution {

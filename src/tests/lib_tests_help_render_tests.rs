@@ -9,7 +9,7 @@ fn render_help_writes_structured_sections() {
     assert!(rendered.contains("effigy help"));
     assert!(rendered.contains("effigy version"));
     assert!(rendered.contains("effigy exec"));
-    assert!(rendered.contains("effigy deploy"));
+    assert!(!rendered.contains("effigy deploy"));
     assert!(rendered.contains("effigy deps"));
     assert!(!rendered.contains("effigy graph"));
     assert!(rendered.contains("effigy gateway"));

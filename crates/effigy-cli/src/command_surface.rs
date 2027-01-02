@@ -59,7 +59,7 @@ impl HelpGroup {
             }
             HelpGroup::Repo => "Understand the repository and its documentation",
             HelpGroup::Deliver => {
-                "Stage artifacts and state, then deploy, release, and bootstrap repositories"
+                "Stage artifacts and state, then release and bootstrap repositories"
             }
             HelpGroup::Extend => "Extend Effigy with external skills and Rhai scripting",
             HelpGroup::Admin => "Configure Effigy and manage machine-local state",
@@ -232,13 +232,6 @@ pub const GENERAL_HELP_ENTRIES: &[GeneralHelpEntry] = &[
         description: "Inspect, stage, or capture data artifacts",
         deferred_builtin: None,
         help_argument: Some("state"),
-    },
-    GeneralHelpEntry {
-        group: HelpGroup::Deliver,
-        command: "effigy deploy",
-        description: "Inspect the provider-neutral production deployment model derived from the effective manifest",
-        deferred_builtin: Some("deploy"),
-        help_argument: Some("deploy"),
     },
     GeneralHelpEntry {
         group: HelpGroup::Deliver,

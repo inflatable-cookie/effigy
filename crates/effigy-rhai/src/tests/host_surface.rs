@@ -45,18 +45,6 @@ fn execute_rhai_script_exposes_task_effigy_and_container_helpers() {
             if docs["feature"] != "docs.check_links" { throw("docs"); }
             let bundle = bundle::inspect();
             if bundle["feature"] != "bundle.inspect" { throw("bundle"); }
-            let deploy = deploy::emit(#{ provider: "render", path: "tmp/render", plan: true });
-            if deploy["feature"] != "deploy.emit" || deploy["options"]["provider"] != "render" { throw("deploy emit"); }
-            let deploy_plan = deploy::plan(#{ env: "uat", write_report: true });
-            if deploy_plan["feature"] != "deploy.plan" || deploy_plan["options"]["write_report"] != true { throw("deploy plan"); }
-            let deploy_apply = deploy::apply(#{ env: "uat", yes: true });
-            if deploy_apply["feature"] != "deploy.apply" || deploy_apply["options"]["yes"] != true { throw("deploy apply"); }
-            let deploy_status = deploy::status(#{ env: "uat" });
-            if deploy_status["feature"] != "deploy.status" || deploy_status["options"]["env"] != "uat" { throw("deploy status"); }
-            let deploy_history = deploy::history(#{ env: "production", limit: 5 });
-            if deploy_history["feature"] != "deploy.history" || deploy_history["options"]["limit"] != 5 { throw("deploy history"); }
-            let deploy_redeploy = deploy::redeploy(#{ env: "production", deployment: "dep-123", yes: true });
-            if deploy_redeploy["feature"] != "deploy.redeploy" || deploy_redeploy["options"]["deployment"] != "dep-123" { throw("deploy redeploy"); }
             let gateway = gateway::status();
             if gateway["feature"] != "gateway.status" { throw("gateway"); }
             let scan = scan::god_files(#{ threshold: 900 });

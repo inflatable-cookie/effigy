@@ -2519,7 +2519,7 @@
     },
     "deploy": {
       "additionalProperties": true,
-      "description": "Raw deployment transaction config keyed by environment.\n\nThis intentionally remains a raw TOML value in the manifest crate so\nthe runner can evolve `[deploy.<env>]` without forcing every manifest\nconsumer to depend on deployment transaction semantics.",
+      "description": "Raw `[deploy...]` tables retained for compatibility; `[deploy.model]` is read only for dev route ownership.\n\nThe built-in `effigy deploy` commands were removed (Q-003), but existing\nmanifests and bundles still declare `[deploy.model]` and `[deploy.*]`\ntables. Only `[deploy.model]` is read at runtime, to resolve managed dev\nroute ownership.",
       "type": "object"
     },
     "distribution": {

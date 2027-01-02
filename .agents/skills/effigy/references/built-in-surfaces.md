@@ -57,12 +57,11 @@ context`; use `docs/README.md` as the docs index and `rg` for exact text.
 | `exec` | One-shot command in dev workspace container; primary-service workspace identity; no TTY for non-console callers |
 | `bootstrap` | Download and start a project: clone (or use this checkout), pinned sources, submodules, `setup` selectors, then `start` |
 
-## Data, deploy, and proof
+## Data and proof
 
 | Built-in | Purpose |
 |----------|---------|
-| `state` | Layered schema/seed/capture stacks; `state artifact` inspects/stages/captures standalone data artifacts |
-| `deploy` | Model, export, plan/status/history; apply/redeploy refuse in v0.15 (guide 074 / Q-003) |
+| `state` | `state artifact` inspects/stages/captures standalone data artifacts |
 | `bundle` | Bundle source inspect/sync |
 | `secrets` | Vault init/set/list/doctor/**import** |
 

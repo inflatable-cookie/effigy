@@ -88,13 +88,6 @@ pub(super) fn render_config_reference(color_enabled: bool) -> Result<String, Bui
         docs::secrets_lines(ConfigDocProfile::Reference),
     )?;
 
-    renderer.section("Deploy")?;
-    emit_doc_lines(
-        &mut renderer,
-        color_enabled,
-        docs::deploy_lines(ConfigDocProfile::Reference),
-    )?;
-
     renderer.section("Built-in Test")?;
     emit_doc_lines(
         &mut renderer,

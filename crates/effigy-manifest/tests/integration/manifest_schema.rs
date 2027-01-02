@@ -357,7 +357,6 @@ fn repository_manifests_validate() {
         "config/scan.toml",
         "config/release.toml",
         "crates/effigy-catalog/starters/minimal/effigy.toml",
-        "examples/render-provider-smoke/effigy.toml",
         "docs/knowledge/contracts/fixtures/container-runtime/effigy.toml",
     ] {
         let text = std::fs::read_to_string(workspace.join(path))

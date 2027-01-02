@@ -440,37 +440,6 @@ fn execute_rhai_script_redacts_secret_values_from_errors() {
     );
 }
 
-#[test]
-fn execute_rhai_script_can_use_deploy_target_secret_when_allowed() {
-    let root = temp_root("rhai-secret-deploy-target");
-    write_rhai_secret_manifest(&root, r#"targets = ["deploy"]"#);
-    write_test_vault(&root, "vault-passphrase", &[("api_token", "deploy_secret")]);
-    let _env = ScopedTestEnv::set_many(&[(
-        "EFFIGY_TEST_SECRETS_PASSPHRASE",
-        "vault-passphrase".to_owned(),
-    )]);
-    let marker = root.join("deploy-secret.out");
-    let script = format!(
-        r#"
-            if !secrets::has("api_token") {{ throw("missing"); }}
-            fs::write_file("{}", secrets::get("api_token"));
-        "#,
-        marker.display()
-    );
-
-    execute_rhai_script_with_runtime_context_and_secret_targets(
-        &script_context(&root),
-        None,
-        &script,
-        &[],
-        &callbacks(),
-        &[RhaiSecretTarget::Deploy],
-    )
-    .expect("execute");
-
-    assert_eq!(fs::read_to_string(marker).expect("marker"), "deploy_secret");
-}
-
 /// A fixture whose passphrase lives in the process environment does not own
 /// it (papercut 8de0a24a).
 ///

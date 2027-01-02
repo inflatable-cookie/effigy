@@ -76,7 +76,7 @@ mod tests {
         assert!(is_builtin_selector("test"));
         assert!(is_builtin_selector("tasks"));
         assert!(is_builtin_selector("defer"));
-        assert!(is_builtin_selector("deploy"));
+        assert!(!is_builtin_selector("deploy"));
         assert!(!is_builtin_selector("qa"));
         assert!(!is_builtin_selector("sync:db"));
     }

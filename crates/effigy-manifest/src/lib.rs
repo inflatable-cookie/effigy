@@ -185,11 +185,12 @@ pub struct TaskManifest {
     /// Named database targets for data commands.
     #[serde(default)]
     pub data: Option<ManifestDataConfig>,
-    /// Raw deployment transaction config keyed by environment.
+    /// Raw `[deploy...]` tables retained for compatibility; `[deploy.model]` is read only for dev route ownership.
     ///
-    /// This intentionally remains a raw TOML value in the manifest crate so
-    /// the runner can evolve `[deploy.<env>]` without forcing every manifest
-    /// consumer to depend on deployment transaction semantics.
+    /// The built-in `effigy deploy` commands were removed (Q-003), but existing
+    /// manifests and bundles still declare `[deploy.model]` and `[deploy.*]`
+    /// tables. Only `[deploy.model]` is read at runtime, to resolve managed dev
+    /// route ownership.
     #[serde(default)]
     #[schemars(with = "Option<BTreeMap<String, serde_json::Value>>")]
     pub deploy: Option<toml::Value>,

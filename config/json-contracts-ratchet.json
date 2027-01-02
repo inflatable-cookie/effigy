@@ -68,7 +68,6 @@
     "effigy.container.restart.v1",
     "effigy.container.retire-dead.v1",
     "effigy.container.scope.v1",
-    "effigy.deploy.apply.v1",
     "effigy.exec.v1",
     "effigy.gateway.command.v1",
     "effigy.gateway.status.v1",

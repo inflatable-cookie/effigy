@@ -237,40 +237,7 @@ pub(super) fn secrets_lines(profile: ConfigDocProfile) -> Vec<&'static str> {
         "[secrets.keys.render_api_key]",
         "required = false",
         "targets = [\"deploy\"]",
-        "description = \"Render API key for deployment checks and apply\"",
-        "",
-    ]
-}
-
-fn deploy_section_comment(profile: ConfigDocProfile) -> &'static str {
-    match profile {
-        ConfigDocProfile::Reference => {
-            "# Deployment environment configs for UAT and production transactions."
-        }
-        ConfigDocProfile::Schema => {
-            "# Deployment environment configs for UAT and production transactions."
-        }
-    }
-}
-
-pub(super) fn deploy_lines(profile: ConfigDocProfile) -> Vec<&'static str> {
-    vec![
-        "[deploy.uat]",
-        deploy_section_comment(profile),
-        "state = \"uat\"",
-        "code_ref = \"branch:main\"",
-        "release_policy = \"optional\"",
-        "provider_project = \"acme-uat\"",
-        "artifact_policy = \"digest-preferred\"",
-        "",
-        "[deploy.uat.provider]",
-        "adapter = \"railway\"",
-        "",
-        "[deploy.uat.preflight]",
-        "require_clean_worktree = false",
-        "require_provider_resources = true",
-        "require_provider_variables = true",
-        "require_domains = true",
+        "description = \"Render API key for project deployment scripts\"",
         "",
     ]
 }

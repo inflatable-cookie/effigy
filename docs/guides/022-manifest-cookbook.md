@@ -1089,7 +1089,7 @@ description = "Application database connection URL"
 ```
 
 Store values with `effigy secrets set database_url`. Values inject into task
-processes, containers, Rhai scripts and deploy hooks without
+processes, containers, and Rhai scripts without
 writing plaintext to repo files. See
 [`075-secrets-and-vault-guide.md`](075-secrets-and-vault-guide.md).
 
@@ -1101,27 +1101,6 @@ through `effigy container data seed`, a snapshot through
 `effigy container data dump` plus `effigy state artifact capture`. See
 [deployment data workflows](../knowledge/deployment-data-workflows.md) for the
 simple form and a worked example.
-
-## Deploy Config
-
-Declare UAT and production deployment environments:
-
-```toml
-[deploy.uat]
-state = "uat"
-code_ref = "branch:main"
-release_policy = "optional"
-provider_project = "acme-uat"
-artifact_policy = "digest-preferred"
-
-[deploy.uat.provider]
-adapter = "railway"
-```
-
-Inspect intended work with `effigy deploy plan uat`. Model/export remain
-supported; `deploy apply` and `deploy redeploy` are not yet supported in v0.15,
-even with `--yes`. Full execution design is in Queue's deploy lane (Q-003).
-See [`074-deployment-guide.md`](074-deployment-guide.md).
 
 ## Notes
 
@@ -1169,7 +1148,6 @@ api = "services/api"
 - [`063-container-system-guide.md`](063-container-system-guide.md)
 - [`064-system-workspace-and-dev-contract.md`](064-system-workspace-and-dev-contract.md)
 - [Deployment data workflows](../knowledge/deployment-data-workflows.md)
-- [`074-deployment-guide.md`](074-deployment-guide.md)
 - [`075-secrets-and-vault-guide.md`](075-secrets-and-vault-guide.md)
 
 ## Expected Outcome

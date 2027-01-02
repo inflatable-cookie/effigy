@@ -10,8 +10,6 @@ mod common;
 mod container;
 #[path = "command_parsing_container_data.rs"]
 mod container_data;
-#[path = "command_parsing_deploy.rs"]
-mod deploy;
 #[path = "command_parsing_docs.rs"]
 mod docs;
 #[path = "command_parsing_fmt.rs"]
@@ -37,7 +35,6 @@ use crate::{
 use bootstrap::parse_bootstrap_command;
 use changelog::parse_changelog_command;
 use container::parse_container_command;
-use deploy::parse_deploy_command;
 use docs::parse_docs_command;
 use fmt::{parse_fmt_command, parse_fmt_rust_command};
 use release::parse_release_command;
@@ -73,7 +70,9 @@ where
             "`effigy catalog` was removed with ambient catalog discovery; declare members in root `effigy.toml` and use `effigy tasks` to inspect effective membership".to_owned(),
         )),
         "changelog" => parse_changelog_command(args),
-        "deploy" => parse_deploy_command(args),
+        "deploy" => Err(CliParseError::InvalidArguments(
+            "`effigy deploy` was removed: deployment belongs in each project's own scripts. Define a `[tasks.deploy]` task in `effigy.toml` to run `effigy deploy …` (see CHANGELOG.md)".to_owned(),
+        )),
         "deps" => parse_deps_command(args),
         "fmt" => parse_fmt_command(args),
         "fmt-rust" => parse_fmt_rust_command(args),

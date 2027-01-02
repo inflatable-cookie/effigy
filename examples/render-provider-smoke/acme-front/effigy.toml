@@ -1,8 +1,0 @@
-[manifest]
-minimum_effigy_version = "0.7.0"
-
-[catalog]
-alias = "render-smoke-front"
-
-[tasks.build]
-run = "echo render smoke front build"

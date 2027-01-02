@@ -358,6 +358,57 @@ fn retired_demo_command_gives_the_task_recipe() {
 }
 
 #[test]
+fn retired_deploy_command_explains_removal_and_project_task() {
+    let fixture =
+        effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
+    fs::write(
+        fixture.path().join("effigy.toml"),
+        "[tasks.build]\nrun = \"true\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(fixture.path())
+        .arg("deploy")
+        .env("NO_COLOR", "1")
+        .output_owned()
+        .expect("retired deploy command");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("`effigy deploy` was removed"),
+        "expected removal notice: {stderr}"
+    );
+    assert!(
+        stderr.contains("[tasks.deploy]"),
+        "expected project task guidance: {stderr}"
+    );
+}
+
+#[test]
+fn project_defined_deploy_task_runs_and_receives_arguments() {
+    let fixture =
+        effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");
+    fs::write(
+        fixture.path().join("effigy.toml"),
+        "[tasks.deploy]\nrun = \"printf 'project-deploy:%s\\n' {args}\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(fixture.path())
+        .args(["deploy", "production", "--dry-run"])
+        .env("NO_COLOR", "1")
+        .output_owned()
+        .expect("project deploy task");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("project-deploy:production\n")
+            && stdout.contains("project-deploy:--dry-run\n"),
+        "expected project deploy task to receive arguments: {stdout}"
+    );
+}
+
+#[test]
 fn retired_config_target_demos_fails_with_its_explanation() {
     let fixture =
         effigy_test_support::Fixture::new("effigy-cli-private-").expect("private fixture");

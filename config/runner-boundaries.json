@@ -17,7 +17,6 @@
     "changelog_command",
     "contracts_command",
     "defer_command",
-    "deploy_command",
     "deps_command",
     "docs_command",
     "exec_command",
@@ -133,9 +132,6 @@
       "execute",
       "task_engine"
     ],
-    "deploy_command": [
-      "script_command"
-    ],
     "doctor_ports": [
       "container_command",
       "deferral",
@@ -154,7 +150,6 @@
       "container_command",
       "contracts_command",
       "defer_command",
-      "deploy_command",
       "deps_command",
       "docs_command",
       "doctor_ports",
