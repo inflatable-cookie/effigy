@@ -369,7 +369,7 @@ step, held or not — so an interrupted prior run's container counts are never
 projected into the new run, and the staged host snapshot is a separate record
 that the reset never touches. Only a dependent
 that needs a failed entry's readiness loses its prerequisite; a dependent that
-only needed the entry's start keeps going, including its own scheduled delay. `status --json` reads both scopes — the run's
+only needed the entry's start keeps going. `status --json` reads both scopes — the run's
 scope names its environment before the phase blocks — and reports each waiting
 entry with the scope that published it. A record's path encodes its accepted
 entry name injectively (K1: every byte outside `[A-Za-z0-9_-]` as `%XX`), and a

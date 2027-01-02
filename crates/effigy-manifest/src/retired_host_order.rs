@@ -43,7 +43,10 @@ pub(crate) fn reject(root: &Value, sources: &BTreeMap<String, PathBuf>) -> Resul
                         "Delete `background`.",
                         &format!("container `{container}` host process `{name}`"),
                         sources,
-                        &format!("containers.{container}"),
+                        &[
+                            &format!("containers.{container}.host_processes"),
+                            &format!("containers.{container}"),
+                        ],
                     ));
                 }
             }
@@ -73,7 +76,7 @@ fn reject_timers(
                 "Delete it. Write `after = [\"environment\"]` for the environment phase, and `depends_on` on a container host process that needs another to be ready.",
                 &format!("task `{task}` profile `{profile}` entry `{name}`"),
                 sources,
-                at,
+                &[&format!("{at}.concurrent"), at],
             ));
         }
     }
@@ -97,9 +100,11 @@ fn refusal(
     next: &str,
     entry: &str,
     sources: &BTreeMap<String, PathBuf>,
-    at: &str,
+    at: &[&str],
 ) -> String {
-    let place = match sources.get(at) {
+    // The array's own key names the file that declared it; the table around it
+    // may have been overridden by another file (a consumer next to a bundle).
+    let place = match at.iter().find_map(|key| sources.get(*key)) {
         Some(file) => format!("{entry} in {}", file.display()),
         None => entry.to_owned(),
     };

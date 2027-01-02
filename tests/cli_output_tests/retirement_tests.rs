@@ -303,10 +303,11 @@ fn retired_sections_notice_prints_once_for_manifests_and_bundles() {
 fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
     let with_timer = "[tasks.dev]\nmode = 'tui'\nconcurrent = [{ name = 'jobs', run = 'b', start_after_ms = 1500 }]\n";
     let with_background = "[containers.web]\nprimary_service = 'app'\n[[containers.web.host_processes]]\nname = 'worker'\nrun = 'w'\nbackground = true\n";
-    for (bundled, manifest, expected) in [
+    for (bundled, manifest, consumer, expected) in [
         (
             false,
             with_timer,
+            "",
             [
                 "`start_after_ms` was removed",
                 "effigy.toml",
@@ -316,6 +317,7 @@ fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
         (
             true,
             with_timer,
+            "",
             [
                 "`start_after_ms` was removed",
                 "export.toml",
@@ -325,6 +327,7 @@ fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
         (
             false,
             with_background,
+            "",
             [
                 "`background` was removed",
                 "effigy.toml",
@@ -334,6 +337,27 @@ fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
         (
             true,
             with_background,
+            "",
+            [
+                "`background` was removed",
+                "export.toml",
+                "container `web` host process `worker`",
+            ],
+        ),
+        (
+            true,
+            with_timer,
+            "[tasks.dev]\ndescription = 'overridden by the consumer'\n",
+            [
+                "`start_after_ms` was removed",
+                "export.toml",
+                "task `dev` profile `default` entry `jobs`",
+            ],
+        ),
+        (
+            true,
+            with_background,
+            "[containers.web]\nstartup_grace_secs = 5\n",
             [
                 "`background` was removed",
                 "export.toml",
@@ -353,7 +377,7 @@ fn removed_ordering_keys_are_refused_naming_the_file_and_the_entry() {
             fs::write(bundle.join("export.toml"), manifest).unwrap();
             fs::write(
                 fixture.path().join("effigy.toml"),
-                "[bundle]\nbase = { type = 'path', dir = 'bundle' }\n",
+                format!("[bundle]\nbase = {{ type = 'path', dir = 'bundle' }}\n\n{consumer}"),
             )
             .unwrap();
         } else {

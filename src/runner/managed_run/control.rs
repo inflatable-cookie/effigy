@@ -79,7 +79,7 @@ pub(in crate::runner) struct ManagedStatus {
     pub(in crate::runner) warnings: Vec<String>,
     /// Every managed entry that has not started or is waiting — the run's
     /// workloads and its environment's host processes — with the exact
-    /// dependency, probe or delay it waits for, the scope that published it,
+    /// dependency or probe it waits for, the scope that published it,
     /// and the prerequisite that stopped it (effigy#458). Started processes
     /// carry `waiting_on` instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
