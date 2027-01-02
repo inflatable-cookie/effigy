@@ -1,9 +1,10 @@
 //! The outer Rhai helper must relay build bytes before the producer closes.
 //! A PTY is essential: pipe and JSON output deliberately retain capture.
 use std::fs;
-use std::process::Command;
+use std::time::{Duration, Instant};
 
-use effigy_test_support::process::FixtureCommandExt;
+use crate::cli::{command, remove_env, EFFIGY};
+use crate::terminal::{Terminal, TerminalMode};
 
 use super::support::temp_execution_workspace;
 
@@ -35,80 +36,38 @@ fs::write_file("receipt-parsed", "ok");
     )
     .expect("build producer");
 
-    // Python owns the PTY descriptors and the exact child PID, and always reaps
-    // it. The file handshake proves ordering without a timing-only assertion.
-    let output = Command::new("python3")
-        .args(["-I", "-B", "-c", PTY_PROOF])
-        .arg(env!("CARGO_BIN_EXE_effigy"))
-        .arg(&root)
-        .output_owned()
-        .expect("PTY proof");
-    assert!(
-        output.status.success(),
-        "PTY proof failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let mut invocation = command(&root, &["build"]);
+    remove_env(
+        &mut invocation,
+        &["CI", "EFFIGY_MANAGED_PANE", "EFFIGY_INTERNAL_MANAGED_PANE"],
     );
+    invocation
+        .env("EFFIGY_EXECUTABLE", EFFIGY)
+        .env("TERM", "xterm-256color");
+    let mut terminal = Terminal::spawn(invocation, TerminalMode::Output);
+
+    // This handshake proves the producer's bytes arrive while it is waiting.
+    let started = Instant::now();
+    let timeout = Duration::from_secs(30);
+    terminal.wait_for_output(timeout, |text| {
+        text.contains("BUILD-STDOUT-LIVE") && text.contains("BUILD-STDERR-LIVE")
+    });
+    assert!(terminal.try_wait().is_none(), "{}", terminal.output());
+    assert!(
+        !root.join("build.receipt").exists(),
+        "{}",
+        terminal.output()
+    );
+    fs::write(root.join("release-build"), "release").expect("release producer");
+
+    let status = terminal.finish(timeout.saturating_sub(started.elapsed()));
+    let text = terminal.output();
+    assert!(status.success(), "{text}");
     assert_eq!(
         fs::read_to_string(root.join("receipt-parsed")).unwrap(),
         "ok"
     );
+    assert_eq!(text.matches("BUILD-STDOUT-LIVE").count(), 1, "{text}");
+    assert_eq!(text.matches("BUILD-STDERR-LIVE").count(), 1, "{text}");
+    assert!(text.contains('✓') && text.contains("finished"), "{text}");
 }
-
-const PTY_PROOF: &str = r#"
-import errno, os, pathlib, pty, select, subprocess, sys, time
-binary, root = sys.argv[1:]
-root = pathlib.Path(root)
-env = os.environ.copy()
-for key in ('CI', 'EFFIGY_MANAGED_PANE', 'EFFIGY_INTERNAL_MANAGED_PANE', 'EFFIGY_EXECUTABLE'):
-    env.pop(key, None)
-env['EFFIGY_EXECUTABLE'] = binary
-env['TERM'] = 'xterm-256color'
-master, slave = pty.openpty()
-child = subprocess.Popen([binary, 'build'], cwd=root, env=env,
-                         stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
-os.close(slave)
-transcript = bytearray()
-def read_once():
-    if select.select([master], [], [], .05)[0]:
-        try:
-            data = os.read(master, 65536)
-        except OSError as error:
-            if error.errno == errno.EIO:
-                return False
-            raise
-        transcript.extend(data)
-        return bool(data)
-    return True
-try:
-    deadline = time.monotonic() + 30
-    while not all(marker in transcript for marker in (b'BUILD-STDOUT-LIVE', b'BUILD-STDERR-LIVE')):
-        assert child.poll() is None, bytes(transcript)
-        assert time.monotonic() < deadline, bytes(transcript)
-        read_once()
-    assert child.poll() is None, bytes(transcript)
-    assert not (root / 'build.receipt').exists(), bytes(transcript)
-    (root / 'release-build').write_text('release')
-    while child.poll() is None:
-        assert time.monotonic() < deadline, bytes(transcript)
-        read_once()
-    while read_once():
-        assert time.monotonic() < deadline, bytes(transcript)
-    assert child.wait() == 0, bytes(transcript)
-    assert (root / 'receipt-parsed').read_text() == 'ok', bytes(transcript)
-    text = transcript.decode(errors='replace')
-    assert text.count('BUILD-STDOUT-LIVE') == 1, text
-    assert text.count('BUILD-STDERR-LIVE') == 1, text
-    assert '\u2713' in text and 'finished' in text, text
-    print(text)
-finally:
-    (root / 'release-build').touch()
-    if child.poll() is None:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-    os.close(master)
-"#;

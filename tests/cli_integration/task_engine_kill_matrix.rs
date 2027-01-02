@@ -20,6 +20,8 @@
 
 #![cfg(unix)]
 
+use crate::cli::{command, remove_env, EFFIGY, NESTED_RUN_ENV};
+use crate::process::{wait_exit, wait_gone};
 use effigy_test_support::process::{FixtureCommandExt, OwnedChild as Child};
 use std::fs;
 use std::io::Read;
@@ -41,18 +43,16 @@ run = "echo start >> runs.log; if [ \"${EFFIGY_FIXTURE_HOLD_SERIAL:-0}\" = 1 ]; 
 /// Let the platform load the candidate before starting a workload's readiness
 /// deadline, then use Cargo's binary directly for the read-only matrix cases.
 /// The explicit replacement test below makes its own scoped writable copy.
-fn matrix_binary(home: &Path) -> &'static Path {
+fn warm_binary(home: &Path) {
     static WARMED: OnceLock<()> = OnceLock::new();
-    let path = Path::new(env!("CARGO_BIN_EXE_effigy"));
     WARMED.get_or_init(|| {
-        let version = Command::new(path)
+        let version = Command::new(EFFIGY)
             .arg("--version")
             .env("HOME", home)
             .output_owned()
             .expect("load candidate binary");
         assert!(version.status.success(), "candidate load: {version:?}");
     });
-    path
 }
 
 // Isolate the writable image descriptor from concurrent libtest forks. A child
@@ -87,17 +87,14 @@ impl Fixture {
     }
 
     fn effigy(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(matrix_binary(&self.home));
+        warm_binary(&self.home);
+        let mut command = command(&self.repo, args);
         command
-            .args(args)
-            .current_dir(&self.repo)
             .env("HOME", &self.home)
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        remove_env(&mut command, NESTED_RUN_ENV);
         command
     }
 
@@ -162,33 +159,6 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
-
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes the pid.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-fn wait_gone(pid: i32, timeout: Duration) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    !alive(pid)
-}
-
-fn wait_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            return Some(status);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
 }
 
 fn wait_state(
@@ -604,7 +574,8 @@ fn task_engine_runs_after_the_running_binary_is_replaced_on_disk() {
     let bin = fixture.home.join("bin");
     fs::create_dir_all(&bin).expect("bin dir");
     let copy = bin.join("effigy");
-    copy_binary(matrix_binary(&fixture.home), &copy);
+    warm_binary(&fixture.home);
+    copy_binary(Path::new(EFFIGY), &copy);
     fs::write(
         fixture.repo.join("effigy.toml"),
         r#"[tasks.rebuild]
@@ -698,6 +669,14 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
     // SAFETY: our direct fixture child, never a pattern or foreign PID.
     assert_eq!(unsafe { libc::kill(owner.id() as i32, signal) }, 0);
     let exit = wait_exit(&mut owner, Duration::from_secs(40)).expect("sequence exits");
+    assert!(
+        wait_gone(grandchild, Duration::from_secs(30)),
+        "grandchild survived step {step}, signal {signal}, json={json}"
+    );
+    assert!(
+        wait_gone(leader, Duration::from_secs(30)),
+        "leader survived"
+    );
     let output = owner.wait_with_output().expect("drain owner output");
     {
         use std::os::unix::process::ExitStatusExt;
@@ -725,14 +704,6 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
             format!("step-{step}")
         );
     }
-    assert!(
-        wait_gone(grandchild, Duration::from_secs(30)),
-        "grandchild survived step {step}, signal {signal}, json={json}"
-    );
-    assert!(
-        wait_gone(leader, Duration::from_secs(30)),
-        "leader survived"
-    );
     let settled = wait_foreground_settled(&fixture, "hold", Duration::from_secs(40));
     let effects = fs::read_to_string(fixture.repo.join("effects")).unwrap_or_default();
     assert_eq!(

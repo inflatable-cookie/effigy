@@ -5,7 +5,9 @@
 
 #![cfg(unix)]
 
-use effigy_test_support::process::{FixtureCommandExt, OwnedChild};
+use crate::cli::{command, remove_env, ADMISSION_ENV, EFFIGY, NESTED_RUN_ENV};
+use crate::process::{group_gone, wait_exit, wait_for, OwnedPids};
+use effigy_test_support::process::FixtureCommandExt;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -154,23 +156,17 @@ impl Fixture {
     }
 
     fn effigy(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = command(&self.repo, args);
         command
-            .args(args)
-            .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("HOOK_LOG", self.repo.join("hook.log"))
-            .env("EFFIGY_TEST_BIN", env!("CARGO_BIN_EXE_effigy"))
-            .env_remove("EFFIGY_ADMISSION_HOOK")
-            .env_remove("EFFIGY_ADMISSION_HOOK_TIMEOUT_MS")
-            .env_remove("EFFIGY_ADMITTED")
-            .env_remove("EFFIGY_MANAGED_RUN_TOKEN")
-            .env_remove("EFFIGY_CUSTODY_NONCE")
-            .env_remove("EFFIGY_LOCK_WAIT_MS")
-            .env_remove("EFFIGY_RUN_DEADLINE_MS")
+            .env("EFFIGY_TEST_BIN", EFFIGY)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        remove_env(&mut command, NESTED_RUN_ENV);
+        remove_env(&mut command, ADMISSION_ENV);
+        command.env_remove("EFFIGY_RUN_DEADLINE_MS");
         command
     }
 
@@ -200,11 +196,10 @@ impl Fixture {
     }
 
     fn wait_for(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !ready() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            wait_for(Duration::from_secs(30), || ready().then_some(())).is_some(),
+            "timed out waiting for {what}"
+        );
     }
 
     fn status_json(&self, run: &str) -> serde_json::Value {
@@ -264,98 +259,6 @@ fn gates_drained(repo: &std::path::Path) -> bool {
         Ok(drained) => drained,
         Err(_) if !repo.join(".effigy/state/gates").exists() => true,
         Err(_) => false,
-    }
-}
-
-fn wait_child(child: &mut OwnedChild) -> std::process::ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = child.try_wait().expect("wait") {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "child did not exit");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Tracks only process incarnations observed from this fixture's run. Cleanup
-/// signals an exact PID only while its boot and start identity still match.
-#[derive(Default)]
-struct OwnedPids(Vec<effigy_kernel::ident::ProcessIdentity>);
-
-impl OwnedPids {
-    fn track(&mut self, pid: u32) {
-        let identity = effigy_kernel::ident::process_identity(pid)
-            .verified()
-            .cloned()
-            .unwrap_or_else(|| panic!("fixture-owned pid {pid} is not verified"));
-        assert_eq!(identity.pid, pid);
-        if !self.0.contains(&identity) {
-            self.0.push(identity);
-        }
-    }
-
-    fn signal(&self, pid: u32) {
-        self.signal_with(pid, libc::SIGKILL);
-    }
-
-    fn signal_with(&self, pid: u32, signal: i32) {
-        let identity = self
-            .0
-            .iter()
-            .find(|identity| identity.pid == pid)
-            .unwrap_or_else(|| panic!("pid {pid} was not tracked"));
-        if effigy_kernel::ident::process_identity(pid).verified() == Some(identity) {
-            // SAFETY: this is an exact, freshly revalidated fixture-owned pid.
-            let result = unsafe { libc::kill(pid as i32, signal) };
-            assert!(
-                result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
-                "could not stop fixture-owned pid {pid}: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-
-    fn wait_gone(&self, identity: &effigy_kernel::ident::ProcessIdentity) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity) {
-            assert!(
-                Instant::now() < deadline,
-                "fixture-owned pid {} did not exit",
-                identity.pid
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for OwnedPids {
-    fn drop(&mut self) {
-        for identity in self.0.iter().rev() {
-            if effigy_kernel::ident::process_identity(identity.pid).verified() != Some(identity) {
-                continue;
-            }
-            // SAFETY: cleanup revalidates the exact process incarnation and
-            // never signals a PID merely because it appears in a process list.
-            let result = unsafe { libc::kill(identity.pid as i32, libc::SIGKILL) };
-            if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                eprintln!(
-                    "could not stop fixture-owned pid {} during cleanup: {}",
-                    identity.pid,
-                    std::io::Error::last_os_error()
-                );
-                continue;
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity)
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity) {
-                eprintln!("fixture-owned pid {} survived cleanup", identity.pid);
-            }
-        }
     }
 }
 
@@ -657,7 +560,7 @@ fn a_nested_run_survives_a_sigkilled_launcher() {
         &script,
         format!(
             "exec 9>/dev/null\n( sleep 1; exec \"{}\" --run-id killed-parent nested ) &\nsleep 1\nkill -9 $$\n",
-            env!("CARGO_BIN_EXE_effigy")
+            EFFIGY
         ),
     )
     .expect("launcher script");
@@ -666,7 +569,7 @@ fn a_nested_run_survives_a_sigkilled_launcher() {
         .arg(&script)
         .current_dir(&fixture.repo)
         .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_BIN", env!("CARGO_BIN_EXE_effigy"))
+        .env("EFFIGY_TEST_BIN", EFFIGY)
         .env(
             "EFFIGY_PARENT_CAPABILITY",
             format!("memory-v1:9:{}", "0".repeat(64)),
@@ -675,7 +578,7 @@ fn a_nested_run_survives_a_sigkilled_launcher() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut launcher = command.spawn_owned().expect("launcher starts");
-    let status = wait_child(&mut launcher);
+    let status = wait_exit(&mut launcher, Duration::from_secs(60)).expect("child exits");
     assert_eq!(status.signal(), Some(9), "the launcher was killed");
     fixture.wait_for("the orphaned nested run", || fixture.exists("nested.txt"));
     assert!(
@@ -913,6 +816,8 @@ fn run_stop_settles_a_running_task_and_its_children() {
         fixture.read("child.pid").ends_with('\n')
     });
     let child: u32 = fixture.read("child.pid").trim().parse().expect("pid");
+    let mut workload = OwnedPids::default();
+    workload.track(child);
     let stop = fixture.run(&["run", "stop", "stop-1"]);
     assert!(stop.status.success(), "{}", text(&stop));
     assert!(
@@ -921,11 +826,13 @@ fn run_stop_settles_a_running_task_and_its_children() {
         text(&stop)
     );
     assert_eq!(
-        wait_child(&mut owner).code(),
+        wait_exit(&mut owner, Duration::from_secs(60))
+            .expect("child exits")
+            .code(),
         Some(1),
         "a requested stop records `cancelled`, exit 1"
     );
-    assert!(!alive(child), "the task's child was stopped with its group");
+    workload.assert_gone(child, Duration::ZERO);
     let run = fixture.status_json("stop-1");
     assert_eq!(run["state"], "cancelled");
     assert_eq!(run["cleanup"], "complete");
@@ -993,12 +900,7 @@ concurrent = [{ name = "worker", run = "echo $$ > worker.pid; exec sleep 300" }]
     owned.signal(sentinels[0]);
     owned.signal(supervisor);
     for pid in [sentinels[0], supervisor] {
-        let identity = owned
-            .0
-            .iter()
-            .find(|identity| identity.pid == pid)
-            .expect("tracked custody process");
-        owned.wait_gone(identity);
+        owned.assert_gone(pid, Duration::from_secs(20));
     }
 
     // This lookup is from the checkout root, not the original nested catalog
@@ -1067,19 +969,13 @@ fn a_completed_hand_run_leaves_no_custody_group_behind() {
         .trim()
         .parse()
         .expect("leader pid");
-    let group_present = || {
-        // SAFETY: signal 0 only observes the recorded workload group.
-        unsafe { libc::kill(-(leader as i32), 0) == 0 }
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while group_present() {
-        assert!(
-            Instant::now() < deadline,
-            "settled run {} left a live custody group {leader}",
-            run.status
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        wait_for(Duration::from_secs(10), || group_gone(leader as i32)
+            .then_some(()))
+        .is_some(),
+        "settled run {} left a live custody group {leader}",
+        run.status
+    );
 }
 
 #[test]
@@ -1103,7 +999,12 @@ fn logs_follow_ends_on_settle_with_the_runs_result() {
             "{stdout}"
         );
     }
-    assert_eq!(wait_child(&mut owner).code(), Some(2));
+    assert_eq!(
+        wait_exit(&mut owner, Duration::from_secs(60))
+            .expect("child exits")
+            .code(),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1145,7 +1046,7 @@ fn a_killed_follower_process_reattaches_by_offset_without_gap_or_duplicate() {
         std::thread::sleep(Duration::from_millis(20));
     }
     first.kill().expect("SIGKILL the follower");
-    let status = wait_child(&mut first);
+    let status = wait_exit(&mut first, Duration::from_secs(60)).expect("child exits");
     assert_eq!(status.signal(), Some(9));
     out_thread.join().expect("stdout reader");
     err_thread.join().expect("stderr reader");
@@ -1177,7 +1078,9 @@ fn a_killed_follower_process_reattaches_by_offset_without_gap_or_duplicate() {
     assert_eq!(String::from_utf8_lossy(&out), expected("line"));
     assert_eq!(String::from_utf8_lossy(&err), expected("eline"));
     assert!(
-        wait_child(&mut owner).success(),
+        wait_exit(&mut owner, Duration::from_secs(60))
+            .expect("child exits")
+            .success(),
         "the run was never touched"
     );
 }
@@ -1381,20 +1284,13 @@ fn runs_reads_beside_a_writer_holding_a_transaction() {
         .effigy(&["--json", "runs"])
         .spawn_owned()
         .expect("start effigy runs");
-    let hang_guard = Instant::now() + Duration::from_secs(30);
-    loop {
-        if child.try_wait().expect("poll effigy runs").is_some() {
-            break;
-        }
-        if Instant::now() >= hang_guard {
-            child
-                .terminate_and_wait()
-                .expect("stop effigy runs after hang guard");
-            release_tx.send(()).unwrap();
-            writer.join().unwrap();
-            panic!("effigy runs exceeded the 30s hang guard while the writer held its transaction");
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if wait_exit(&mut child, Duration::from_secs(30)).is_none() {
+        child
+            .terminate_and_wait()
+            .expect("stop effigy runs after hang guard");
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        panic!("effigy runs exceeded the 30s hang guard while the writer held its transaction");
     }
     let output = child.wait_with_output().expect("collect effigy runs");
     release_tx.send(()).unwrap();
@@ -1618,7 +1514,9 @@ fn a_vanished_registered_worktree_does_not_disturb_exact_run_lookups() {
     let stop = fixture.run(&["run", "stop", "live-key"]);
     assert!(stop.status.success(), "{}", text(&stop));
     assert_eq!(
-        wait_child(&mut owner).code(),
+        wait_exit(&mut owner, Duration::from_secs(60))
+            .expect("child exits")
+            .code(),
         Some(1),
         "a requested stop records `cancelled`, exit 1"
     );
@@ -1750,11 +1648,15 @@ fn focused_test_filters_are_one_lock_per_normalized_invocation() {
     fs::write(fixture.repo.join("release-api"), b"release").expect("release the first filter");
     fs::write(fixture.repo.join("release-web"), b"release").expect("release the second filter");
     assert!(
-        wait_child(&mut first).success(),
+        wait_exit(&mut first, Duration::from_secs(60))
+            .expect("child exits")
+            .success(),
         "the first filter completes"
     );
     assert!(
-        wait_child(&mut other).success(),
+        wait_exit(&mut other, Duration::from_secs(60))
+            .expect("child exits")
+            .success(),
         "the second filter completes"
     );
     let runs = fixture.read("runs.log");
@@ -1767,14 +1669,6 @@ fn focused_test_filters_are_one_lock_per_normalized_invocation() {
 // ---------------------------------------------------------------------------
 // One absolute deadline for the whole invocation (effigy#992)
 // ---------------------------------------------------------------------------
-
-/// True when no process of `pgid` remains, by `kill(-pgid, 0)` returning
-/// `ESRCH`. A surviving member keeps the group reachable.
-fn group_gone(pgid: i32) -> bool {
-    // SAFETY: signal 0 only probes existence; it delivers nothing.
-    let result = unsafe { libc::kill(-pgid, 0) };
-    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
 
 #[test]
 fn a_deadline_without_a_workload_budget_refuses_before_anything_starts() {

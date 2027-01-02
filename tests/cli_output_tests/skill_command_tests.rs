@@ -1,4 +1,5 @@
 use super::support::FixtureCommandExt;
+use crate::cli::command;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -52,22 +53,21 @@ fn skill_home() -> PathBuf {
     HOME.with(|home| home.get_or_init(|| unique_temp_root("skill-home")).clone())
 }
 
+fn skill_command(cwd: &Path, args: &[&str], home: Option<&Path>) -> Command {
+    let mut invocation = command(cwd, args);
+    invocation.env("NO_COLOR", "1");
+    if let Some(home) = home {
+        invocation.env("HOME", home);
+    }
+    invocation
+}
+
 fn run_skill(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .env("HOME", skill_home())
-        .output_owned()
-        .expect("run skill command")
+    run_skill_with_home(cwd, &skill_home(), args)
 }
 
 fn run_skill_with_env(cwd: &Path, args: &[&str], key: &str, value: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .env("HOME", skill_home())
+    skill_command(cwd, args, Some(&skill_home()))
         .env(key, value)
         .output_owned()
         .expect("run skill command")
@@ -795,10 +795,7 @@ run_in = "host"
     )
     .expect("write secret-free consumer script");
 
-    let init = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["secrets", "init"])
-        .current_dir(&consumer)
-        .env("NO_COLOR", "1")
+    let init = skill_command(&consumer, &["secrets", "init"], None)
         .env("EFFIGY_TEST_SECRETS_PASSPHRASE", SECRET_CONSUMER_PASSPHRASE)
         .output_owned()
         .expect("init consumer vault");
@@ -807,10 +804,7 @@ run_in = "host"
         ("PRODUCT_TOKEN", "rhai-secret-value"),
         ("TASK_TOKEN", "task-secret-value"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .args(["secrets", "set", name])
-            .current_dir(&consumer)
-            .env("NO_COLOR", "1")
+        let output = skill_command(&consumer, &["secrets", "set", name], None)
             .env("EFFIGY_TEST_SECRETS_PASSPHRASE", SECRET_CONSUMER_PASSPHRASE)
             .env("EFFIGY_TEST_SECRETS_VALUE", value)
             .output_owned()
@@ -1103,22 +1097,13 @@ use std::io::Write;
 use std::process::Stdio;
 
 fn run_skill_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .env("HOME", home)
+    skill_command(cwd, args, Some(home))
         .output_owned()
         .expect("run skill command with isolated home")
 }
 
 fn run_skill_with_stdio(cwd: &Path, home: Option<&Path>, args: &[&str], stdin: &[u8]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command.args(args).current_dir(cwd).env("NO_COLOR", "1");
-    if let Some(home) = home {
-        command.env("HOME", home);
-    }
-    run_skill_stdio_command(&mut command, stdin)
+    run_skill_stdio_command(&mut skill_command(cwd, args, home), stdin)
 }
 
 fn run_skill_stdio_command(command: &mut Command, stdin: &[u8]) -> Output {
@@ -1419,11 +1404,8 @@ fn skill_stdio_passthrough_suppresses_scratch_retention_warning() {
     let source = source.to_str().expect("utf8 source");
 
     for selector in ["raw-exit", "raw-nested-exit"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = skill_command(&consumer, &[], Some(&home));
         command
-            .current_dir(&consumer)
-            .env("HOME", &home)
-            .env("NO_COLOR", "1")
             // Explicit TMPDIR tells Effigy to leave scratch management to its
             // caller. This test exercises the configured-scratch path instead.
             .env_remove("TMPDIR")

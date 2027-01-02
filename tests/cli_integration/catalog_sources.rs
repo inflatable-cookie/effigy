@@ -2,6 +2,8 @@
 //! resolve from checkout pins, pins move only on `effigy bundle sync`, and
 //! catalog reads never write or reach a source remote. Every writable path
 //! belongs to one TempDir.
+use crate::cli::command;
+use crate::process::wait_exit;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::{
@@ -9,8 +11,8 @@ use std::os::unix::{
     process::CommandExt,
 };
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use effigy_test_support::process::FixtureCommandExt;
 
@@ -75,10 +77,8 @@ impl Fixture {
     ) -> (bool, String, String) {
         let stdout = self.logs.join("stdout");
         let stderr = self.logs.join("stderr");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = command(&self.repo, args);
         command
-            .args(args)
-            .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("NO_COLOR", "1")
             .env_remove("EFFIGY_WORKSPACE_CONTAINER")
@@ -91,24 +91,12 @@ impl Fixture {
             command.env("PATH", path);
         }
         let mut child = command.spawn_owned_preserving_group().unwrap();
-        let deadline = Instant::now() + bound;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                // This PID/group was created above; no shared process search.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.wait();
-                panic!(
-                    "effigy {args:?} exceeded its fixture deadline: {}",
-                    fs::read_to_string(&stderr).unwrap()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let status = wait_exit(&mut child, bound).unwrap_or_else(|| {
+            panic!(
+                "effigy {args:?} exceeded its fixture deadline: {}",
+                fs::read_to_string(&stderr).unwrap()
+            )
+        });
         (
             status.success(),
             fs::read_to_string(stdout).unwrap(),

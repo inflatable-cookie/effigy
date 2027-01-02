@@ -4,12 +4,13 @@
 //! hook's task run inside the admitted tree instead of refusing a late durable
 //! effect. An undeclared late durable child still refuses before its effects.
 
+use crate::cli::{command, EFFIGY};
 use crate::support;
 use effigy_test_support::process::FixtureCommandExt;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 
 use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};
 
@@ -100,17 +101,15 @@ fn home(root: &Path) -> PathBuf {
 }
 
 fn effigy(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(args)
-        .current_dir(root)
+    let home = home(root);
+    command(root, args)
         // Keep the fixture's machine state, vault gates and durable state home
         // inside its own directory: never the operator's.
-        .env("HOME", home(root))
-        .env("TMPDIR", home(root))
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
         .env("EFFIGY_TEST_SECRETS_PASSPHRASE", PASS_PHRASE)
         .env("EFFIGY_TEST_SECRETS_VALUE", "tok_generated")
         .env_remove("EFFIGY_INTERNAL_TASK_SECRET_GENERATION_ACTIVE")
-        .stdin(Stdio::null())
         .output_owned()
         .expect("run effigy")
 }
@@ -259,7 +258,7 @@ fn tasks_without_a_hook_admission_stay_foreground() {
 #[test]
 fn an_undeclared_late_durable_child_runs_and_journals() {
     let root = support::temp_workspace("effigy-hook-admission", "late-durable-child");
-    let binary = env!("CARGO_BIN_EXE_effigy");
+    let binary = EFFIGY;
     fs::write(
         root.join("effigy.toml"),
         format!(

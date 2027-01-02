@@ -1,5 +1,8 @@
 //! End-to-end R2 and checkout source pin proofs. All writable paths belong to
 //! one TempDir; real consumer repositories are never used as fixture targets.
+use crate::cli::{command, remove_env};
+use crate::process::wait_exit;
+use crate::terminal::{Terminal, TerminalMode};
 use effigy_test_support::process::FixtureCommandExt;
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,18 +38,22 @@ impl Fixture {
             detached_terminal: false,
         }
     }
-    fn run(&self, args: &[&str], extra: &[(&str, &Path)], bound: Duration) -> (bool, String) {
-        let stdout = self.logs.join("stdout");
-        let stderr = self.logs.join("stderr");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        command
-            .args(args)
-            .current_dir(&self.repo)
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut invocation = command(cwd, args);
+        invocation
             .env("HOME", &self.home)
             .env("NO_COLOR", "1")
             .env_remove("EFFIGY_WORKSPACE_CONTAINER")
             .env_remove("EFFIGY_CONTAINER_HANDOFF")
-            .env_remove("EFFIGY_ACTIVE_VERSION")
+            .env_remove("EFFIGY_ACTIVE_VERSION");
+        invocation
+    }
+
+    fn run(&self, args: &[&str], extra: &[(&str, &Path)], bound: Duration) -> (bool, String) {
+        let stdout = self.logs.join("stdout");
+        let stderr = self.logs.join("stderr");
+        let mut command = self.command(&self.repo, args);
+        command
             .stdout(Stdio::from(fs::File::create(&stdout).unwrap()))
             .stderr(Stdio::from(fs::File::create(&stderr).unwrap()));
         if self.detached_terminal {
@@ -71,35 +78,20 @@ impl Fixture {
             command.env(name, value);
         }
         let mut child = command.spawn_owned_preserving_group().unwrap();
-        let started = Instant::now();
-        let deadline = started + bound;
         eprintln!(
             "fixture command {args:?}: pid={} identity={:?} bound_ms={}",
             child.id(),
             effigy_kernel::ident::process_identity(child.id()),
             bound.as_millis()
         );
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                // This PID/group was created above; no shared process search.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let waited = child.wait();
-                eprintln!(
-                    "fixture command {args:?}: deadline at {}ms; stopped own group and waited: {waited:?}",
-                    started.elapsed().as_millis()
-                );
-                panic!(
-                    "effigy {args:?} exceeded its fixture deadline: {}",
-                    fs::read_to_string(&stderr).unwrap()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let status = wait_exit(&mut child, bound).unwrap_or_else(|| {
+            panic!(
+                "effigy {args:?} (pid {}) exceeded its {}ms fixture deadline: {}",
+                child.id(),
+                bound.as_millis(),
+                fs::read_to_string(&stderr).unwrap()
+            )
+        });
         (
             status.success(),
             format!(
@@ -817,8 +809,6 @@ else exit 43; fi
 
 #[test]
 fn oci_pull_streams_before_exit_while_descriptor_stays_captured() {
-    use effigy_test_support::process::FixtureCommandExt;
-
     let fixture = Fixture::new();
     fixture.write_path_bundle();
     let tools = fixture.owner.path().join("tools");
@@ -841,73 +831,42 @@ else exit 43; fi
         "[bundle]\nbase = { type = \"oci\", url = \"ghcr.io/fixture/bundle:main\" }\n",
     )
     .unwrap();
-    let output = Command::new("python3")
-        .args(["-I", "-B", "-c", BUNDLE_PTY_PROOF])
-        .arg(env!("CARGO_BIN_EXE_effigy"))
-        .arg(&fixture.repo)
-        .arg(&fixture.home)
-        .arg(&tools)
-        .output_owned()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let path = std::env::join_paths(
+        std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .expect("fixture PATH");
+    let mut invocation = command(&fixture.repo, &["bundle", "sync"]);
+    remove_env(
+        &mut invocation,
+        &[
+            "CI",
+            "EFFIGY_MANAGED_PANE",
+            "EFFIGY_INTERNAL_MANAGED_PANE",
+            "EFFIGY_WORKSPACE_CONTAINER",
+            "EFFIGY_CONTAINER_HANDOFF",
+        ],
     );
-    assert!(fixture.repo.join(".effigy/sources.lock.json").is_file());
-}
+    invocation
+        .env("HOME", &fixture.home)
+        .env("PATH", path)
+        .env("TERM", "xterm-256color")
+        .env("EFFIGY_TEST_SOURCE", fixture.repo.join("bundle"));
+    let mut terminal = Terminal::spawn(invocation, TerminalMode::Output);
+    let started = Instant::now();
+    let timeout = Duration::from_secs(30);
+    terminal.wait_for_output(timeout, |text| text.contains("BUNDLE-PULL-LIVE"));
+    assert!(terminal.try_wait().is_none(), "{}", terminal.output());
+    let lock = fixture.repo.join(".effigy/sources.lock.json");
+    assert!(!lock.exists(), "{}", terminal.output());
+    fs::File::create(fixture.home.join("release-pull")).expect("release OCI pull");
 
-const BUNDLE_PTY_PROOF: &str = r#"
-import errno, os, pathlib, pty, select, subprocess, sys, time
-binary, repo, home, tools = sys.argv[1:]
-env = os.environ.copy()
-for key in ('CI', 'EFFIGY_MANAGED_PANE', 'EFFIGY_INTERNAL_MANAGED_PANE', 'EFFIGY_WORKSPACE_CONTAINER', 'EFFIGY_CONTAINER_HANDOFF'):
-    env.pop(key, None)
-env.update(HOME=home, PATH=tools + os.pathsep + env['PATH'], TERM='xterm-256color', EFFIGY_TEST_SOURCE=str(pathlib.Path(repo) / 'bundle'))
-master, slave = pty.openpty()
-child = subprocess.Popen([binary, 'bundle', 'sync'], cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
-os.close(slave)
-transcript = bytearray()
-def read_once():
-    if select.select([master], [], [], .05)[0]:
-        try:
-            data = os.read(master, 65536)
-        except OSError as error:
-            if error.errno == errno.EIO:
-                return False
-            raise
-        transcript.extend(data)
-        return bool(data)
-    return True
-try:
-    deadline = time.monotonic() + 30
-    while b'BUNDLE-PULL-LIVE' not in transcript:
-        assert child.poll() is None, bytes(transcript)
-        assert time.monotonic() < deadline, bytes(transcript)
-        read_once()
-    assert child.poll() is None, bytes(transcript)
-    assert not (pathlib.Path(repo) / '.effigy/sources.lock.json').exists(), bytes(transcript)
-    (pathlib.Path(home) / 'release-pull').touch()
-    while child.poll() is None:
-        assert time.monotonic() < deadline, bytes(transcript)
-        read_once()
-    while read_once():
-        assert time.monotonic() < deadline, bytes(transcript)
-    assert child.wait() == 0, bytes(transcript)
-    assert b'BUNDLE-PULL-LIVE' in transcript, bytes(transcript)
-    assert b'{"digest":' not in transcript, bytes(transcript)
-finally:
-    (pathlib.Path(home) / 'release-pull').touch()
-    if child.poll() is None:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-    os.close(master)
-"#;
+    let status = terminal.finish(timeout.saturating_sub(started.elapsed()));
+    let text = terminal.output();
+    assert!(status.success(), "{text}");
+    assert!(text.contains("BUNDLE-PULL-LIVE"), "{text}");
+    assert!(!text.contains("{\"digest\":"), "{text}");
+    assert!(lock.is_file());
+}
 
 /// Each Prepare path (`dev`, `container up`, and an ordinary task) picks up a
 /// changed path bundle and updates the checkout lock.
@@ -1426,15 +1385,8 @@ fn two_fresh_worktrees_acquire_one_shared_pinned_destination_at_once() {
     for (name, path) in &worktrees {
         let stdout = fs::File::create(fixture.logs.join(format!("{name}.stdout"))).unwrap();
         let stderr = fs::File::create(fixture.logs.join(format!("{name}.stderr"))).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        let mut command = fixture.command(path, &["need"]);
         command
-            .args(["need"])
-            .current_dir(path)
-            .env("HOME", &fixture.home)
-            .env("NO_COLOR", "1")
-            .env_remove("EFFIGY_WORKSPACE_CONTAINER")
-            .env_remove("EFFIGY_CONTAINER_HANDOFF")
-            .env_remove("EFFIGY_ACTIVE_VERSION")
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .process_group(0);
@@ -1448,24 +1400,17 @@ fn two_fresh_worktrees_acquire_one_shared_pinned_destination_at_once() {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut results = Vec::new();
     for (name, spawned, mut child) in running {
-        let (status, finished) = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break (status, Instant::now());
-            }
-            if Instant::now() >= deadline {
-                // This PID/group was created above; no shared process search.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.wait();
-                panic!(
-                    "effigy need in {name} exceeded its fixture deadline: {}",
-                    fs::read_to_string(fixture.logs.join(format!("{name}.stderr"))).unwrap()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        results.push((name, spawned, finished, status));
+        let status = wait_exit(
+            &mut child,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "effigy need in {name} exceeded its fixture deadline: {}",
+                fs::read_to_string(fixture.logs.join(format!("{name}.stderr"))).unwrap()
+            )
+        });
+        results.push((name, spawned, Instant::now(), status));
     }
 
     // Both runs really were in flight together, so the acquisition windows

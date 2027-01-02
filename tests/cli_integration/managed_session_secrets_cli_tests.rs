@@ -8,18 +8,16 @@
 //! terminal it owns, once, before a tab exists.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::cli::{command, remove_env};
+use crate::terminal::{Terminal, TerminalMode};
 use effigy_secrets::{
     local_unlock_credential_path, SecretValue, VaultPlaintextPayload, VaultSecretRecord,
 };
 use effigy_test_support::process::FixtureCommandExt;
-use nix::pty::{openpty, Winsize};
 
 const PROMPT: &str = "Vault passphrase";
 const SECRET_VALUE: &str = "postgres://session-shared-value";
@@ -46,20 +44,20 @@ const PASSHRASE_SOURCES: [&str; 5] = [
 #[test]
 fn a_managed_session_prompts_once_before_it_renders_and_keeps_the_access_off_the_workload() {
     let fixture = SessionFixture::new("effigy-session-secrets-", "e319h.");
-    let mut session = PtySession::spawn(&fixture.root, fixture.home.path());
-    session.wait_for(PROMPT);
+    let mut session = spawn_session(&fixture.root, fixture.home.path(), None);
+    session.wait_for_output(WAIT, |text| text.contains(PROMPT));
     // The question arrives before the front end has shown any of the run.
     assert!(
         !session.output().contains("workload saw"),
         "a workload started before the session asked for the vault: {}",
         session.output()
     );
-    session.send_line("vault-passphrase");
+    session.send(b"vault-passphrase\n");
 
     // The supervisor is Effigy's own child. It resolved the task's required
     // secret through the session's access, so the workload received the value
     // without the session asking a second time.
-    session.wait_for("workload saw");
+    session.wait_for_output(WAIT, |text| text.contains("workload saw"));
     let argv =
         fs::read_to_string(fixture.root.join("workload-argv")).expect("workload argv receipt");
     assert!(
@@ -106,8 +104,8 @@ fn a_managed_session_prompts_once_before_it_renders_and_keeps_the_access_off_the
         !credential.exists(),
         "the session must not seal a command credential"
     );
-    session.stop();
-    let status = session.finish();
+    session.request_stop();
+    let status = session.finish(WAIT);
     assert!(
         status.success(),
         "session exit: {status}: {}",
@@ -125,20 +123,9 @@ fn a_managed_session_prompts_once_before_it_renders_and_keeps_the_access_off_the
 #[test]
 fn a_managed_session_without_a_terminal_or_source_refuses_before_starting() {
     let fixture = SessionFixture::new("effigy-session-secrets-headless-", "e319i.");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command
-        .arg("--repo")
-        .arg(&fixture.root)
-        .args(["dev", "--headless"])
-        .env("HOME", fixture.home.path())
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for key in PASSHRASE_SOURCES {
-        command.env_remove(key);
-    }
-    let output = command.output_owned().expect("run headless session");
+    let mut invocation =
+        session_command(&fixture.root, fixture.home.path(), &["dev", "--headless"]);
+    let output = invocation.output_owned().expect("run headless session");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -175,12 +162,8 @@ fn a_managed_session_without_a_terminal_or_source_refuses_before_starting() {
 #[test]
 fn a_managed_session_uses_a_caller_supplied_passphrase() {
     let fixture = SessionFixture::new("effigy-session-secrets-env-", "e319j.");
-    let mut session = PtySession::spawn_with_passphrase_source(
-        &fixture.root,
-        fixture.home.path(),
-        Some("vault-passphrase"),
-    );
-    session.wait_for("workload saw");
+    let mut session = spawn_session(&fixture.root, fixture.home.path(), Some("vault-passphrase"));
+    session.wait_for_output(WAIT, |text| text.contains("workload saw"));
     let transcript = session.output();
     let dump: Vec<&str> = transcript
         .lines()
@@ -201,8 +184,8 @@ fn a_managed_session_uses_a_caller_supplied_passphrase() {
             "`{forbidden}` reached the workload: {transcript}"
         );
     }
-    session.stop();
-    let status = session.finish();
+    session.request_stop();
+    let status = session.finish(WAIT);
     assert!(
         status.success(),
         "session exit: {status}: {}",
@@ -216,19 +199,10 @@ fn a_managed_session_uses_a_caller_supplied_passphrase() {
 #[test]
 fn a_locked_run_in_a_managed_pane_names_both_ways_out() {
     let fixture = SessionFixture::new("effigy-session-secrets-pane-", "e1414.");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command
-        .arg("--repo")
-        .arg(&fixture.root)
-        .arg("probe")
-        .env("HOME", fixture.home.path())
-        .env("NO_COLOR", "1")
+    let output = session_command(&fixture.root, fixture.home.path(), &["probe"])
         .env(effigy_ui::steps::MANAGED_PANE_ENV, "1")
-        .stdin(Stdio::null());
-    for key in PASSHRASE_SOURCES {
-        command.env_remove(key);
-    }
-    let output = command.output_owned().expect("run the locked task");
+        .output_owned()
+        .expect("run the locked task");
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -250,16 +224,12 @@ fn a_locked_run_in_a_managed_pane_names_both_ways_out() {
 #[test]
 fn a_nested_effigy_run_started_by_user_code_never_inherits_the_session_access() {
     let fixture = SessionFixture::new_user_code_nested_run();
-    let mut session = PtySession::spawn_with_passphrase_source(
-        &fixture.root,
-        fixture.home.path(),
-        Some("vault-passphrase"),
-    );
+    let mut session = spawn_session(&fixture.root, fixture.home.path(), Some("vault-passphrase"));
     // The session itself resolved from the caller's source. Its tab's nested
     // `effigy probe` is user code: it inherits no access. It either reports a
     // refusal or waits on its own terminal for a passphrase nobody types, so
     // this observes a bounded window instead of waiting for its exit.
-    session.settle_for(Duration::from_secs(20));
+    session.observe_for(Duration::from_secs(20));
     let transcript = session.output();
     assert!(
         !transcript.contains("probe saw"),
@@ -269,8 +239,8 @@ fn a_nested_effigy_run_started_by_user_code_never_inherits_the_session_access() 
         !transcript.contains(SECRET_VALUE),
         "a user-code nested run received the session's secret: {transcript}"
     );
-    session.stop();
-    let status = session.finish();
+    session.request_stop();
+    let status = session.finish(WAIT);
     assert!(
         status.success(),
         "session exit: {status}: {}",
@@ -426,225 +396,31 @@ fn occupy_below_handoff() -> Vec<std::os::fd::OwnedFd> {
     }
 }
 
-/// A private pseudo terminal: the child gets the slave as its stdin, stdout
-/// and stderr *and* adopts it as its controlling terminal, which is what
-/// makes the passphrase prompt (an `/dev/tty` read) ask here rather than
-/// fail.
-struct PtySession {
-    child: effigy_test_support::process::OwnedChild,
-    master: fs::File,
-    output: Vec<u8>,
+fn session_command(root: &Path, home: &Path, args: &[&str]) -> std::process::Command {
+    let mut invocation = command(root, &[]);
+    invocation
+        .arg("--repo")
+        .arg(root)
+        .args(args)
+        .env("HOME", home)
+        .env("NO_COLOR", "1");
+    remove_env(&mut invocation, &PASSHRASE_SOURCES);
+    invocation
 }
 
-impl PtySession {
-    fn spawn(root: &Path, home: &Path) -> Self {
-        Self::spawn_with_passphrase_source(root, home, None)
+fn spawn_session(root: &Path, home: &Path, source: Option<&str>) -> Terminal {
+    let mut invocation = session_command(root, home, &["dev", "--headless"]);
+    if let Some(source) = source {
+        invocation.env("EFFIGY_SECRET_PASSPHRASE", source);
     }
-
-    fn spawn_with_passphrase_source(root: &Path, home: &Path, source: Option<&str>) -> Self {
-        let window = Winsize {
-            ws_row: 40,
-            ws_col: 120,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pty = openpty(Some(&window), None).expect("open private PTY");
-        let master = fs::File::from(pty.master);
-        let slave = fs::File::from(pty.slave);
-        let child_stdin = slave.try_clone().expect("clone PTY stdin");
-        let child_stdout = slave.try_clone().expect("clone PTY stdout");
-        let child_stderr = slave.try_clone().expect("clone PTY stderr");
-        let slave_fd = slave.as_raw_fd();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-        command
-            .arg("--repo")
-            .arg(root)
-            .args(["dev", "--headless"])
-            .env("HOME", home)
-            .env("NO_COLOR", "1");
-        for key in PASSHRASE_SOURCES {
-            command.env_remove(key);
-        }
-        if let Some(source) = source {
-            command.env("EFFIGY_SECRET_PASSPHRASE", source);
-        }
-        command
-            .stdin(Stdio::from(child_stdin))
-            .stdout(Stdio::from(child_stdout))
-            .stderr(Stdio::from(child_stderr));
-        // SAFETY: `pre_exec` runs in the forked child before `exec`, where
-        // `setsid` and `ioctl` are async-signal-safe. The child becomes a
-        // session leader and adopts the slave as its controlling terminal, so
-        // `/dev/tty` inside the session is this PTY.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        // Hand the session descriptors 3..=10, so its own one-shot grant pipe
-        // lands on the kernel's handoff slot itself (11). That is the shape
-        // where `dup2` onto the same number must still clear CLOEXEC for the
-        // supervisor to find its grant after exec (effigy#338).
-        let inherited = occupy_below_handoff();
-        let child = command
-            .spawn_owned_preserving_group()
-            .expect("spawn session on a PTY");
-        drop(inherited);
-        Self {
-            child,
-            master,
-            output: Vec::new(),
-        }
-    }
-
-    fn output(&self) -> String {
-        String::from_utf8_lossy(&self.output).into_owned()
-    }
-
-    fn wait_for(&mut self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            self.read_available(Duration::from_millis(50));
-            if self.output().contains(needle) {
-                return;
-            }
-            if self.child.try_wait().expect("poll session").is_some() {
-                self.drain();
-                assert!(
-                    self.output().contains(needle),
-                    "session exited before {needle:?}: {}",
-                    self.output()
-                );
-                return;
-            }
-            if Instant::now() >= deadline {
-                // Never panic while the session is still running: this test
-                // process's death must not leave a `dev --headless` behind.
-                self.kill_group();
-                self.drain();
-                panic!("timed out waiting for {needle:?}: {}", self.output());
-            }
-        }
-    }
-
-    /// Stops the fixture and everything it started in this session. The child
-    /// is its own session leader (`setsid` in `pre_exec`), so its group is the
-    /// pid it recorded at spawn.
-    fn kill_group(&mut self) {
-        if self.child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        let pid = self.child.id() as i32;
-        // SAFETY: only this test's own child, its own process group, recorded
-        // at spawn. Both signals are idempotent here.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-            libc::kill(pid, libc::SIGKILL);
-        }
-        let _ = self.child.wait();
-    }
-
-    fn send_line(&mut self, line: &str) {
-        self.master
-            .write_all(format!("{line}\n").as_bytes())
-            .expect("write to PTY");
-        self.master.flush().expect("flush PTY");
-    }
-
-    /// The run's client stops and settles the run on TERM, which is also what
-    /// stops every tab this session started.
-    fn stop(&mut self) {
-        // SAFETY: the pid is this test's own child, recorded at spawn.
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
-    }
-
-    fn finish(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            self.read_available(Duration::from_millis(50));
-            if let Some(status) = self.child.try_wait().expect("poll session") {
-                self.drain();
-                return status;
-            }
-            if Instant::now() >= deadline {
-                self.kill_group();
-                self.drain();
-                panic!("session did not settle after TERM: {}", self.output());
-            }
-        }
-    }
-
-    /// Reads output for a fixed window without waiting for any milestone.
-    fn settle_for(&mut self, window: Duration) {
-        let deadline = Instant::now() + window;
-        while Instant::now() < deadline {
-            self.read_available(Duration::from_millis(100));
-        }
-    }
-
-    /// Reads whatever the terminal has now, waiting at most `timeout` for the
-    /// first byte.
-    fn read_available(&mut self, timeout: Duration) {
-        let mut poll_fd = libc::pollfd {
-            fd: self.master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let wait_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: one initialized descriptor record and its valid count.
-        if unsafe { libc::poll(&mut poll_fd, 1, wait_ms) } <= 0
-            || poll_fd.revents & libc::POLLIN == 0
-        {
-            return;
-        }
-        let mut buffer = [0_u8; 4096];
-        loop {
-            match self.master.read(&mut buffer) {
-                Ok(0) => return,
-                Ok(read) => self.output.extend_from_slice(&buffer[..read]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
-            }
-            let mut poll_fd = libc::pollfd {
-                fd: self.master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: as above; a zero timeout reads what is already buffered.
-            if unsafe { libc::poll(&mut poll_fd, 1, 0) } <= 0 {
-                return;
-            }
-        }
-    }
-
-    fn drain(&mut self) {
-        for _ in 0..20 {
-            self.read_available(Duration::from_millis(20));
-        }
-    }
+    // Hand the session descriptors below the kernel's handoff slot so the
+    // one-shot grant pipe can land on the slot itself (effigy#338).
+    Terminal::spawn_with(invocation, TerminalMode::Controlling, occupy_below_handoff)
 }
 
-impl Drop for PtySession {
-    fn drop(&mut self) {
-        // Every exit path, panics included, stops the fixture's own session
-        // before this test process can die and orphan it.
-        self.kill_group();
-    }
-}
-
-/// The run's own settle stops everything; this only proves the fixture process
-/// itself is gone, so a leaked session fails the test that made it.
-fn assert_session_stopped(session: &mut PtySession) {
+fn assert_session_stopped(session: &mut Terminal) {
     assert!(
-        session.child.try_wait().expect("poll session").is_some(),
+        session.try_wait().is_some(),
         "the session fixture is still running after the test stopped it"
     );
 }
@@ -702,9 +478,7 @@ fn invocation_and_doctor_sweep_only_non_live_managed_secret_files() {
                 .unwrap();
             file.write_all(b"CLI-sweep-private-value").unwrap();
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-            .args(&args)
-            .current_dir(&root)
+        let output = command(&root, &args)
             .env("HOME", home.path())
             .output_owned()
             .unwrap();
